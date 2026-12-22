@@ -22,6 +22,22 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 from PIL import Image as PILImage, ImageDraw, ImageFont
 
+def _x11_env() -> None:
+    """MCP clients may start us with a minimal environment: find the X display ourselves."""
+    if not os.environ.get("DISPLAY"):
+        socks = sorted(Path("/tmp/.X11-unix").glob("X*")) if Path("/tmp/.X11-unix").is_dir() else []
+        os.environ["DISPLAY"] = ":" + socks[0].name[1:] if socks else ":0"
+    if not os.environ.get("XAUTHORITY"):
+        uid = os.getuid()
+        for c in (Path.home() / ".Xauthority", Path(f"/run/user/{uid}/gdm/Xauthority"),
+                  *Path(f"/run/user/{uid}").glob(".mutter-Xwaylandauth*"), *Path(f"/run/user/{uid}").glob("xauth_*")):
+            if c.exists():
+                os.environ["XAUTHORITY"] = str(c)
+                break
+
+
+_x11_env()
+_MSS = getattr(mss, "MSS", None) or mss.mss
 HERE = Path(__file__).resolve().parent
 ATSPI = HERE / "atspi.py"
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi
@@ -126,7 +142,7 @@ def clip_set(data: bytes, target: str = "UTF8_STRING", selection: str = "clipboa
 # ---------------- screen & coordinates ----------------
 
 def monitors() -> list[dict]:
-    with mss.mss() as s:
+    with _MSS() as s:
         return [dict(m) for m in s.monitors]  # [0] = all screens, [1..] = each monitor
 
 
@@ -175,7 +191,7 @@ def grab(left: int, top: int, w: int, h: int) -> PILImage.Image:
     y1 = min(root["top"] + root["height"], top + h)
     if x1 <= x0 or y1 <= y0:
         raise RuntimeError("область за пределами экрана")
-    with mss.mss() as s:
+    with _MSS() as s:
         raw = s.grab({"left": x0, "top": y0, "width": x1 - x0, "height": y1 - y0})
         return PILImage.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
