@@ -1,0 +1,140 @@
+"""Shared fixtures.
+
+Markers:
+  live  drives the real desktop (mouse, keyboard, windows). Skipped unless DESKTOP_LIVE=1.
+  ocr   needs the OCR model (downloaded on first use). Skipped unless DESKTOP_OCR=1.
+
+The fake backend below lets the server tools run with no display at all. It relies on
+`desktop_control.server.set_backend(backend)`; see the docstring of test_server_fake.py.
+"""
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+from PIL import Image
+
+from desktop_control.backends.base import Backend, BackendError
+
+
+def pytest_collection_modifyitems(config, items):
+    live = os.environ.get("DESKTOP_LIVE") == "1"
+    ocr = os.environ.get("DESKTOP_OCR") == "1"
+    skip_live = pytest.mark.skip(reason="live desktop test: set DESKTOP_LIVE=1")
+    skip_ocr = pytest.mark.skip(reason="OCR test: set DESKTOP_OCR=1")
+    for item in items:
+        if "live" in item.keywords and not live:
+            item.add_marker(skip_live)
+        if "ocr" in item.keywords and not ocr:
+            item.add_marker(skip_ocr)
+
+
+# A 2732x1536 desktop: with the default 1366 px screenshot width the scale is exactly 0.5.
+FAKE_W, FAKE_H = 2732, 1536
+
+
+class FakeBackend(Backend):
+    """Records every call in self.calls as (method, args...) tuples. No display needed."""
+
+    name = "fake"
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.pos = (100, 200)
+        self.wins = [
+            {"id": "0x1", "title": "Mozilla Firefox", "app": "firefox", "pid": 11, "x": 0, "y": 0,
+             "w": 1366, "h": 768, "active": True, "hidden": False, "desk": 0},
+            {"id": "0x2", "title": "Терминал", "app": "gnome-terminal", "pid": 12, "x": 1366, "y": 0,
+             "w": 1366, "h": 768, "active": False, "hidden": False, "desk": 0},
+        ]
+        self.items = [
+            {"path": "0/1", "role": "push button", "name": "Сохранить", "states": ["enabled"],
+             "x": 200, "y": 100, "w": 80, "h": 30},
+            {"path": "0/2", "role": "entry", "name": "Поиск", "states": ["editable"],
+             "x": 400, "y": 100, "w": 300, "h": 30, "value": ""},
+        ]
+
+    # screen
+    def monitors(self):
+        m = {"left": 0, "top": 0, "width": FAKE_W, "height": FAKE_H}
+        return [dict(m), dict(m)]
+
+    def grab(self, left, top, width, height):
+        self.calls.append(("grab", left, top, width, height))
+        return Image.new("RGB", (width, height), (40, 40, 40))
+
+    def cursor(self):
+        return self.pos
+
+    # input
+    def move(self, x, y):
+        self.calls.append(("move", x, y))
+        self.pos = (x, y)
+
+    def click(self, x, y, button="left", clicks=1, modifiers=None):
+        if button not in ("left", "right", "middle"):
+            raise BackendError(f"button: left, right или middle, не {button}")
+        self.calls.append(("click", x, y, button, clicks, list(modifiers or [])))
+        self.pos = (x, y)
+
+    def button(self, button, down):
+        self.calls.append(("button", button, down))
+
+    def scroll(self, x, y, direction, amount):
+        self.calls.append(("scroll", x, y, direction, amount))
+
+    def keys(self, combos):
+        self.calls.append(("keys", list(combos)))
+
+    def type_text(self, text):
+        self.calls.append(("type_text", text))
+
+    # windows
+    def windows(self):
+        return [dict(w) for w in self.wins]
+
+    def focus(self, window):
+        self.calls.append(("focus", window["id"]))
+
+    def launch(self, app, accessibility=True):
+        self.calls.append(("launch", app, accessibility))
+        return f"запущено {app}"
+
+    # accessibility
+    def a11y_tree(self, window, query="", role=""):
+        self.calls.append(("a11y_tree", window["id"], query, role))
+        items = [i for i in self.items if (not query or query.casefold() in i["name"].casefold())
+                 and (not role or role in i["role"])]
+        return {"window": window["title"], "items": items, "total": len(self.items)}
+
+    def a11y_act(self, window, item):
+        self.calls.append(("a11y_act", window["id"], item["path"]))
+        return {"ok": True, "action": "press"}
+
+    def a11y_set_text(self, window, item, text):
+        self.calls.append(("a11y_set_text", window["id"], item["path"], text))
+        return {"ok": True, "value": text, "match": True}
+
+    def a11y_text(self, window):
+        return "Привет из фейкового окна"
+
+    def doctor(self):
+        return [("fake backend", True, "всё на месте"), ("fake optional", False, "поставь что-нибудь")]
+
+
+class NoA11yBackend(FakeBackend):
+    def a11y_tree(self, window, query="", role=""):
+        raise BackendError("fake: дерево доступности не поддерживается")
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    """A FakeBackend injected into the server; sleeps are skipped to keep tests fast."""
+    import desktop_control.server as server
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    b = FakeBackend()
+    server.set_backend(b)
+    yield b
+    server.set_backend(None)

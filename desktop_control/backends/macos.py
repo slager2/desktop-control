@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from ..keys import MODIFIERS, canon_key, split
+from ..keys import canon_key, split
 from .base import Backend, BackendError
 
 # ---- keys (Carbon kVK_* virtual keycodes, ANSI layout) ----
@@ -90,8 +90,8 @@ class MacBackend(Backend):
 
     def __init__(self) -> None:
         try:
-            import ApplicationServices as AS
             import AppKit
+            import ApplicationServices as AS
             import CoreFoundation as CF
             import Quartz as Q
         except ImportError as e:

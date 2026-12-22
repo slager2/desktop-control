@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "desktop-control"
+version = "0.2.0"
+description = "MCP server that lets Claude see and drive a desktop: screenshots, mouse, keyboard, windows, accessibility tree, OCR"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "slager2" }]
+keywords = ["mcp", "claude", "desktop", "automation", "accessibility", "computer-use"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Topic :: Desktop Environment",
+]
+dependencies = [
+    "mcp>=1.9,<2",
+    "mss>=9",
+    "pillow>=9",
+    "numpy",
+]
+
+[project.optional-dependencies]
+ocr = ["rapidocr>=3", "onnxruntime"]
+windows = ["comtypes; sys_platform == 'win32'"]
+macos = [
+    "pyobjc-framework-Quartz; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa; sys_platform == 'darwin'",
+]
+all = ["desktop-control[ocr,windows,macos]"]
+dev = ["pytest>=7", "ruff"]
+
+[project.scripts]
+desktop-control = "desktop_control.server:main"
+
+[project.urls]
+Homepage = "https://github.com/slager2/desktop-control"
+Issues = "https://github.com/slager2/desktop-control/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["desktop_control"]
+
+# The skill ships inside the wheel so an installed server can find it:
+# importlib.resources.files("desktop_control") / "skill" / "SKILL.md"
+[tool.hatch.build.targets.wheel.force-include]
+"skill/SKILL.md" = "desktop_control/skill/SKILL.md"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "desktop_control/",
+    "skill/",
+    "tests/",
+    "install.sh",
+    "install.ps1",
+    "README.md",
+    "LICENSE",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: drives the real desktop; runs only with DESKTOP_LIVE=1",
+    "ocr: needs the OCR model; runs only with DESKTOP_OCR=1",
+]
+
+[tool.ruff]
+line-length = 130
+target-version = "py310"
+extend-exclude = ["engines", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501", "E741", "B008", "B017", "B904", "B905"]

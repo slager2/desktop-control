@@ -11,6 +11,9 @@ import sys
 
 import pyatspi
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run as a script under -I
+from a11y import matcher  # noqa: E402
+
 ROLES = {
     "push button", "toggle button", "check box", "radio button", "menu", "menu item",
     "check menu item", "radio menu item", "link", "entry", "password text", "combo box",
@@ -117,22 +120,6 @@ def walk(node, path, out, count, match=None):
             continue
         if child is not None:
             walk(child, path + [i], out, count, match)
-
-
-def matcher(query, role):
-    q, r = query.casefold(), role.casefold()
-
-    def rank(item):
-        if r and r not in item["role"]:
-            return None
-        if not q:
-            return 0
-        name, value = item["name"].casefold(), item.get("value", "").casefold()
-        for score, ok in enumerate((name == q, name.startswith(q), q in name, q in value)):
-            if ok:
-                return score
-        return None
-    return rank
 
 
 def text(node, out, seen, budget):
@@ -251,4 +238,5 @@ def main():
     print(json.dumps(out))
 
 
-main()
+if __name__ == "__main__":
+    main()

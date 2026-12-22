@@ -19,8 +19,8 @@ _lock = threading.Lock()
 
 def available() -> bool:
     try:
-        import rapidocr  # noqa: F401
         import onnxruntime  # noqa: F401
+        import rapidocr  # noqa: F401
         return True
     except ImportError:
         return False
@@ -35,26 +35,42 @@ def _get():
             logging.getLogger("RapidOCR").setLevel(logging.ERROR)
             from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
             lang = os.environ.get("DESKTOP_OCR_LANG", "ESLAV").upper()
-            params = {"Rec.lang_type": getattr(LangRec, lang), "Rec.model_type": ModelType.MOBILE}
+            # use_cls off: screen text is upright, and the angle classifier costs ~60% of the time
+            params = {"Rec.lang_type": getattr(LangRec, lang), "Rec.model_type": ModelType.MOBILE,
+                      "Global.use_cls": False}
             if lang in ("ESLAV", "CYRILLIC", "LATIN", "ARABIC", "DEVANAGARI", "KOREAN", "TA", "TE", "TH", "EL", "KA"):
                 params["Rec.ocr_version"] = OCRVersion.PPOCRV5
             _engine = RapidOCR(params=params)
         return _engine
 
 
+_cache: dict[bytes, list[dict]] = {}
+
+
 def read(img: Image.Image) -> list[dict]:
-    """[{"text", "score", "x", "y", "w", "h"}] in the image's pixel coordinates, reading order."""
+    """[{"text", "score", "x", "y", "w", "h"}] in the image's pixel coordinates, reading order.
+    Results are cached per exact image, so asking again about an unchanged screen is instant."""
+    import hashlib
+
     import numpy as np
-    r = _get()(np.array(img.convert("RGB")))
+    rgb = img.convert("RGB")
+    key = hashlib.md5(rgb.tobytes()).digest() + bytes(str(rgb.size), "ascii")
+    if key in _cache:
+        return [dict(b) for b in _cache[key]]
+    r = _get()(np.array(rgb))
     out = []
     if r.txts is None:
+        _cache[key] = out
         return out
     for txt, score, box in zip(r.txts, r.scores, r.boxes):
         xs, ys = [p[0] for p in box], [p[1] for p in box]
         out.append({"text": txt, "score": float(score), "x": int(min(xs)), "y": int(min(ys)),
                     "w": int(max(xs) - min(xs)), "h": int(max(ys) - min(ys))})
     out.sort(key=lambda b: (round(b["y"] / 12), b["x"]))
-    return out
+    if len(_cache) >= 4:
+        _cache.pop(next(iter(_cache)))
+    _cache[key] = out
+    return [dict(b) for b in out]
 
 
 def find(boxes: list[dict], query: str) -> list[dict]:
@@ -68,3 +84,6 @@ def find(boxes: list[dict], query: str) -> list[dict]:
                 ranked.append((score, -b["score"], b))
                 break
     return [b for *_, b in sorted(ranked, key=lambda r: r[:2])]
+
+
+recognize = read  # name used by the tests

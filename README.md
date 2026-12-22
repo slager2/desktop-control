@@ -1,95 +1,125 @@
 # desktop-control
 
-An MCP server and Claude Code skill that let Claude work on a Linux desktop. It takes
-screenshots, clicks, types in any language, presses shortcuts, switches windows, and
-finds buttons and fields through the accessibility tree (AT-SPI).
+An MCP server plus a Claude Code skill that let Claude (or any MCP agent) work on a real
+desktop. It can take screenshots, click, type in any language, press shortcuts, switch and
+launch apps, press buttons through the accessibility tree, and find text on screen with OCR.
 
-The server has no model of its own and needs no API keys. The thinking happens in Claude
-Code; the server only carries out actions and takes screenshots. It is about 1,100 lines
-of Python on top of `xdotool`, `xclip`, `wmctrl` and `pyatspi`.
+The server has no model of its own and needs no API keys. The agent does the thinking; the
+server only acts and looks. Platform code sits behind one small backend interface
+(`desktop_control/backends/base.py`): X11, Wayland, Windows and macOS.
 
-Supported: X11 only (tested on Linux Mint / Cinnamon). Wayland is not supported.
+## Status
 
-## What Claude can do with it
+| Platform | Backend | State |
+|---|---|---|
+| Linux X11 | xdotool, xclip, wmctrl, AT-SPI | **used daily**, tested by hand and in CI under Xvfb |
+| Windows 10/11 | SendInput, UI Automation (comtypes) | new, CI runs it on a real Windows runner |
+| macOS 12+ | Quartz events, AX API (pyobjc) | new, untested on real hardware (CI runners lack the permissions) |
+| Linux Wayland | grim/portal, wtype/ydotool, compositor IPC, AT-SPI | new, untested; Hyprland and sway first, KDE good, GNOME weakest |
+
+If something breaks on your setup, `doctor()` tells you what is missing. Issues and PRs are welcome.
+
+## Tools
 
 | Tool | What it does |
 |---|---|
-| `screenshot(grid, marks, monitor)` | Screenshot 1366 px wide with the cursor marked. `marks=True` puts numbers on the buttons and fields of the active window. `grid=True` adds a grid for aiming |
-| `zoom` | Shows a region at full resolution, to read small text |
-| `click`, `move_mouse`, `drag`, `scroll` | Mouse actions in screenshot coordinates. The server converts them to real ones |
-| `type_text` | Types any text (Cyrillic included) by pasting it through the clipboard. Afterwards the clipboard gets back what was in it before, images too. In terminals it pastes with Ctrl+Shift+V |
-| `key` | Key combinations: `ctrl+l`, `alt+Tab`, `Down Down Return`. An unknown key name gives an error instead of being silently skipped |
-| `ui_find`, `ui_click` | Find an element by name or role and press it through the element's own accessibility action, without aiming at pixels |
-| `ui_set_text` | Write text into a field and read it back to check it |
-| `read_text` | The text of a window without a screenshot |
-| `list_windows`, `focus_window`, `launch` | Windows and apps: `.desktop` files, commands, links |
-| `batch` | Several actions in one call. It stops at the first error |
-| `doctor` | Checks that everything needed is installed |
+| `screenshot(grid, marks, monitor)` | Screenshot 1366 px wide with the cursor marked. `marks=True` numbers the buttons and fields of the active window, using the accessibility tree, or OCR text when the app has no tree. `grid=True` adds a grid for aiming |
+| `find_text(query, region)` | OCR: finds text anywhere (browser pages, Electron, games, images) so `ui_click` can press it. Reads Russian and Latin |
+| `zoom` | Shows a region at full resolution |
+| `click`, `move_mouse`, `drag`, `scroll` | Mouse actions in screenshot coordinates, converted to real pixels |
+| `type_text` | Types any text: Cyrillic, emoji. Native Unicode input on Windows and macOS; clipboard paste on Linux, with the old clipboard restored afterwards |
+| `key` | `ctrl+l`, `alt+Tab`, `Down Down Return`. An unknown key name is an error, not a silent no-op |
+| `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element by its own action, set a field and read it back, read a window's text |
+| `list_windows`, `focus_window`, `launch` | Windows and apps. `launch` starts Chrome, Edge, VS Code, Slack and Discord with web accessibility on, so their pages show up in `ui_find` |
+| `batch` | Several actions in one call. Stops at the first error |
+| `doctor` | Checks dependencies and permissions on this machine |
 
-Every action can return a screenshot right away (`look=True`). If the screen did not
-change after an action, the reply says so, which makes misses easy to catch.
+Every action can return a screenshot right away (`look=True`). If the screen didn't change,
+the reply says so, which makes misses easy to catch.
+
+Typical latencies on a laptop (X11, 1920×1080): screenshot 0.2 s, `ui_find` 0.2 s,
+`list_windows` 0.1 s, OCR of a region 0.3–1.5 s, OCR of the full screen 2–4 s.
 
 ## Safety
 
-- **You can take over.** If you touch the mouse or keyboard while Claude is working, it
-  pauses and waits for your permission. Detection uses X idle time, so keyboard input
-  counts too. Moving the mouse between Claude's replies does not trigger it.
-- Password fields are refused by `ui_click` and `ui_set_text`. The skill tells Claude not to
-  type passwords, card numbers or codes, not to solve captchas, and to ask before sending
-  or deleting anything.
-- `launch` never goes through a shell, so text from a web page cannot turn into a command.
-- Screenshots and clicks are labelled read-only or destructive (MCP tool annotations), so in
-  Claude Code you can allow screenshots without a prompt and keep confirmations for clicks.
+- **The human can take over.** If you touch the mouse or keyboard while the agent is working,
+  it pauses until you allow it to go on. On X11, Windows and macOS this uses the OS idle timer,
+  so keyboard input counts too.
+- `ui_click` and `ui_set_text` refuse password fields. The skill tells the agent not to type
+  passwords, card numbers or codes, not to solve captchas, and to ask before sending or
+  deleting anything.
+- `launch` never goes through a shell, so text from a web page can't turn into a command.
+- Tools carry MCP annotations: screenshots are read-only, clicks are destructive. In Claude
+  Code you can allow looking without prompts and keep confirmations for actions.
 
 ## Installation
 
+Linux / macOS:
+
 ```bash
-sudo apt install xdotool xclip wmctrl x11-utils libgtk-3-bin python3-pyatspi python3-venv
-git clone git@github.com:slager2/desktop-control.git ~/desktop-control
+git clone https://github.com/slager2/desktop-control ~/desktop-control
 ~/desktop-control/install.sh
 ```
 
-The script creates a venv, registers the MCP server `desktop` in Claude Code (user scope),
-links the skill into `~/.claude/skills/desktop-control` and runs `doctor`. Restart Claude
-Code afterwards.
+Windows (PowerShell):
 
-If you'd rather do it by hand:
-
-```bash
-python3 -m venv --system-site-packages .venv   # pyatspi comes from the distro
-.venv/bin/pip install -r requirements.txt
-claude mcp add desktop -s user -- "$PWD/.venv/bin/python" "$PWD/server.py"
+```powershell
+git clone https://github.com/slager2/desktop-control $HOME\desktop-control
+& $HOME\desktop-control\install.ps1
 ```
 
-Settings (environment variables): `DESKTOP_SHOT_WIDTH` sets the screenshot width (default
-1366), `DESKTOP_SYSTEM_PYTHON` sets the Python that has pyatspi.
+The installer creates a venv, installs the package with OCR, registers the MCP server `desktop`
+in Claude Code (user scope), links the skill into `~/.claude/skills/desktop-control` and runs
+`doctor`. On Linux it prints the system packages for apt/dnf/pacman if any are missing. On macOS
+it reminds you to grant Screen Recording and Accessibility to your terminal.
+
+Without the installer, for any MCP client:
+
+```bash
+pip install "desktop-control[all] @ git+https://github.com/slager2/desktop-control"
+claude mcp add desktop -s user -- desktop-control
+```
+
+Settings (environment variables): `DESKTOP_SHOT_WIDTH` (default 1366), `DESKTOP_OCR_LANG`
+(default `ESLAV`: Russian + Latin; also `EN`, `CH`, `LATIN`, `JAPAN`...), and `DESKTOP_BACKEND`
+to force a backend.
 
 ## Limitations
 
-- **Chrome, Chromium and Electron apps** don't expose page elements to AT-SPI by default, so
-  `marks` and `ui_find` see nothing there. Inside such apps Claude works from screenshots. For
-  websites it is easier to use the Claude in Chrome extension, or to start Chrome with
-  `--force-renderer-accessibility`.
-- **No OCR.** Text is read from screenshots by the model itself or through AT-SPI.
-- **Wayland:** look at [agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux)
-  (GNOME, KDE, Hyprland, Sway) or [kwin-mcp](https://github.com/isac322/kwin-mcp).
-- **Games and canvas apps:** pixel clicks only.
+- Chrome and Electron apps that are **already running** don't expose their pages to the
+  accessibility tree. Restart them through `launch`, or use `find_text`.
+- Wayland has no portable way to read the cursor or the idle time, so the takeover check
+  there only notices pointer movement.
+- macOS needs permissions the agent can't grant itself. Windows can't drive elevated apps
+  from a non-elevated server.
+- Games with exclusive fullscreen or anti-cheat may ignore synthetic input.
 
-## How it compares
+## Compared to other projects
 
-[agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux) (Rust) is the
-closest project. It is bigger, supports Wayland and has a mature AT-SPI layer. This project
-is smaller: one Python file that is easy to read and change. It handles Cyrillic properly,
-pauses when a person takes over the mouse, and has number overlays on screenshots. Anthropic's
-reference computer-use setup runs in a Docker container with a virtual display. This server
-controls your real desktop.
+- [Freefall](https://github.com/walidboulanouar/freefall) is a complete voice agent with its
+  own planner, macOS-first. This project is the opposite layer: tools without a brain, for
+  agents you already use.
+- [agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux) (Rust) is the
+  closest MCP server: Linux-only, with stronger Wayland support.
+- What this one adds:
+  - Windows and macOS backends behind one interface;
+  - OCR for apps without an accessibility tree;
+  - number overlays on screenshots;
+  - Cyrillic-safe typing;
+  - the human-takeover pause.
+- Anthropic's reference computer-use setup drives a virtual display in Docker. This server
+  drives your real desktop.
 
-## Origin
+## Development
 
-The xdotool clicks, Cyrillic input through the clipboard and the AT-SPI helper (`atspi.py`)
-come from the author's earlier agent. The idea of a "hands and eyes without a model" layer
-comes from [Freefall](https://github.com/walidboulanouar/freefall). The rest was written and
-then reviewed by separate agents, which found real bugs: hung input, shell injection, clicks
-at stale coordinates.
+```bash
+pip install -e ".[all]" pytest ruff
+pytest -m "not live"                 # unit tests, no display needed
+DESKTOP_LIVE=1 pytest -m live        # moves the mouse and types: run on a spare display
+ruff check .
+```
+
+CI runs unit tests on Linux, Windows and macOS. It also runs live tests under Xvfb on Linux and
+on the Windows runner.
 
 MIT
