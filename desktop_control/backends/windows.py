@@ -1,0 +1,763 @@
+"""Windows 10/11 backend: SendInput for input, EnumWindows/DWM for windows, UI Automation (comtypes)
+for accessibility, mss for screenshots.
+
+Everything Windows-specific is loaded lazily, so this module imports (and lints) on any OS.
+The process is made per-monitor DPI aware, so every coordinate is a physical pixel in the
+virtual-desktop space, the same space mss uses.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import ctypes
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+from PIL import Image
+
+from ..keys import MODIFIERS
+from .base import Backend, BackendError
+
+# Fixed-width types so the struct layouts are right on Windows and checkable on Linux.
+DWORD, LONG, WORD, UINT = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint32
+ULONG_PTR = ctypes.c_size_t
+BOOL, HANDLE = ctypes.c_int, ctypes.c_void_p
+HWND = HKL = HANDLE
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", LONG), ("dy", LONG), ("mouseData", DWORD), ("dwFlags", DWORD),
+                ("time", DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", WORD), ("wScan", WORD), ("dwFlags", DWORD), ("time", DWORD),
+                ("dwExtraInfo", ULONG_PTR)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", DWORD), ("wParamL", WORD), ("wParamH", WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):  # 40 bytes on 64-bit, 28 on 32-bit
+    _fields_ = [("type", DWORD), ("u", _INPUTUNION)]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", LONG), ("y", LONG)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", LONG), ("top", LONG), ("right", LONG), ("bottom", LONG)]
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", UINT), ("dwTime", DWORD)]
+
+
+INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
+MOUSEEVENTF_MOVE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK = 0x0001, 0x8000, 0x4000
+MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL = 0x0800, 0x1000
+BUTTON_FLAGS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
+KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x1, 0x2, 0x4
+WHEEL_DELTA = 120
+
+VK = {"Return": 0x0D, "Escape": 0x1B, "Tab": 0x09, "BackSpace": 0x08, "Delete": 0x2E, "space": 0x20,
+      "Up": 0x26, "Down": 0x28, "Left": 0x25, "Right": 0x27, "Home": 0x24, "End": 0x23, "Prior": 0x21,
+      "Next": 0x22, "Insert": 0x2D, "Menu": 0x5D, "Caps_Lock": 0x14, "Print": 0x2C,
+      "ctrl": 0x11, "alt": 0x12, "shift": 0x10, "super": 0x5B}
+VK.update({f"F{i}": 0x6F + i for i in range(1, 25)})
+EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5D, 0x2C}
+KEYSYM_CHARS = {"minus": "-", "equal": "=", "plus": "+", "comma": ",", "period": ".", "slash": "/",
+                "backslash": "\\", "semicolon": ";", "apostrophe": "'", "grave": "`",
+                "bracketleft": "[", "bracketright": "]"}
+
+CHROMIUM = {"chrome", "msedge", "brave", "vivaldi", "opera", "chromium", "browser", "yandex", "arc"}
+SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+# ---- UI Automation ids ----
+P_RUNTIME, P_RECT, P_CTYPE, P_NAME, P_FOCUS, P_FOCUSABLE = 30000, 30001, 30003, 30005, 30008, 30009
+P_ENABLED, P_PASSWORD, P_OFFSCREEN, P_VALUE, P_READONLY = 30010, 30019, 30022, 30045, 30046
+P_EXPAND, P_SELECTED, P_TOGGLE = 30070, 30079, 30086
+CACHE_PROPS = (P_RUNTIME, P_RECT, P_CTYPE, P_NAME, P_FOCUS, P_FOCUSABLE, P_ENABLED, P_PASSWORD,
+               P_OFFSCREEN, P_VALUE, P_READONLY, P_EXPAND, P_SELECTED, P_TOGGLE)
+PAT_INVOKE, PAT_VALUE, PAT_EXPAND, PAT_SELITEM, PAT_TOGGLE = 10000, 10002, 10005, 10010, 10015
+ROLE_OF = {50000: "push button", 50031: "push button", 50004: "entry", 50005: "link", 50011: "menu item",
+           50002: "check box", 50013: "radio button", 50003: "combo box", 50007: "list item",
+           50019: "page tab", 50024: "tree item", 50029: "table cell", 50015: "slider", 50016: "spin button"}
+CT_EDIT, CT_DOCUMENT = 50004, 50030
+TEXT_ROLES = {"entry", "password text", "text"}
+LIMIT, BUDGET, SEARCH_BUDGET, TEXT_LIMIT = 80, 4000, 20000, 6000
+
+
+def matcher(query: str, role: str):
+    """Same ranking as atspi.py: exact name, prefix, substring, value substring."""
+    q, r = query.casefold(), role.casefold()
+
+    def rank(item):
+        if r and r not in item["role"]:
+            return None
+        if not q:
+            return 0
+        name, value = item["name"].casefold(), item.get("value", "").casefold()
+        for score, ok in enumerate((name == q, name.startswith(q), q in name, q in value)):
+            if ok:
+                return score
+        return None
+    return rank
+
+
+class _Api:
+    """ctypes bindings with explicit argtypes/restype (64-bit safe)."""
+
+    def __init__(self):
+        from ctypes import wintypes as wt
+        self.user32 = u = ctypes.WinDLL("user32", use_last_error=True)
+        self.kernel32 = k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.dwmapi = d = ctypes.WinDLL("dwmapi")
+        self.WNDENUMPROC = ctypes.WINFUNCTYPE(BOOL, HWND, wt.LPARAM)
+        sig = [
+            (u, "SendInput", UINT, [UINT, ctypes.POINTER(INPUT), ctypes.c_int]),
+            (u, "GetCursorPos", BOOL, [ctypes.POINTER(POINT)]),
+            (u, "SetCursorPos", BOOL, [ctypes.c_int, ctypes.c_int]),
+            (u, "GetSystemMetrics", ctypes.c_int, [ctypes.c_int]),
+            (u, "VkKeyScanExW", ctypes.c_short, [ctypes.c_wchar, HKL]),
+            (u, "MapVirtualKeyW", UINT, [UINT, UINT]),
+            (u, "GetKeyboardLayout", HKL, [DWORD]),
+            (u, "EnumWindows", BOOL, [self.WNDENUMPROC, wt.LPARAM]),
+            (u, "IsWindow", BOOL, [HWND]),
+            (u, "IsWindowVisible", BOOL, [HWND]),
+            (u, "IsIconic", BOOL, [HWND]),
+            (u, "GetWindow", HWND, [HWND, UINT]),
+            (u, "GetWindowLongW", LONG, [HWND, ctypes.c_int]),
+            (u, "GetWindowTextLengthW", ctypes.c_int, [HWND]),
+            (u, "GetWindowTextW", ctypes.c_int, [HWND, wt.LPWSTR, ctypes.c_int]),
+            (u, "GetClassNameW", ctypes.c_int, [HWND, wt.LPWSTR, ctypes.c_int]),
+            (u, "GetWindowRect", BOOL, [HWND, ctypes.POINTER(RECT)]),
+            (u, "GetWindowThreadProcessId", DWORD, [HWND, ctypes.POINTER(DWORD)]),
+            (u, "GetForegroundWindow", HWND, []),
+            (u, "SetForegroundWindow", BOOL, [HWND]),
+            (u, "BringWindowToTop", BOOL, [HWND]),
+            (u, "ShowWindow", BOOL, [HWND, ctypes.c_int]),
+            (u, "AttachThreadInput", BOOL, [DWORD, DWORD, BOOL]),
+            (u, "GetLastInputInfo", BOOL, [ctypes.POINTER(LASTINPUTINFO)]),
+            (k, "GetCurrentThreadId", DWORD, []),
+            (k, "GetTickCount", DWORD, []),
+            (k, "OpenProcess", HANDLE, [DWORD, BOOL, DWORD]),
+            (k, "CloseHandle", BOOL, [HANDLE]),
+            (k, "QueryFullProcessImageNameW", BOOL, [HANDLE, DWORD, wt.LPWSTR, ctypes.POINTER(DWORD)]),
+            (d, "DwmGetWindowAttribute", LONG, [HWND, DWORD, ctypes.c_void_p, DWORD]),
+        ]
+        for dll, name, res, args in sig:
+            f = getattr(dll, name)
+            f.restype, f.argtypes = res, args
+            setattr(self, name, f)
+
+
+class WindowsBackend(Backend):
+    name = "windows"
+
+    def __init__(self):
+        if sys.platform != "win32":
+            raise BackendError("windows backend runs only on Windows")
+        self.api = _Api()
+        self.dpi_note = self._set_dpi_awareness()
+        self._tls = threading.local()
+        self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="uia")
+
+    @staticmethod
+    def _set_dpi_awareness() -> str:
+        try:  # Win10 1703+: per-monitor v2
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            u.SetProcessDpiAwarenessContext.restype, u.SetProcessDpiAwarenessContext.argtypes = BOOL, [HANDLE]
+            if u.SetProcessDpiAwarenessContext(HANDLE(-4)):
+                return "per-monitor v2"
+        except (OSError, AttributeError):
+            pass
+        try:
+            shcore = ctypes.WinDLL("shcore")
+            shcore.SetProcessDpiAwareness.restype, shcore.SetProcessDpiAwareness.argtypes = LONG, [ctypes.c_int]
+            if shcore.SetProcessDpiAwareness(2) == 0:
+                return "per-monitor"
+        except (OSError, AttributeError):
+            pass
+        return "already set by the process"  # E_ACCESSDENIED: someone (manifest, mss) set it first
+
+    # ================= screen =================
+
+    def monitors(self) -> list[dict]:
+        import mss
+        with (getattr(mss, "MSS", None) or mss.mss)() as s:
+            return [dict(m) for m in s.monitors]
+
+    def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
+        import mss
+        with (getattr(mss, "MSS", None) or mss.mss)() as s:
+            raw = s.grab({"left": left, "top": top, "width": width, "height": height})
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+    def cursor(self) -> tuple[int, int]:
+        p = POINT()
+        if not self.api.GetCursorPos(ctypes.byref(p)):
+            raise BackendError("GetCursorPos не сработал (защищённый рабочий стол, UAC?)")
+        return p.x, p.y
+
+    # ================= input =================
+
+    def _send(self, events: list[INPUT]) -> None:
+        if not events:
+            return
+        arr = (INPUT * len(events))(*events)
+        sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+        if sent != len(events):
+            raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка "
+                               f"{ctypes.get_last_error()}): окно запущено от администратора или открыт UAC/экран блокировки")
+
+    @staticmethod
+    def _mouse(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
+        return INPUT(INPUT_MOUSE, _INPUTUNION(mi=MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0)))
+
+    def _key(self, vk: int, up: bool) -> INPUT:
+        flags = (KEYEVENTF_KEYUP if up else 0) | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED else 0)
+        scan = self.api.MapVirtualKeyW(vk, 0) & 0xFFFF
+        return INPUT(INPUT_KEYBOARD, _INPUTUNION(ki=KEYBDINPUT(vk, scan, flags, 0, 0)))
+
+    def move(self, x: int, y: int) -> None:
+        g = self.api.GetSystemMetrics
+        vl, vt, vw, vh = g(76), g(77), max(g(78), 2), max(g(79), 2)  # SM_[XY]VIRTUALSCREEN, SM_C[XY]VIRTUALSCREEN
+        nx = round((x - vl) * 65535 / (vw - 1))
+        ny = round((y - vt) * 65535 / (vh - 1))
+        self._send([self._mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)])
+        if self.cursor() != (x, y):  # normalization can be off by a pixel on odd layouts
+            self.api.SetCursorPos(x, y)
+
+    def button(self, button: str, down: bool) -> None:
+        if button not in BUTTON_FLAGS:
+            raise BackendError("button: left, right или middle")
+        self._send([self._mouse(BUTTON_FLAGS[button][0 if down else 1])])
+
+    def click(self, x: int, y: int, button: str = "left", clicks: int = 1, modifiers: list[str] | None = None) -> None:
+        if button not in BUTTON_FLAGS:
+            raise BackendError("button: left, right или middle")
+        vks = [self._vk(m)[0] for m in (modifiers or [])]
+        pressed = []
+        try:
+            for vk in vks:
+                self._send([self._key(vk, False)])
+                pressed.append(vk)
+            self.move(x, y)
+            down, up = BUTTON_FLAGS[button]
+            for i in range(max(1, min(clicks, 3))):
+                if i:
+                    time.sleep(0.05)
+                self._send([self._mouse(down), self._mouse(up)])
+        finally:
+            for vk in reversed(pressed):
+                try:
+                    self._send([self._key(vk, True)])
+                except BackendError:
+                    pass
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        spec = {"up": (MOUSEEVENTF_WHEEL, 1), "down": (MOUSEEVENTF_WHEEL, -1),
+                "right": (MOUSEEVENTF_HWHEEL, 1), "left": (MOUSEEVENTF_HWHEEL, -1)}.get(direction)
+        if spec is None:
+            raise BackendError("direction: up, down, left или right")
+        self.move(x, y)
+        for _ in range(max(1, amount)):
+            self._send([self._mouse(spec[0], data=spec[1] * WHEEL_DELTA)])
+            time.sleep(0.02)
+
+    def _vk(self, name: str) -> tuple[int, bool]:
+        """Canonical key name -> (virtual key, needs shift)."""
+        if name in VK:
+            return VK[name], False
+        ch = KEYSYM_CHARS.get(name, name)
+        if len(ch) != 1:
+            raise BackendError(f"неизвестная клавиша «{name}»")
+        if ch.isascii() and ch.isalnum():
+            return ord(ch.upper()), False  # VK_0..9 / VK_A..Z are fixed in every layout
+        tid = self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None)
+        r = self.api.VkKeyScanExW(ch, self.api.GetKeyboardLayout(tid))
+        if r == -1:
+            raise BackendError(f"клавиши «{name}» нет в текущей раскладке")
+        return r & 0xFF, bool(r & 0x100)
+
+    def keys(self, combos: list[str]) -> None:
+        plans = []
+        for combo in combos:  # resolve everything first, so an unknown name presses nothing
+            parts = combo.split("+")
+            mods = [VK[m] for m in parts[:-1] if m in MODIFIERS]
+            if len(mods) != len(parts) - 1:
+                raise BackendError(f"в «{combo}» модификатор должен быть ctrl/alt/shift/super")
+            vk, shift = self._vk(parts[-1])
+            if shift and VK["shift"] not in mods:
+                mods.append(VK["shift"])
+            plans.append((mods, vk))
+        for i, (mods, vk) in enumerate(plans):
+            if i:
+                time.sleep(0.06)
+            seq = [m for m in mods if m != vk]
+            down = [self._key(m, False) for m in seq] + [self._key(vk, False)]
+            up = [self._key(vk, True)] + [self._key(m, True) for m in reversed(seq)]
+            try:
+                self._send(down)
+            finally:
+                self._send(up)
+
+    def type_text(self, text: str) -> None:
+        # KEYEVENTF_UNICODE per UTF-16 unit: any script, emoji (surrogate pairs), no clipboard.
+        events: list[INPUT] = []
+        for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+            if ch == "\n":  # shift+Enter: a line break in chats instead of "send"
+                events += [self._key(0x10, False), self._key(0x0D, False), self._key(0x0D, True), self._key(0x10, True)]
+            elif ch == "\t":
+                events += [self._key(0x09, False), self._key(0x09, True)]
+            else:
+                data = ch.encode("utf-16-le")
+                for i in range(0, len(data), 2):
+                    unit = int.from_bytes(data[i:i + 2], "little")
+                    for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
+                        events.append(INPUT(INPUT_KEYBOARD, _INPUTUNION(ki=KEYBDINPUT(0, unit, flags, 0, 0))))
+        for i in range(0, len(events), 64):  # small batches: some apps drop input from huge bursts
+            self._send(events[i:i + 64])
+            time.sleep(0.005)
+
+    # ================= windows & apps =================
+
+    def _exe(self, pid: int) -> str:
+        h = self.api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ""
+        try:
+            buf, size = ctypes.create_unicode_buffer(1024), DWORD(1024)
+            return buf.value if self.api.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
+        finally:
+            self.api.CloseHandle(h)
+
+    def _bounds(self, hwnd: int) -> tuple[int, int, int, int]:
+        r = RECT()
+        if self.api.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:  # EXTENDED_FRAME_BOUNDS
+            self.api.GetWindowRect(hwnd, ctypes.byref(r))
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+    def _is_app_window(self, hwnd: int) -> bool:
+        a = self.api
+        if not a.IsWindowVisible(hwnd) or a.GetWindow(hwnd, 4) or a.GetWindowTextLengthW(hwnd) <= 0:  # GW_OWNER
+            return False
+        ex = a.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF  # GWL_EXSTYLE
+        if ex & 0x80 and not ex & 0x40000:  # WS_EX_TOOLWINDOW without WS_EX_APPWINDOW
+            return False
+        cloaked = DWORD(0)  # DWMWA_CLOAKED: suspended UWP apps and other virtual desktops
+        if a.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4) == 0 and cloaked.value:
+            return False
+        cls = ctypes.create_unicode_buffer(256)
+        a.GetClassNameW(hwnd, cls, 256)
+        return cls.value not in SKIP_CLASSES
+
+    def windows(self) -> list[dict]:
+        a, found = self.api, []
+
+        def cb(hwnd, _):
+            try:
+                if hwnd and self._is_app_window(hwnd):
+                    found.append(hwnd)
+            except Exception:
+                pass
+            return True
+        a.EnumWindows(a.WNDENUMPROC(cb), 0)
+        fg = a.GetForegroundWindow() or 0
+        out = []
+        for hwnd in found:
+            n = a.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(n + 2)
+            a.GetWindowTextW(hwnd, buf, n + 2)
+            pid = DWORD(0)
+            a.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            app = os.path.splitext(os.path.basename(self._exe(pid.value)))[0]
+            x, y, w, h = self._bounds(hwnd)
+            out.append({"id": str(hwnd), "title": buf.value, "app": app, "pid": pid.value, "x": x, "y": y,
+                        "w": w, "h": h, "active": hwnd == fg, "hidden": bool(a.IsIconic(hwnd)), "desk": 0})
+        return out
+
+    def _hwnd(self, window: dict) -> int:
+        try:
+            hwnd = int(window["id"], 0)
+        except (KeyError, TypeError, ValueError):
+            raise BackendError("у окна нет корректного id")
+        if not self.api.IsWindow(hwnd):
+            raise BackendError(f"окно {hwnd} уже закрыто")
+        return hwnd
+
+    def focus(self, window: dict) -> None:
+        a, hwnd = self.api, self._hwnd(window)
+        if a.IsIconic(hwnd):
+            a.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if a.SetForegroundWindow(hwnd) and a.GetForegroundWindow() == hwnd:
+            return
+        # Foreground lock: an ALT tap makes us "the last input source", then attach to the owner thread.
+        self._send([self._key(0x12, False), self._key(0x12, True)])
+        fg_thread = a.GetWindowThreadProcessId(a.GetForegroundWindow(), None)
+        me = a.GetCurrentThreadId()
+        attached = bool(fg_thread) and fg_thread != me and a.AttachThreadInput(me, fg_thread, True)
+        try:
+            a.BringWindowToTop(hwnd)
+            a.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                a.AttachThreadInput(me, fg_thread, False)
+        for _ in range(10):
+            if a.GetForegroundWindow() == hwnd:
+                return
+            time.sleep(0.03)
+        raise BackendError("Windows не дал перевести окно на передний план (блокировка фокуса); кликни по нему")
+
+    @staticmethod
+    def _find_app(name: str) -> tuple[str, str] | None:
+        """(path, how) via App Paths, PATH, then Start Menu shortcuts."""
+        import winreg
+        exe = name if name.lower().endswith(".exe") else name + ".exe"
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}") as k:
+                    path = os.path.expandvars(winreg.QueryValueEx(k, "")[0]).strip('"')
+                if os.path.isfile(path):
+                    return path, "App Paths"
+            except OSError:
+                pass
+        if p := shutil.which(name):
+            return p, "PATH"
+        q, hits = name.casefold(), []
+        for base in (os.environ.get("APPDATA"), os.environ.get("PROGRAMDATA")):
+            d = os.path.join(base or "", "Microsoft", "Windows", "Start Menu", "Programs")
+            for dirpath, _, files in os.walk(d) if base else ():
+                for f in files:
+                    stem = f[:-4].casefold()
+                    if f.lower().endswith(".lnk") and q in stem and "uninstall" not in stem:
+                        hits.append((stem != q, len(stem), os.path.join(dirpath, f)))
+        return (min(hits)[2], "ярлык меню Пуск") if hits else None
+
+    def launch(self, app: str, accessibility: bool = True) -> str:
+        app = app.strip()
+        target = os.path.expandvars(os.path.expanduser(app))
+        if "://" in app or app.lower().startswith("mailto:") or (os.path.exists(target) and not target.lower().endswith(".exe")):
+            os.startfile(target)
+            return f"открыто {app}"
+        found, args = self._find_app(target), []
+        if not found and " " in app:  # "chrome --incognito", '"C:\\x y\\a.exe" arg'
+            parts = [p.strip('"') for p in shlex.split(app, posix=False)]
+            found, args = self._find_app(os.path.expandvars(parts[0])), parts[1:]
+        if not found:
+            raise BackendError(f"приложение «{app}» не найдено ни в App Paths, ни в PATH, ни в меню Пуск")
+        path, how = found
+        stem = os.path.splitext(os.path.basename(path))[0].casefold()
+        res = os.path.join(os.path.dirname(path), "resources")
+        electron = any(os.path.exists(os.path.join(res, f)) for f in ("app.asar", os.path.join("app", "package.json")))
+        if accessibility and (electron or any(c in stem for c in CHROMIUM)):
+            args.append("--force-renderer-accessibility")
+        if path.lower().endswith(".lnk"):  # ShellExecute resolves the shortcut; no cmd.exe involved
+            os.startfile(path, arguments=subprocess.list2cmdline(args)) if args else os.startfile(path)
+        else:
+            subprocess.Popen([path, *args], close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, cwd=os.path.dirname(path) or None,
+                             creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        note = " (если программа уже была открыта, флаг доступности не применится)" if "--force-renderer-accessibility" in args else ""
+        return f"запущено {os.path.basename(path)} ({how}){note}"
+
+    # ================= accessibility (UI Automation) =================
+
+    def _uia(self):
+        """(module, IUIAutomation, cache request) for the UIA worker thread, created on first use."""
+        ctx = getattr(self._tls, "ctx", None)
+        if ctx is None:
+            import comtypes
+            import comtypes.client
+            try:
+                comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            except (OSError, AttributeError):
+                pass  # already initialised in this thread
+            comtypes.client.GetModule("UIAutomationCore.dll")
+            from comtypes.gen import UIAutomationClient as UIA
+            auto = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
+            cr = auto.CreateCacheRequest()
+            for pid in CACHE_PROPS:
+                cr.AddProperty(pid)
+            ctx = self._tls.ctx = (UIA, auto, cr)
+        return ctx
+
+    def _run_uia(self, fn, timeout: float = 30):
+        """All COM objects live on one worker thread; a hung provider gets the worker replaced."""
+        fut = self._pool.submit(fn)
+        try:
+            return fut.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            self._pool.shutdown(wait=False)
+            self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="uia")
+            raise BackendError(f"UI Automation не ответил за {timeout:.0f} с (приложение зависло или открыт модальный диалог)")
+        except ImportError:
+            raise BackendError("нет comtypes: pip install comtypes")
+        except BackendError:
+            raise
+        except Exception as e:
+            raise BackendError(f"UI Automation: {e}")
+
+    @staticmethod
+    def _cached(el, pid, kind=None, default=None):
+        try:
+            v = el.GetCachedPropertyValue(pid)
+        except Exception:
+            return default
+        if kind is not None and not isinstance(v, kind):
+            return default  # the "not supported" sentinel is a COM object
+        return v
+
+    def _item(self, el) -> dict | None:
+        """Cached element -> a11y item dict (role "" for non-interactive nodes)."""
+        c = self._cached
+        ctype = c(el, P_CTYPE, int, 0)
+        password = c(el, P_PASSWORD, bool, False)
+        readonly = c(el, P_READONLY, bool, None)
+        role = ROLE_OF.get(ctype, "")
+        if ctype == CT_DOCUMENT and readonly is False and c(el, P_FOCUSABLE, bool, False):
+            role = "text"
+        if password and ctype in (CT_EDIT, CT_DOCUMENT):
+            role = "password text"
+        rid = c(el, P_RUNTIME, (tuple, list), None)
+        if rid is None:
+            try:
+                rid = tuple(el.GetRuntimeId())
+            except Exception:
+                rid = ()
+        item = {"path": ".".join(str(int(i)) for i in rid), "role": role,
+                "name": (c(el, P_NAME, str, "") or "")[:80], "states": []}
+        r = c(el, P_RECT, (tuple, list), None)
+        if r and len(r) == 4:
+            item.update(x=round(r[0]), y=round(r[1]), w=round(r[2]), h=round(r[3]))
+        for state, ok in (("focused", c(el, P_FOCUS, bool, False)), ("checked", c(el, P_TOGGLE, int, 0) == 1),
+                          ("selected", c(el, P_SELECTED, bool, False)), ("expanded", c(el, P_EXPAND, int, -1) == 1),
+                          ("editable", role in TEXT_ROLES and readonly is False)):
+            if ok:
+                item["states"].append(state)
+        if not c(el, P_ENABLED, bool, True):
+            item["states"].append("disabled")
+        if not password:  # never read a password field
+            value = c(el, P_VALUE, str, "")
+            if value and (role in TEXT_ROLES or role == "combo box"):
+                item["value"] = value[:80]
+        item["_offscreen"] = c(el, P_OFFSCREEN, bool, False)
+        item["_password"] = password
+        item["_text"] = "" if password else (c(el, P_VALUE, str, "") or "")[:2000]
+        return item
+
+    def _walk(self, window: dict, budget: int, visit) -> str:
+        """Pre-order walk of the window's ControlView with cached properties; visit(el, item) -> True stops."""
+        hwnd = self._hwnd(window)
+        _, auto, cr = self._uia()
+        walker = auto.ControlViewWalker
+        root = auto.ElementFromHandleBuildCache(hwnd, cr)
+        title = self._cached(root, P_NAME, str, "") or window.get("title", "")
+        stack, left = [(root, True)], budget
+        while stack and left > 0:
+            el, is_root = stack.pop()
+            left -= 1
+            try:
+                item = self._item(el)
+            except Exception:
+                continue
+            if item["_offscreen"] and not is_root:
+                continue  # like STATE_SHOWING in AT-SPI: skip the whole hidden subtree
+            if visit(el, item):
+                break
+            kids = []
+            try:
+                child = walker.GetFirstChildElementBuildCache(el, cr)
+                while child and len(kids) < 500:
+                    kids.append(child)
+                    child = walker.GetNextSiblingElementBuildCache(child, cr)
+            except Exception:
+                pass
+            stack.extend((k, False) for k in reversed(kids))
+        return title
+
+    @staticmethod
+    def _public(item: dict) -> dict:
+        return {k: v for k, v in item.items() if not k.startswith("_")}
+
+    def _usable(self, item: dict) -> bool:
+        named = item["name"] or item.get("value") or item["role"] in TEXT_ROLES
+        return bool(item["role"] and named and item.get("w", 1) > 0 and item.get("h", 1) > 0)
+
+    def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
+        def work():
+            out, total = [], [0]
+            match = matcher(query, role) if (query or role) else None
+
+            def visit(_, item):
+                if not self._usable(item):
+                    return False
+                total[0] += 1
+                if match is None:
+                    if len(out) < LIMIT:
+                        out.append(self._public(item))
+                elif (rank := match(item)) is not None:
+                    out.append((rank, len(out), self._public(item)))
+                return False
+            title = self._walk(window, SEARCH_BUDGET if match else BUDGET, visit)
+            if match is not None:
+                out.sort(key=lambda x: x[:2])
+                total[0] = len(out)  # total = matches, not all elements
+                out = [x[2] for x in out[:LIMIT]]
+            return {"window": title, "items": out, "total": total[0]}
+        return self._run_uia(work, timeout=60)
+
+    def _resolve(self, window: dict, item: dict):
+        """Find the live element by runtime id; None if it is gone or no longer the same control."""
+        found = []
+
+        def visit(el, it):
+            if it["path"] == item.get("path"):
+                if it["role"] == item.get("role") and it["name"] == item.get("name"):
+                    found.append((el, it))
+                return True
+            return False
+        self._walk(window, SEARCH_BUDGET, visit)
+        return found[0] if found else (None, None)
+
+    @staticmethod
+    def _pattern(UIA, el, pat_id, iface):
+        try:
+            p = el.GetCurrentPattern(pat_id)
+            return p.QueryInterface(iface) if p else None
+        except Exception:
+            return None
+
+    def a11y_act(self, window: dict, item: dict) -> dict:
+        def work():
+            UIA = self._uia()[0]
+            el, it = self._resolve(window, item)
+            if el is None:
+                return {"error": "stale"}
+            if it["role"] not in TEXT_ROLES:  # invoking an entry could submit it; a click just focuses
+                if p := self._pattern(UIA, el, PAT_INVOKE, UIA.IUIAutomationInvokePattern):
+                    try:
+                        p.Invoke()
+                        return {"ok": True, "action": "invoke"}
+                    except Exception:
+                        pass
+                if p := self._pattern(UIA, el, PAT_TOGGLE, UIA.IUIAutomationTogglePattern):
+                    try:
+                        p.Toggle()
+                        return {"ok": True, "action": "toggle"}
+                    except Exception:
+                        pass
+                if p := self._pattern(UIA, el, PAT_SELITEM, UIA.IUIAutomationSelectionItemPattern):
+                    try:
+                        p.Select()
+                        return {"ok": True, "action": "select"}
+                    except Exception:
+                        pass
+                if p := self._pattern(UIA, el, PAT_EXPAND, UIA.IUIAutomationExpandCollapsePattern):
+                    try:
+                        if p.CurrentExpandCollapseState == 1:
+                            p.Collapse()
+                            return {"ok": True, "action": "collapse"}
+                        p.Expand()
+                        return {"ok": True, "action": "expand"}
+                    except Exception:
+                        pass
+            out = {"ok": False}
+            try:  # fresh position for the mouse fallback
+                r = el.CurrentBoundingRectangle
+                out.update(x=r.left, y=r.top, w=r.right - r.left, h=r.bottom - r.top)
+            except Exception:
+                out.update({k: it[k] for k in ("x", "y", "w", "h") if k in it})
+            return out
+        return self._run_uia(work, timeout=20)
+
+    def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
+        def work():
+            UIA = self._uia()[0]
+            el, it = self._resolve(window, item)
+            if el is None:
+                return {"error": "stale"}
+            if it["_password"] or it["role"] == "password text":
+                return {"error": "password"}
+            p = self._pattern(UIA, el, PAT_VALUE, UIA.IUIAutomationValuePattern)
+            if p is None:
+                return {"error": "поле не поддерживает ввод через UI Automation (нет ValuePattern)"}
+            try:
+                p.SetValue(text)
+                got = p.CurrentValue or ""
+            except Exception as e:
+                return {"error": f"UI Automation не смог записать текст: {e}"}
+            return {"ok": True, "value": got, "match": got == text}
+        return self._run_uia(work, timeout=20)
+
+    def a11y_text(self, window: dict) -> str:
+        def work():
+            out, seen, size = [], set(), [0]
+
+            def visit(_, item):
+                for part in (item["name"] if not item["_password"] else "", item["_text"]):
+                    part = " ".join(part.split())
+                    if part and part not in seen:
+                        seen.add(part)
+                        out.append(part)
+                        size[0] += len(part) + 1
+                return size[0] > TEXT_LIMIT
+            self._walk(window, SEARCH_BUDGET, visit)
+            return "\n".join(out)[:TEXT_LIMIT]
+        return self._run_uia(work, timeout=60)
+
+    # ================= misc =================
+
+    def idle_ms(self) -> int | None:
+        info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+        if not self.api.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        return (self.api.GetTickCount() - info.dwTime) & 0xFFFFFFFF  # both wrap after 49.7 days
+
+    def terminal_paste_combo(self) -> str | None:
+        return None  # type_text sends Unicode keystrokes, terminals included
+
+    def doctor(self) -> list[tuple[str, bool, str]]:
+        rows = []
+        ver = sys.getwindowsversion()
+        rows.append(("Windows", ver.major >= 10, f"{platform.platform()} (build {ver.build})"))
+        try:
+            u = self.api.user32
+            u.GetThreadDpiAwarenessContext.restype = HANDLE
+            u.GetAwarenessFromDpiAwarenessContext.restype, u.GetAwarenessFromDpiAwarenessContext.argtypes = ctypes.c_int, [HANDLE]
+            aw = u.GetAwarenessFromDpiAwarenessContext(u.GetThreadDpiAwarenessContext())
+            rows.append(("DPI awareness", aw == 2, {0: "unaware: координаты будут искажены при масштабе ≠100%",
+                                                     1: "system aware: на мониторах с другим масштабом координаты съедут",
+                                                     2: f"per-monitor ({self.dpi_note})"}.get(aw, str(aw))))
+        except (OSError, AttributeError) as e:
+            rows.append(("DPI awareness", False, str(e)))
+        try:
+            ms = self.monitors()
+            rows.append(("mss / снимок экрана", True, f"{len(ms) - 1} монитор(а), рабочий стол {ms[0]['width']}x{ms[0]['height']}"))
+        except Exception as e:
+            rows.append(("mss / снимок экрана", False, f"{e} (pip install mss)"))
+        try:
+            self._run_uia(lambda: self._uia() and True, timeout=20)
+            rows.append(("UI Automation (comtypes)", True, "работает"))
+        except BackendError as e:
+            rows.append(("UI Automation (comtypes)", False, str(e)))
+        try:
+            admin = bool(ctypes.WinDLL("shell32").IsUserAnAdmin())
+        except (OSError, AttributeError):
+            admin = False
+        rows.append(("права", True, "администратор" if admin else
+                     "обычный пользователь: окна, запущенные от администратора, управлению недоступны (UIPI)"))
+        rows.append(("детектор человека", self.idle_ms() is not None, "GetLastInputInfo"))
+        return rows
