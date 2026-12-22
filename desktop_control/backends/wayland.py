@@ -1,0 +1,971 @@
+"""Linux Wayland backend.
+
+Wayland has no universal API for screenshots, input or window lists, so every subsystem picks
+a tool per compositor (detected from the environment) and doctor() reports each choice:
+
+  screenshots  grim (wlroots) > spectacle (KDE) > org.gnome.Shell.Screenshot > XDG portal > gnome-screenshot
+  mouse        hyprctl movecursor / swaymsg seat cursor (exact) > ydotool (uinput, needs ydotoold)
+  keys, text   wtype (wlroots virtual keyboard, layout-aware, Unicode) > ydotool + wl-copy paste
+  windows      swaymsg / hyprctl / kdotool / GNOME "Window Calls" extension > AT-SPI frames
+
+Coordinates are compositor LOGICAL pixels (what window rects and cursor commands use). With
+output scaling the captured image is resized to logical size, so pixels stay 1:1 with clicks.
+
+Known limits:
+- cursor(): only Hyprland can report the pointer; elsewhere it is the last position WE moved to.
+- idle_ms(): no portable idle query on Wayland, returns None (the server then skips takeover detection).
+- ydotool moves through a virtual relative mouse: pointer acceleration distorts it. Set a flat
+  acceleration profile for the "ydotoold virtual device" or prefer sway/Hyprland native moves.
+- AT-SPI extents on Wayland are often window-relative (GTK4, some Qt) or 0: see _fix_items().
+- GNOME without the Window Calls extension is the weakest path: windows come from AT-SPI frames,
+  whose geometry is frequently 0,0, and focusing relies on AT-SPI grabFocus.
+"""
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+from PIL import Image
+
+from ..keys import MODIFIERS, NAMED
+from .base import Backend, BackendError
+
+SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
+WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
+TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
+             "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
+LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")
+CHROMIUM_LIKE = ("chrome", "chromium", "brave", "msedge", "microsoft-edge", "vivaldi", "opera", "electron")
+APP_DIRS = ["/usr/share/applications", "~/.local/share/applications", "/var/lib/flatpak/exports/share/applications",
+            "~/.local/share/flatpak/exports/share/applications"]
+INSTALL = {  # package names: apt / dnf / pacman
+    "grim": "apt install grim | dnf install grim | pacman -S grim",
+    "ydotool": "apt install ydotool | dnf install ydotool | pacman -S ydotool",
+    "wtype": "apt install wtype | dnf install wtype | pacman -S wtype",
+    "wl-clipboard": "apt install wl-clipboard | dnf install wl-clipboard | pacman -S wl-clipboard",
+    "kdotool": "cargo install kdotool (or AUR kdotool-git)",
+    "pyatspi": "apt install python3-pyatspi | dnf install python3-pyatspi | pacman -S python-atspi",
+}
+
+# ---- Linux input event codes (linux/input-event-codes.h) ----
+EVDEV = {"Escape": 1, "BackSpace": 14, "Tab": 15, "Return": 28, "space": 57, "Caps_Lock": 58, "Print": 99,
+         "Home": 102, "Up": 103, "Prior": 104, "Left": 105, "Right": 106, "End": 107, "Down": 108, "Next": 109,
+         "Insert": 110, "Delete": 111, "Menu": 127,
+         "ctrl": 29, "shift": 42, "alt": 56, "super": 125}
+EVDEV.update({f"F{i}": 58 + i for i in range(1, 11)})
+EVDEV.update({"F11": 87, "F12": 88})
+EVDEV.update({f"F{i}": 170 + i for i in range(13, 25)})  # KEY_F13 = 183
+_ROWS = {"1234567890-=": 2, "qwertyuiop[]": 16, "asdfghjkl;'`": 30, "zxcvbnm,./": 44}
+CHARS: dict[str, tuple[int, bool]] = {}  # char -> (code, needs shift) on a US layout
+for _row, _start in _ROWS.items():
+    for _i, _c in enumerate(_row):
+        CHARS[_c] = (_start + _i, False)
+CHARS["\\"] = (43, False)
+for _c in "abcdefghijklmnopqrstuvwxyz":
+    CHARS[_c.upper()] = (CHARS[_c][0], True)
+for _shifted, _base in zip('!@#$%^&*()_+{}:"~<>?|', "1234567890-=[];'`,./\\"):
+    CHARS[_shifted] = (CHARS[_base][0], True)
+CHARS[" "] = (57, False)
+WTYPE_MODS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "logo"}
+WTYPE_SAFE_CHARS = {"-": "minus", "+": "plus", " ": "space"}  # chars wtype would misparse as options
+
+
+def _split(combo: str) -> tuple[list[str], str]:
+    """'ctrl+shift+t' -> (['ctrl', 'shift'], 't'); the plus key itself survives: 'ctrl++' -> (['ctrl'], '+')."""
+    if combo.endswith("+") and (combo == "+" or combo.endswith("++")):
+        return [m for m in combo[:-2].split("+") if m], "+"
+    *mods, key = combo.split("+")
+    return mods, key
+
+
+def keycodes(combo: str) -> list[int]:
+    """'ctrl+shift+t' -> [29, 42, 20]. Shift is added for shifted characters. Raises on unknown names."""
+    mods, key = _split(combo)
+    codes = []
+    for m in mods:
+        if m not in MODIFIERS:
+            raise BackendError(f"неизвестный модификатор «{m}»")
+        codes.append(EVDEV[m])
+    if key in EVDEV:
+        code, shift = EVDEV[key], False
+    elif len(key) == 1 and key in CHARS:
+        code, shift = CHARS[key]
+    else:
+        raise BackendError(f"неизвестная клавиша «{key}»: ydotool знает латиницу, цифры, знаки US-раскладки и "
+                          "Return/Escape/Tab/F1..F24/стрелки (кириллицу вводи через type_text)")
+    if shift and EVDEV["shift"] not in codes:
+        codes.append(EVDEV["shift"])
+    return codes + [code]
+
+
+def ydotool_key_args(combo: str) -> list[str]:
+    """ydotool >= 1.0 'key' arguments: press all, release in reverse."""
+    codes = keycodes(combo)
+    return [f"{c}:1" for c in codes] + [f"{c}:0" for c in reversed(codes)]
+
+
+def wtype_args(combo: str) -> list[str]:
+    mods, key = _split(combo)
+    args = []
+    for m in mods:
+        if m not in WTYPE_MODS:
+            raise BackendError(f"неизвестный модификатор «{m}»")
+        args += ["-M", WTYPE_MODS[m]]
+    if key in MODIFIERS:
+        args += ["-k", {"ctrl": "Control_L", "alt": "Alt_L", "shift": "Shift_L", "super": "Super_L"}[key]]
+    elif key in NAMED:
+        args += ["-k", key]
+    elif len(key) == 1:
+        args += ["-k", WTYPE_SAFE_CHARS[key]] if key in WTYPE_SAFE_CHARS else [key]
+    else:
+        raise BackendError(f"неизвестная клавиша «{key}»")
+    for m in reversed(mods):
+        args += ["-m", WTYPE_MODS[m]]
+    return args
+
+
+# ---- pure parsers (unit-testable on fabricated JSON) ----
+
+def bbox(mons: list[dict]) -> list[dict]:
+    if not mons:
+        return []
+    l, t = min(m["left"] for m in mons), min(m["top"] for m in mons)
+    r, b = max(m["left"] + m["width"] for m in mons), max(m["top"] + m["height"] for m in mons)
+    return [{"left": l, "top": t, "width": r - l, "height": b - t}] + mons
+
+
+def _mon(x, y, w, h, scale=1.0, swap=False) -> dict:
+    scale = float(scale or 1.0)
+    w, h = (h, w) if swap else (w, h)
+    return {"left": int(x), "top": int(y), "width": round(w / scale), "height": round(h / scale)}
+
+
+def parse_hypr_monitors(data: list) -> list[dict]:
+    return [_mon(m["x"], m["y"], m["width"], m["height"], m.get("scale", 1), m.get("transform", 0) % 2 == 1)
+            for m in data if not m.get("disabled")]
+
+
+def parse_sway_outputs(data: list) -> list[dict]:
+    return [{"left": o["rect"]["x"], "top": o["rect"]["y"], "width": o["rect"]["width"], "height": o["rect"]["height"]}
+            for o in data if o.get("active", True) and o.get("rect")]
+
+
+def parse_wlr_randr(data: list) -> list[dict]:
+    out = []
+    for o in data:
+        mode = next((m for m in o.get("modes", []) if m.get("current")), None)
+        if not o.get("enabled", True) or not mode:
+            continue
+        swap = str(o.get("transform", "normal")).endswith(("90", "270"))
+        out.append(_mon(o["position"]["x"], o["position"]["y"], mode["width"], mode["height"], o.get("scale", 1), swap))
+    return out
+
+
+def parse_kscreen(data: dict) -> list[dict]:
+    out = []
+    for o in data.get("outputs", []):
+        if not (o.get("enabled") and o.get("connected", True)):
+            continue
+        mode = next((m for m in o.get("modes", []) if str(m.get("id")) == str(o.get("currentModeId"))), None)
+        size = (mode or {}).get("size") or o.get("size")
+        if not size:
+            continue
+        out.append(_mon(o["pos"]["x"], o["pos"]["y"], size["width"], size["height"], o.get("scale", 1),
+                        o.get("rotation", 1) in (2, 8)))
+    return out
+
+
+def parse_sway_tree(tree: dict) -> list[dict]:
+    """Walk a `swaymsg -t get_tree` dump into window dicts."""
+    res, desks = [], {}
+
+    def walk(node, ws_num, ws_name):
+        if node.get("type") == "workspace":
+            ws_name = node.get("name", "")
+            ws_num = node.get("num", desks.setdefault(ws_name, len(desks)))
+            if ws_num is None or ws_num < 0:
+                ws_num = desks.setdefault(ws_name, len(desks))
+        if node.get("type") in ("con", "floating_con") and node.get("pid") and not node.get("nodes"):
+            r = node.get("rect", {})
+            app = node.get("app_id") or (node.get("window_properties") or {}).get("class") or ""
+            res.append({"id": str(node["id"]), "title": node.get("name") or "", "app": app, "pid": int(node["pid"]),
+                        "x": r.get("x", 0), "y": r.get("y", 0), "w": r.get("width", 0), "h": r.get("height", 0),
+                        "active": bool(node.get("focused")),
+                        "hidden": ws_name == "__i3_scratch" or node.get("visible") is False,
+                        "desk": -1 if ws_name == "__i3_scratch" else int(ws_num or 0)})
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            walk(child, ws_num, ws_name)
+
+    walk(tree, 0, "")
+    return res
+
+
+def parse_hypr_clients(clients: list, active_addr: str = "") -> list[dict]:
+    res = []
+    for c in clients:
+        if not c.get("mapped", True) or not c.get("address"):
+            continue
+        ws = c.get("workspace") or {}
+        at, size = c.get("at") or [0, 0], c.get("size") or [0, 0]
+        res.append({"id": c["address"], "title": c.get("title", ""), "app": c.get("class") or c.get("initialClass", ""),
+                    "pid": int(c.get("pid") or 0), "x": at[0], "y": at[1], "w": size[0], "h": size[1],
+                    "active": c["address"] == active_addr if active_addr else c.get("focusHistoryID") == 0,
+                    "hidden": bool(c.get("hidden")) or str(ws.get("name", "")).startswith("special"),
+                    "desk": int(ws.get("id", 0))})
+    return res
+
+
+def parse_exec(line: str) -> list[str]:
+    """Desktop-entry Exec value -> argv without field codes (%U, %f, ...)."""
+    try:
+        argv = shlex.split(line)
+    except ValueError:
+        argv = line.split()
+    return [a.replace("%%", "%") for a in argv if not (len(a) == 2 and a[0] == "%")]
+
+
+def window_relative(items: list[dict], win: dict) -> bool:
+    """Heuristic: AT-SPI extents are window-relative when elements sit left of / above the window's
+    on-screen origin (impossible for absolute coordinates of in-window elements), or when they all
+    fit inside the window's own size measured from 0,0 while the window is far from 0,0."""
+    if os.environ.get("DESKTOP_ATSPI_COORDS") in ("absolute", "window"):
+        return os.environ["DESKTOP_ATSPI_COORDS"] == "window"
+    boxes = [i for i in items if i.get("w", 0) > 0 and "x" in i]
+    if not boxes or (win.get("x", 0) <= 0 and win.get("y", 0) <= 0):
+        return False
+    if any(b["x"] < win["x"] - 8 or b["y"] < win["y"] - 8 for b in boxes):
+        return True
+    return False
+
+
+def _fix_items(items: list[dict], win: dict) -> list[dict]:
+    """Make AT-SPI boxes absolute: drop all-zero geometry, add the window origin to relative boxes."""
+    for i in items:
+        if "x" in i and i.get("w", 0) <= 0 and i.get("h", 0) <= 0 and i["x"] == 0 and i["y"] == 0:
+            for k in ("x", "y", "w", "h"):
+                i.pop(k, None)
+    if window_relative(items, win):
+        for i in items:
+            if "x" in i:
+                i["x"] += win["x"]
+                i["y"] += win["y"]
+    return items
+
+
+# ---- system-python snippets (pyatspi and gi live in the system python, not the venv) ----
+
+PORTAL_SHOT = r'''
+import json, os, gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+token = "dc%d" % os.getpid()
+path = "/org/freedesktop/portal/desktop/request/%s/%s" % (bus.get_unique_name()[1:].replace(".", "_"), token)
+loop, res = GLib.MainLoop(), {"code": -1}
+def on(conn, sender, obj, iface, sig, params, *a):
+    code, results = params.unpack()
+    res.update(code=code, uri=results.get("uri", ""))
+    loop.quit()
+bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response", path,
+                     None, Gio.DBusSignalFlags.NONE, on)
+bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot",
+              "Screenshot", GLib.Variant("(sa{sv})", ("", {"handle_token": GLib.Variant("s", token),
+              "interactive": GLib.Variant("b", False)})), GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, -1, None)
+GLib.timeout_add_seconds(60, loop.quit)
+loop.run()
+print(json.dumps(res))
+'''
+
+ATSPI_FRAMES = r'''
+import json, sys, pyatspi
+out = []
+for app in pyatspi.Registry.getDesktop(0):
+    try:
+        pid, aname = app.get_process_id(), app.name or ""
+        n = app.childCount
+    except Exception:
+        continue
+    if aname in ("gnome-shell", "mutter-x11-frames", "xdg-desktop-portal-gnome"):
+        continue
+    for i in range(min(n, 50)):
+        try:
+            w = app.getChildAtIndex(i)
+            if w is None or w.getRoleName() not in ("frame", "dialog", "file chooser", "alert"):
+                continue
+            st = w.getState()
+            e = w.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+            out.append({"pid": pid, "app": aname, "idx": i, "title": w.name or "", "x": e.x, "y": e.y,
+                        "w": e.width, "h": e.height, "active": st.contains(pyatspi.STATE_ACTIVE),
+                        "hidden": st.contains(pyatspi.STATE_ICONIFIED) or not st.contains(pyatspi.STATE_SHOWING)})
+        except Exception:
+            continue
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+ATSPI_FOCUS = r'''
+import json, sys, pyatspi
+pid, idx = int(sys.argv[1]), int(sys.argv[2])
+for app in pyatspi.Registry.getDesktop(0):
+    try:
+        if app.get_process_id() != pid:
+            continue
+        w = app.getChildAtIndex(idx)
+        ok = bool(w.queryComponent().grabFocus())
+        print(json.dumps({"ok": ok}))
+        sys.exit(0)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(0)
+print(json.dumps({"error": "окно не найдено в AT-SPI"}))
+'''
+
+
+def _atspi_path() -> Path:
+    pkg = Path(__file__).resolve().parents[1] / "atspi.py"
+    return pkg if pkg.exists() else Path(__file__).resolve().parents[2] / "atspi.py"
+
+
+class WaylandBackend(Backend):
+    name = "wayland"
+
+    def __init__(self) -> None:
+        env = os.environ
+        desk = (env.get("XDG_CURRENT_DESKTOP") or env.get("XDG_SESSION_DESKTOP") or "").lower()
+        if env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            self.compositor = "hyprland"
+        elif env.get("SWAYSOCK"):
+            self.compositor = "sway"
+        elif env.get("KDE_FULL_SESSION") or "kde" in desk:
+            self.compositor = "kde"
+        elif "gnome" in desk or "unity" in desk:
+            self.compositor = "gnome"
+        else:
+            self.compositor = next((w for w in WLROOTS if w in desk), desk.split(":")[0] or "unknown")
+        self.wlroots = self.compositor in WLROOTS
+        self._shot_method: str | None = None
+        self._mon_cache: tuple[float, list[dict]] | None = None
+        self._last = (0, 0)
+        self._ydo_legacy: bool | None = None
+
+    # ---------------- process helpers ----------------
+    @staticmethod
+    def _run(*cmd: str, stdin: bytes | None = None, timeout: float = 15, check: bool = True,
+             env: dict | None = None) -> bytes:
+        try:
+            p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            raise BackendError(f"{cmd[0]} не ответил за {timeout:g} с")
+        except FileNotFoundError:
+            raise BackendError(f"нет программы {cmd[0]}, запусти doctor")
+        if check and p.returncode != 0:
+            raise BackendError(f"{cmd[0]}: {(p.stderr or p.stdout).decode(errors='replace').strip()[:300] or 'ошибка'}")
+        return p.stdout
+
+    def _json(self, *cmd: str):
+        try:
+            return json.loads(self._run(*cmd, timeout=5))
+        except json.JSONDecodeError:
+            raise BackendError(f"{cmd[0]}: непонятный ответ")
+
+    def _syspy(self, script: str, *args: str, timeout: float = 30):
+        out = self._run(SYS_PY, "-I", "-c", script, *args, timeout=timeout)
+        try:
+            return json.loads(out.decode())
+        except json.JSONDecodeError:
+            raise BackendError("системный python вернул не JSON (нет pyatspi/gi?)")
+
+    @staticmethod
+    def _spawn(*cmd: str) -> None:
+        """Fully detached: inherited pipes make the MCP stdio transport hang on exit."""
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+    @staticmethod
+    def _has(tool: str) -> bool:
+        return shutil.which(tool) is not None
+
+    # ---------------- screen ----------------
+    def monitors(self) -> list[dict]:
+        if self._mon_cache and time.monotonic() - self._mon_cache[0] < 2:
+            return self._mon_cache[1]
+        mons: list[dict] = []
+        probes = []
+        if self.compositor == "hyprland":
+            probes.append((("hyprctl", "monitors", "-j"), parse_hypr_monitors))
+        if self.compositor == "sway":
+            probes.append((("swaymsg", "-r", "-t", "get_outputs"), parse_sway_outputs))
+        if self.compositor == "kde":
+            probes.append((("kscreen-doctor", "-j"), parse_kscreen))
+        probes.append((("wlr-randr", "--json"), parse_wlr_randr))
+        for cmd, parser in probes:
+            if not self._has(cmd[0]):
+                continue
+            try:
+                mons = parser(self._json(*cmd))
+            except (BackendError, KeyError, TypeError, ValueError):
+                mons = []
+            if mons:
+                break
+        if not mons:  # last resort: one monitor the size of a full screenshot
+            img = self._full_shot()
+            mons = [{"left": 0, "top": 0, "width": img.width, "height": img.height}]
+        res = bbox(mons)
+        self._mon_cache = (time.monotonic(), res)
+        return res
+
+    def _shot_methods(self) -> list[str]:
+        order = []
+        if self._has("grim") and self.compositor not in ("gnome", "kde"):
+            order.append("grim")
+        if self._has("spectacle") and self.compositor == "kde":
+            order.append("spectacle")
+        if self.compositor == "gnome" and self._has("gdbus"):
+            order.append("gnome-shell")
+        order.append("portal")
+        if self._has("gnome-screenshot"):
+            order.append("gnome-screenshot")
+        if self._has("grim") and "grim" not in order:
+            order.insert(0, "grim")
+        return order
+
+    def _shot_once(self, method: str) -> Image.Image:
+        if method == "grim":
+            return Image.open(io.BytesIO(self._run("grim", "-t", "png", "-", timeout=10)))
+        if method == "portal":
+            r = self._syspy(PORTAL_SHOT, timeout=70)
+            if r.get("code") != 0 or not r.get("uri"):
+                raise BackendError("портал скриншотов отказал (код %s): подтверди разрешение в диалоге" % r.get("code"))
+            path = Path(unquote(urlparse(r["uri"]).path))
+            try:
+                img = Image.open(path)
+                img.load()
+                return img
+            finally:
+                path.unlink(missing_ok=True)
+        fd, tmp = tempfile.mkstemp(suffix=".png", prefix="dc-shot-")
+        os.close(fd)
+        try:
+            if method == "spectacle":
+                self._run("spectacle", "-b", "-n", "-f", "-o", tmp, timeout=15)
+            elif method == "gnome-shell":
+                self._run("gdbus", "call", "--session", "--dest", "org.gnome.Shell.Screenshot", "--object-path",
+                          "/org/gnome/Shell/Screenshot", "--method", "org.gnome.Shell.Screenshot.Screenshot",
+                          "false", "false", tmp, timeout=10)
+            else:
+                self._run("gnome-screenshot", "-f", tmp, timeout=15)
+            img = Image.open(tmp)
+            img.load()
+            if img.width <= 1:
+                raise BackendError(f"{method}: пустой снимок")
+            return img
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+    def _full_shot(self) -> Image.Image:
+        methods = [self._shot_method] if self._shot_method else self._shot_methods()
+        errors = []
+        for m in methods:
+            try:
+                img = self._shot_once(m)
+                self._shot_method = m
+                return img.convert("RGB")
+            except (BackendError, OSError) as e:
+                errors.append(f"{m}: {e}")
+        self._shot_method = None
+        raise BackendError("скриншот не удался: " + "; ".join(errors) + ". Запусти doctor")
+
+    def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
+        if self._shot_method in (None, "grim") and "grim" in self._shot_methods():
+            try:
+                raw = self._run("grim", "-t", "png", "-g", f"{left},{top} {width}x{height}", "-", timeout=10)
+                img = Image.open(io.BytesIO(raw)).convert("RGB")
+                self._shot_method = "grim"
+                return img if img.size == (width, height) else img.resize((width, height), Image.LANCZOS)
+            except (BackendError, OSError):
+                if self._shot_method == "grim":
+                    raise
+        full = self._full_shot()
+        root = self.monitors()[0]
+        if full.size != (root["width"], root["height"]):  # HiDPI: physical -> logical pixels
+            full = full.resize((root["width"], root["height"]), Image.LANCZOS)
+        x0, y0 = left - root["left"], top - root["top"]
+        return full.crop((x0, y0, x0 + width, y0 + height))
+
+    def cursor(self) -> tuple[int, int]:
+        if self.compositor == "hyprland":
+            try:
+                x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
+                return int(float(x)), int(float(y))
+            except (BackendError, ValueError):
+                pass
+        if self._last == (0, 0):
+            m = self.monitors()[1] if len(self.monitors()) > 1 else self.monitors()[0]
+            return m["left"] + m["width"] // 2, m["top"] + m["height"] // 2
+        return self._last
+
+    # ---------------- ydotool ----------------
+    def _ydo_is_legacy(self) -> bool:
+        """ydotool 0.1.x (Debian/Ubuntu) has key NAMES, `click 1` and no ydotoold; 1.x uses codes."""
+        if self._ydo_legacy is None:
+            try:
+                out = subprocess.run(["ydotool", "help"], capture_output=True, timeout=5)
+                text = (out.stdout + out.stderr).decode(errors="replace")
+                self._ydo_legacy = "recorder" in text
+            except (OSError, subprocess.TimeoutExpired):
+                self._ydo_legacy = False
+        return self._ydo_legacy
+
+    def _ydo_checked(self, *args: str) -> None:
+        if not self._has("ydotool"):
+            raise BackendError(f"нет ydotool для ввода ({INSTALL['ydotool']}); нужен запущенный ydotoold и доступ к /dev/uinput")
+        try:
+            p = subprocess.run(["ydotool", *args], capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            raise BackendError("ydotool не ответил (ydotoold запущен?)")
+        err = p.stderr.decode(errors="replace")
+        if p.returncode != 0 or "failed to" in err.lower() or "terminate called" in err:
+            raise BackendError(f"ydotool: {err.strip()[-300:] or 'ошибка'} (нужен ydotoold и доступ к /dev/uinput)")
+
+    # ---------------- input ----------------
+    def move(self, x: int, y: int) -> None:
+        if self.compositor == "hyprland":
+            out = self._run("hyprctl", "dispatch", "movecursor", str(x), str(y), timeout=5).decode().strip()
+            if out and out != "ok":
+                raise BackendError(f"hyprctl movecursor: {out[:200]}")
+        elif self.compositor == "sway":
+            self._run("swaymsg", "seat", "-", "cursor", "set", str(x), str(y), timeout=5)
+        elif self._ydo_is_legacy():
+            self._ydo_checked("mousemove", str(x), str(y))  # 0.1.x mousemove is absolute (reset + relative)
+        else:
+            try:
+                self._ydo_checked("mousemove", "--absolute", "-x", str(x), "-y", str(y))
+            except BackendError:  # older 1.0 builds: slam into the top-left corner, then move relative
+                self._ydo_checked("mousemove", "-x", "-10000", "-y", "-10000")
+                self._ydo_checked("mousemove", "-x", str(x), "-y", str(y))
+        self._last = (x, y)
+
+    def _hold(self, mods: list[str], down: bool) -> None:
+        codes = [EVDEV[m] for m in mods if m in EVDEV]
+        if not codes:
+            return
+        if self._ydo_is_legacy():
+            raise BackendError("ydotool 0.1.x не умеет держать модификаторы: поставь ydotool >= 1.0")
+        self._ydo_checked("key", *[f"{c}:{1 if down else 0}" for c in (codes if down else reversed(codes))])
+
+    def button(self, button: str, down: bool) -> None:
+        idx = {"left": 0, "right": 1, "middle": 2}.get(button)
+        if idx is None:
+            raise BackendError("button: left, right или middle")
+        if self.compositor == "sway":
+            self._run("swaymsg", "seat", "-", "cursor", "press" if down else "release", f"button{(1, 3, 2)[idx]}")
+        elif self._ydo_is_legacy():
+            raise BackendError("ydotool 0.1.x не умеет держать кнопку мыши (drag): поставь ydotool >= 1.0")
+        else:
+            self._ydo_checked("click", hex(idx | (0x40 if down else 0x80)))
+
+    def click(self, x: int, y: int, button: str = "left", clicks: int = 1, modifiers: list[str] | None = None) -> None:
+        if button not in ("left", "right", "middle"):
+            raise BackendError("button: left, right или middle")
+        mods = list(modifiers or [])
+        bad = [m for m in mods if m not in MODIFIERS]
+        if bad:
+            raise BackendError(f"неизвестные модификаторы: {bad}")
+        self.move(x, y)
+        time.sleep(0.03)
+        held = False
+        try:
+            if mods:
+                self._hold(mods, True)
+                held = True
+            for i in range(max(1, min(clicks, 3))):
+                if i:
+                    time.sleep(0.08)
+                if self.compositor == "sway":
+                    self.button(button, True)
+                    self.button(button, False)
+                elif self._ydo_is_legacy():
+                    self._ydo_checked("click", str({"left": 1, "right": 2, "middle": 3}[button]))
+                else:
+                    idx = {"left": 0, "right": 1, "middle": 2}[button]
+                    self._ydo_checked("click", hex(idx | 0xC0))
+        finally:
+            if held:
+                try:
+                    self._hold(mods, False)
+                except BackendError:
+                    pass
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        if direction not in ("up", "down", "left", "right"):
+            raise BackendError("direction: up, down, left или right")
+        self.move(x, y)
+        n = max(1, min(amount, 30))
+        if self.compositor == "sway":  # sway maps button4..7 to wheel axis events
+            b = {"up": "button4", "down": "button5", "left": "button6", "right": "button7"}[direction]
+            for _ in range(n):
+                self._run("swaymsg", "seat", "-", "cursor", "press", b)
+                self._run("swaymsg", "seat", "-", "cursor", "release", b)
+            return
+        if self._ydo_is_legacy():
+            raise BackendError("ydotool 0.1.x не умеет прокрутку: поставь ydotool >= 1.0 или используй клавиши Page_Down")
+        # REL_WHEEL > 0 is up, REL_HWHEEL > 0 is right
+        dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}[direction]
+        for _ in range(n):
+            self._ydo_checked("mousemove", "--wheel", "-x", str(dx), "-y", str(dy))
+            time.sleep(0.02)
+
+    def _use_wtype(self) -> bool:
+        return self.wlroots and self._has("wtype")
+
+    def keys(self, combos: list[str]) -> None:
+        wtype = self._use_wtype()
+        for i, combo in enumerate(combos):
+            if i:
+                time.sleep(0.06)
+            if wtype:
+                self._run("wtype", *wtype_args(combo), timeout=10)
+            elif self._ydo_is_legacy():
+                raise BackendError("ydotool 0.1.x не принимает коды клавиш: поставь ydotool >= 1.0 или wtype")
+            else:
+                self._ydo_checked("key", *ydotool_key_args(combo))
+
+    def type_text(self, text: str) -> None:
+        if not text:
+            return
+        if self._use_wtype():
+            self._run("wtype", "--", text, timeout=max(10, len(text) / 20))
+            return
+        if not (self._has("wl-copy") and self._has("wl-paste")):
+            raise BackendError(f"для ввода текста нужен wl-clipboard ({INSTALL['wl-clipboard']}) или wtype")
+        combo = self.terminal_paste_combo() or "ctrl+v"
+        primary = combo == "shift+Insert"
+        sel = ["--primary"] if primary else []
+        saved = self._clip_get(sel)
+        data = text.encode()
+        self._clip_set(data, sel)
+        time.sleep(0.05)
+        self.keys([combo])
+        time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
+        try:
+            if self._run("wl-paste", "--no-newline", *sel, timeout=2, check=False) == data:
+                if saved:
+                    self._clip_set(saved[1], sel, saved[0])
+                else:
+                    self._run("wl-copy", "--clear", *sel, timeout=3, check=False)
+        except BackendError:
+            pass
+
+    def _clip_get(self, sel: list[str]) -> tuple[str, bytes] | None:
+        try:
+            types = self._run("wl-paste", "--list-types", *sel, timeout=2, check=False).decode().split()
+        except BackendError:
+            return None
+        for t in ("image/png", "text/html", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain"):
+            if t in types:
+                try:
+                    return t, self._run("wl-paste", "--no-newline", "--type", t, *sel, timeout=3)
+                except BackendError:
+                    return None
+        return None
+
+    @staticmethod
+    def _clip_set(data: bytes, sel: list[str], mime: str = "text/plain;charset=utf-8") -> None:
+        # wl-copy forks a daemon that serves the selection: it must not hold our pipes.
+        try:
+            subprocess.run(["wl-copy", "--type", mime, *sel], input=data, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5, check=True)
+        except (subprocess.SubprocessError, OSError) as e:
+            raise BackendError(f"wl-copy: {e}")
+
+    # ---------------- windows ----------------
+    def windows(self) -> list[dict]:
+        if self.compositor == "sway":
+            return parse_sway_tree(self._json("swaymsg", "-r", "-t", "get_tree"))
+        if self.compositor == "hyprland":
+            try:
+                active = (self._json("hyprctl", "activewindow", "-j") or {}).get("address", "")
+            except BackendError:
+                active = ""
+            return parse_hypr_clients(self._json("hyprctl", "clients", "-j"), active)
+        if self.compositor == "kde" and self._has("kdotool"):
+            return self._kde_windows()
+        if self.compositor == "gnome":
+            ws = self._gnome_ext_windows()
+            if ws is not None:
+                return ws
+        return self._atspi_windows()
+
+    def _kde_windows(self) -> list[dict]:
+        k = lambda *a: self._run("kdotool", *a, timeout=5, check=False).decode().strip()  # noqa: E731
+        active = k("getactivewindow")
+        res = []
+        for wid in k("search", "--limit", "200", ".*").split():
+            geo = {}
+            for line in k("getwindowgeometry", wid).splitlines():
+                key, _, val = line.strip().partition(":")
+                geo[key.strip().lower()] = val.strip()
+            try:
+                x, y = (int(float(v)) for v in geo.get("position", "0,0").split(","))
+                w, h = (int(float(v)) for v in geo.get("geometry", "0x0").split("x"))
+            except ValueError:
+                x = y = w = h = 0
+            pid = k("getwindowpid", wid)
+            res.append({"id": wid, "title": k("getwindowname", wid), "app": k("getwindowclassname", wid),
+                        "pid": int(pid) if pid.isdigit() else 0, "x": x, "y": y, "w": w, "h": h,
+                        "active": wid == active, "hidden": w <= 0, "desk": 0})
+        return res
+
+    def _gnome_ext(self, method: str, *args: str) -> str | None:
+        """Call the 'Window Calls' GNOME Shell extension; None when it is not installed."""
+        if not self._has("gdbus"):
+            return None
+        try:
+            out = self._run("gdbus", "call", "--session", "--dest", "org.gnome.Shell", "--object-path",
+                            "/org/gnome/Shell/Extensions/Windows", "--method",
+                            f"org.gnome.Shell.Extensions.Windows.{method}", *args, timeout=5).decode().strip()
+        except BackendError:
+            return None
+        try:
+            val = ast.literal_eval(out)
+            return val[0] if isinstance(val, tuple) and val else ""
+        except (ValueError, SyntaxError):
+            return None
+
+    def _gnome_ext_windows(self) -> list[dict] | None:
+        raw = self._gnome_ext("List")
+        if raw is None:
+            return None
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        res = []
+        for it in items:
+            if it.get("window_type", 0) not in (0, "0", "NORMAL", None):
+                continue
+            wid = str(it.get("id"))
+            if "x" not in it:
+                try:
+                    it.update(json.loads(self._gnome_ext("Details", wid) or "{}"))
+                except json.JSONDecodeError:
+                    pass
+            res.append({"id": wid, "title": it.get("title", ""), "app": it.get("wm_class") or "",
+                        "pid": int(it.get("pid") or 0), "x": int(it.get("x", 0)), "y": int(it.get("y", 0)),
+                        "w": int(it.get("width", 0)), "h": int(it.get("height", 0)), "active": bool(it.get("focus")),
+                        "hidden": bool(it.get("minimized")) or it.get("in_current_workspace") is False, "desk": 0})
+        return res
+
+    def _atspi_windows(self) -> list[dict]:
+        return [{"id": f"atspi:{f['pid']}:{f['idx']}", "title": f["title"], "app": f["app"], "pid": f["pid"],
+                 "x": f["x"], "y": f["y"], "w": f["w"], "h": f["h"], "active": f["active"], "hidden": f["hidden"],
+                 "desk": 0} for f in self._syspy(ATSPI_FRAMES, timeout=20)]
+
+    def focus(self, window: dict) -> None:
+        wid = str(window["id"])
+        if wid.startswith("atspi:"):
+            _, pid, idx = wid.split(":")
+            r = self._syspy(ATSPI_FOCUS, pid, idx, timeout=15)
+            if not r.get("ok"):
+                raise BackendError(f"не удалось активировать окно через AT-SPI ({r.get('error', 'grabFocus отказал')}); "
+                                   "на GNOME поставь расширение Window Calls или переключись alt+Tab")
+        elif self.compositor == "sway":
+            self._run("swaymsg", f"[con_id={int(wid)}] focus", timeout=5)
+        elif self.compositor == "hyprland":
+            self._run("hyprctl", "dispatch", "focuswindow", f"address:{wid}", timeout=5)
+        elif self.compositor == "kde":
+            self._run("kdotool", "windowactivate", wid, timeout=5)
+        elif self.compositor == "gnome":
+            if self._gnome_ext("Activate", wid) is None:
+                raise BackendError("расширение Window Calls не ответило на Activate")
+        else:
+            raise BackendError(f"активация окон на {self.compositor} не поддерживается")
+
+    # ---------------- launch ----------------
+    @staticmethod
+    def _desktop_files(q: str) -> list[Path]:
+        found: dict[str, Path] = {}
+        for d in APP_DIRS:
+            p = Path(os.path.expanduser(d))
+            if p.is_dir():
+                for f in p.glob("*.desktop"):
+                    if q.lower() in f.stem.lower():
+                        found.setdefault(f.stem, f)
+        return sorted(found.values(), key=lambda f: len(f.stem))
+
+    @staticmethod
+    def _exec_line(path: Path) -> str | None:
+        section = ""
+        try:
+            for line in path.read_text(errors="replace").splitlines():
+                line = line.strip()
+                if line.startswith("["):
+                    section = line
+                elif section == "[Desktop Entry]" and line.startswith("Exec="):
+                    return line[5:]
+        except OSError:
+            return None
+        return None
+
+    def launch(self, app: str, accessibility: bool = True) -> str:
+        if "://" in app or app.startswith(("/", "~")):
+            self._spawn("xdg-open", os.path.expanduser(app))
+            return f"открыто {app}"
+        files = self._desktop_files(app)
+        exact = [f for f in files if f.stem.lower() == app.lower() or f.stem.lower().endswith("." + app.lower())]
+        target = (exact or files or [None])[0]
+        if target is not None:
+            more = f" (ещё похожие: {', '.join(f.stem for f in files[1:4])})" if len(files) > 1 and not exact else ""
+            argv = parse_exec(self._exec_line(target) or "")
+            if accessibility and argv and any(c in " ".join(argv).lower() for c in CHROMIUM_LIKE):
+                self._spawn(*argv, "--force-renderer-accessibility")
+                return f"запущено {target.stem}.desktop с --force-renderer-accessibility{more}"
+            if self._has("gtk-launch"):
+                self._spawn("gtk-launch", target.stem)
+            elif argv:
+                self._spawn(*argv)
+            else:
+                raise BackendError(f"в {target} нет строки Exec, а gtk-launch не установлен")
+            return f"запущено {target.stem}.desktop{more}"
+        if shutil.which(app):
+            extra = ["--force-renderer-accessibility"] if accessibility and any(c in app.lower() for c in CHROMIUM_LIKE) else []
+            self._spawn(app, *extra)
+            return f"запущена программа {app}"
+        raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
+
+    # ---------------- accessibility ----------------
+    def _atspi(self, w: dict, *args: str) -> dict:
+        script = _atspi_path()
+        if not script.exists():
+            raise BackendError("не найден atspi.py")
+        env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
+        try:
+            p = subprocess.run([SYS_PY, "-I", str(script), args[0], str(w.get("pid", 0)), w.get("title", ""), *args[1:]],
+                               capture_output=True, timeout=30, env=env)
+        except subprocess.TimeoutExpired:
+            raise BackendError("дерево доступности не ответило за 30 с (страница слишком большая?)")
+        except FileNotFoundError:
+            raise BackendError(f"нет {SYS_PY} с pyatspi ({INSTALL['pyatspi']})")
+        try:
+            return json.loads(p.stdout.decode())
+        except json.JSONDecodeError:
+            raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'пустой ответ'}")
+
+    def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
+        r = self._atspi(window, "tree", query, role)
+        if r.get("error"):
+            raise BackendError(r["error"] + " (приложение без AT-SPI: работай по screenshot)")
+        return {"window": r.get("window", ""), "items": _fix_items(r.get("items", []), window), "total": r.get("total", 0)}
+
+    def a11y_act(self, window: dict, item: dict) -> dict:
+        if item.get("role") == "password text":
+            return {"error": "password"}
+        r = self._atspi(window, "act", item["path"], item["role"], item["name"])
+        if not r.get("ok") and "x" in r:
+            r = _fix_items([r], window)[0]
+            r.setdefault("x", 0)
+            r.setdefault("y", 0)
+            r.setdefault("w", 0)
+            r.setdefault("h", 0)
+        return r
+
+    def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
+        return self._atspi(window, "set", item["path"], item["role"], item["name"], text)
+
+    def a11y_text(self, window: dict) -> str:
+        r = self._atspi(window, "text")
+        if r.get("error"):
+            raise BackendError(r["error"])
+        return r.get("text", "")
+
+    # ---------------- misc ----------------
+    def idle_ms(self) -> int | None:
+        return None
+
+    def terminal_paste_combo(self) -> str | None:
+        try:
+            app = next((w["app"] for w in self.windows() if w["active"]), "").casefold()
+        except BackendError:
+            return None
+        if any(t in app for t in LEGACY_TERMINALS):
+            return "shift+Insert"
+        if any(t in app for t in TERMINALS) or app.endswith(("ptyxis", "console")):
+            return "ctrl+shift+v"
+        return None
+
+    def doctor(self) -> list[tuple[str, bool, str]]:
+        env = os.environ
+        rows: list[tuple[str, bool, str]] = []
+        rows.append(("сеанс Wayland", bool(env.get("WAYLAND_DISPLAY")),
+                     f'WAYLAND_DISPLAY={env.get("WAYLAND_DISPLAY")}, композитор: {self.compositor}'))
+        try:
+            m = self.monitors()
+            rows.append(("мониторы", True, f"{len(m) - 1} шт., рабочий стол {m[0]['width']}x{m[0]['height']}"))
+        except BackendError as e:
+            rows.append(("мониторы", False, str(e)))
+        try:
+            self._full_shot()
+            note = " (портал мог один раз спросить разрешение)" if self._shot_method == "portal" else ""
+            rows.append(("скриншот", True, f"через {self._shot_method}{note}"))
+        except BackendError as e:
+            hint = {"kde": "spectacle", "gnome": "разреши портал или gnome-screenshot"}.get(self.compositor, INSTALL["grim"])
+            rows.append(("скриншот", False, f"{e}; поставь: {hint}"))
+        mouse = {"hyprland": "hyprctl movecursor", "sway": "swaymsg seat cursor"}.get(self.compositor)
+        ydo = self._has("ydotool")
+        legacy = ydo and self._ydo_is_legacy()
+        sock = env.get("YDOTOOL_SOCKET") or next((s for s in (f'{env.get("XDG_RUNTIME_DIR", "")}/.ydotool_socket',
+                                                              "/tmp/.ydotool_socket") if os.path.exists(s)), "")
+        uinput = os.access("/dev/uinput", os.W_OK)
+        ydo_note = (f"ydotool {'0.1.x (только движение и клики; клавиши, drag, прокрутка требуют 1.x)' if legacy else '1.x'}"
+                    f", сокет ydotoold: {sock or 'не найден'}, /dev/uinput {'доступен' if uinput else 'недоступен'}"
+                    if ydo else f"ydotool не установлен: {INSTALL['ydotool']}")
+        ydo_ok = ydo and (bool(sock) if not legacy else uinput)
+        rows.append(("мышь", bool(mouse) or ydo_ok, mouse or ydo_note))
+        if ydo:
+            rows.append(("ydotool", ydo_ok, ydo_note + "; запусти ydotoold (systemctl --user enable --now ydotool или "
+                         "sudo ydotoold) и дай доступ к /dev/uinput (группа input или udev-правило). "
+                         "Ускорение указателя искажает движения: поставь flat-профиль"))
+        if self._use_wtype():
+            rows.append(("клавиатура и текст", True, "wtype (Unicode, учитывает раскладку)"))
+        else:
+            clip = self._has("wl-copy") and self._has("wl-paste")
+            rows.append(("клавиатура", ydo_ok, "ydotool (коды US-раскладки)" if ydo_ok else ydo_note))
+            rows.append(("ввод текста", clip and ydo_ok, "wl-copy + вставка, буфер восстанавливается" if clip
+                         else f"нет wl-clipboard: {INSTALL['wl-clipboard']}"))
+            if self.wlroots:
+                rows.append(("wtype", False, f"лучше для wlroots: {INSTALL['wtype']}"))
+        rows.append(("позиция курсора", self.compositor == "hyprland",
+                     "hyprctl cursorpos" if self.compositor == "hyprland" else "запоминается последняя позиция, куда двигали мы"))
+        win = {"sway": "swaymsg get_tree", "hyprland": "hyprctl clients"}.get(self.compositor)
+        if self.compositor == "kde":
+            win = "kdotool" if self._has("kdotool") else None
+            if not win:
+                rows.append(("окна", False, f"нет kdotool ({INSTALL['kdotool']}), запасной путь: AT-SPI"))
+        elif self.compositor == "gnome":
+            win = "расширение Window Calls" if self._gnome_ext("List") is not None else None
+            if not win:
+                rows.append(("окна", False, "запасной путь AT-SPI (геометрия часто 0, фокус ненадёжен); "
+                             "поставь GNOME-расширение Window Calls (extensions.gnome.org/extension/4724)"))
+        if win:
+            rows.append(("окна", True, win))
+        try:
+            p = subprocess.run([SYS_PY, "-I", "-c", "import pyatspi"], capture_output=True, timeout=10)
+            ok = p.returncode == 0 and _atspi_path().exists()
+            rows.append(("AT-SPI", ok, f"{SYS_PY}; координаты окно-относительные исправляются эвристикой "
+                         "(DESKTOP_ATSPI_COORDS=absolute|window чтобы задать явно)" if ok else INSTALL["pyatspi"]))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            rows.append(("AT-SPI", False, str(e)))
+        rows.append(("детектор человека", False, "на Wayland нет общего способа узнать простой ввода: пауза при вмешательстве не работает"))
+        rows.append(("запуск приложений", self._has("gtk-launch") and self._has("xdg-open"),
+                     "gtk-launch + xdg-open" if self._has("gtk-launch") else "нет gtk-launch (пакет libgtk-3-bin / gtk3)"))
+        return rows
