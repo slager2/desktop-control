@@ -1,8 +1,12 @@
-# AT-SPI helper for the local agent. Run as: python3 -I -c <this> tree PID TITLE [QUERY [ROLE]]
-#                                         or: python3 -I -c <this> text PID TITLE [PATH]
-#                                         or: python3 -I -c <this> act PID TITLE PATH ROLE NAME
+# AT-SPI helper for desktop-control. Run with the system python (pyatspi):
+#   python3 -I atspi.py tree PID TITLE [QUERY [ROLE]]
+#   python3 -I atspi.py text PID TITLE [PATH]
+#   python3 -I atspi.py act  PID TITLE PATH ROLE NAME
+#   python3 -I atspi.py set  PID TITLE PATH ROLE NAME TEXT
+# Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process.
 # Prints one JSON object on stdout.
 import json
+import os
 import sys
 
 import pyatspi
@@ -24,6 +28,18 @@ STATES = [
 ]
 
 
+def _geom_score(w):
+    g = os.environ.get("ATSPI_GEOM")
+    if not g:
+        return 0
+    try:
+        x, y, ww, hh = map(int, g.split(","))
+        e = w.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+        return abs(e.x - x) + abs(e.y - y) + abs(e.width - ww) + abs(e.height - hh)
+    except Exception:
+        return 10**9
+
+
 def frame(pid, title):
     mine, others = [], []
     for app in pyatspi.Registry.getDesktop(0):
@@ -32,6 +48,10 @@ def frame(pid, title):
             (mine if app.get_process_id() == pid else others).extend(wins)
         except Exception:
             continue
+    if os.environ.get("ATSPI_GEOM") and len(mine) > 1:
+        best = min(mine, key=_geom_score)
+        if _geom_score(best) < 80:  # frame decorations differ a little between WM and toolkit
+            return best
     tests = [
         lambda w: w.name == title,
         lambda w: bool(w.name) and (w.name in title or title in w.name),
@@ -185,6 +205,25 @@ def main():
         print(json.dumps({"window": w.name or "", "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
         return
     path, role, name = sys.argv[4], sys.argv[5], sys.argv[6]
+    if mode == "set":
+        try:
+            node = resolve(w, path)
+            assert node.getRoleName() == role and (node.name or "")[:80] == name
+        except Exception:
+            print(json.dumps({"error": "stale"}))
+            return
+        if role == "password text":
+            print(json.dumps({"error": "password"}))
+            return
+        want = sys.argv[7]
+        try:
+            ok = node.queryEditableText().setTextContents(want)
+            t = node.queryText()
+            got = t.getText(0, t.characterCount)
+            print(json.dumps({"ok": bool(ok), "value": got, "match": got == want}, ensure_ascii=False))
+        except Exception as e:
+            print(json.dumps({"error": f"поле не поддерживает ввод через AT-SPI: {e}"}, ensure_ascii=False))
+        return
     try:
         node = resolve(w, path)
         same = node is not None and node.getRoleName() == role and (node.name or "")[:80] == name
@@ -203,7 +242,13 @@ def main():
                     return
         except Exception:
             pass
-    print(json.dumps({"ok": False}))
+    out = {"ok": False}
+    try:  # fresh position for the mouse fallback, the cached one may be stale
+        e = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+        out.update(x=e.x, y=e.y, w=e.width, h=e.height)
+    except Exception:
+        pass
+    print(json.dumps(out))
 
 
 main()
