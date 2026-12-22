@@ -1,0 +1,666 @@
+"""desktop-control: an MCP server that lets Claude see and drive a desktop.
+
+Platform specifics live in backends/ (X11, Wayland, Windows, macOS); this file holds the tools.
+All x/y that tools take and return are pixels of the latest screenshot; the server maps them
+to real screen pixels. If the human touches the mouse or keyboard while Claude is working,
+actions pause until `resume`.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import time
+
+from mcp.server.fastmcp import FastMCP, Image
+from mcp.types import ToolAnnotations
+from PIL import Image as PILImage, ImageDraw, ImageFont
+
+from . import keys as K
+from . import ocr as OCR
+from .backends import Backend, BackendError, detect
+
+SHOT_WIDTH = int(os.environ.get("DESKTOP_SHOT_WIDTH", "1366"))
+WATCH_SECONDS = 20  # human input this soon after our last action = takeover
+TEXT_ROLES = {"entry", "text", "password text"}
+
+READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+
+mcp = FastMCP(
+    "desktop",
+    instructions=(
+        "Control the user's desktop (Linux X11/Wayland, Windows or macOS). Look first: `screenshot` "
+        "(marks=True numbers clickable elements, from the accessibility tree or OCR, so you can "
+        "`ui_click` them). Every x/y is in pixels of the latest screenshot. Prefer accessibility "
+        "actions (`ui_find`, `ui_click`, `ui_set_text`); for apps without a tree use `find_text` (OCR) "
+        "or pixel clicks; `zoom` reads small text; look=True returns a screenshot after an action; "
+        "`batch` chains sure steps. If a tool says the human took over, stop and ask before `resume`. "
+        "Never type passwords, card numbers or one-time codes, never solve CAPTCHAs, and confirm "
+        "before sending, posting, buying or deleting anything."
+    ),
+)
+
+_backend: Backend | None = None
+_state: dict = {"t_act": None, "paused": False, "tree": None, "view": None, "thumb": None, "last_pos": None}
+
+
+def backend() -> Backend:
+    global _backend
+    if _backend is None:
+        _backend = detect()
+    return _backend
+
+
+def set_backend(b: Backend | None) -> None:
+    """Inject a backend (tests) and reset all cached state."""
+    global _backend
+    _backend = b
+    _state.update(t_act=None, paused=False, tree=None, view=None, thumb=None, last_pos=None)
+
+
+# ---------------- coordinates (pure) ----------------
+
+def make_view(rect: dict, shot_width: int = SHOT_WIDTH, monitor: int = 0) -> dict:
+    """A screenshot frame over a real-pixel rectangle {"left","top","width","height"}."""
+    k = min(1.0, shot_width / rect["width"])
+    return {"monitor": monitor, "left": rect["left"], "top": rect["top"], "w": rect["width"],
+            "h": rect["height"], "k": k}
+
+
+def to_real(v: dict, x: float, y: float) -> tuple[int, int]:
+    return round(v["left"] + x / v["k"]), round(v["top"] + y / v["k"])
+
+
+def to_shot(v: dict, x: float, y: float) -> tuple[int, int]:
+    return round((x - v["left"]) * v["k"]), round((y - v["top"]) * v["k"])
+
+
+def pick_view(monitor: int | None) -> dict:
+    ms = backend().monitors()
+    if monitor is None:
+        if len(ms) <= 2:  # one monitor: [0] and [1] are the same
+            monitor = 0
+        else:
+            cx, cy = backend().cursor()
+            monitor = next((i for i, m in enumerate(ms[1:], 1) if m["left"] <= cx < m["left"] + m["width"]
+                            and m["top"] <= cy < m["top"] + m["height"]), 1)
+    if not 0 <= monitor < len(ms):
+        raise BackendError(f"нет монитора {monitor}, есть 0..{len(ms) - 1} (0 = все)")
+    return make_view(ms[monitor], SHOT_WIDTH, monitor)
+
+
+def view() -> dict:
+    if _state["view"] is None:
+        _state["view"] = pick_view(None)
+    return _state["view"]
+
+
+def real(x, y):
+    return to_real(view(), x, y)
+
+
+def shot(x, y):
+    return to_shot(view(), x, y)
+
+
+# ---------------- pictures ----------------
+
+def grab(left: int, top: int, w: int, h: int) -> PILImage.Image:
+    root = backend().monitors()[0]
+    x0, y0 = max(root["left"], left), max(root["top"], top)
+    x1, y1 = min(root["left"] + root["width"], left + w), min(root["top"] + root["height"], top + h)
+    if x1 <= x0 or y1 <= y0:
+        raise BackendError("область за пределами экрана")
+    return backend().grab(x0, y0, x1 - x0, y1 - y0)
+
+
+def grab_view() -> PILImage.Image:
+    v = view()
+    return grab(v["left"], v["top"], v["w"], v["h"])
+
+
+def thumb() -> bytes:
+    """Tiny fingerprint of the screen, to notice actions that changed nothing."""
+    img = grab_view().resize((96, 54)).convert("L")
+    return hashlib.md5(bytes(p // 8 for p in img.tobytes())).digest()
+
+
+def font(size: int):
+    for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+              "C:/Windows/Fonts/arialbd.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+              "/Library/Fonts/Arial Bold.ttf"):
+        if os.path.exists(f):
+            return ImageFont.truetype(f, size)
+    return ImageFont.load_default()
+
+
+def draw_cursor(img: PILImage.Image) -> None:
+    try:
+        x, y = shot(*backend().cursor())
+    except Exception:
+        return
+    d = ImageDraw.Draw(img)
+    d.ellipse((x - 9, y - 9, x + 9, y + 9), outline=(255, 0, 80), width=2)
+    d.line((x - 14, y, x + 14, y), fill=(255, 0, 80))
+    d.line((x, y - 14, x, y + 14), fill=(255, 0, 80))
+
+
+def draw_grid(img: PILImage.Image, step: int = 100) -> None:
+    d = ImageDraw.Draw(img, "RGBA")
+    f = font(11)
+    for x in range(step, img.width, step):
+        d.line((x, 0, x, img.height), fill=(0, 200, 255, 90))
+        d.text((x + 2, 2), str(x), fill=(0, 120, 255, 255), font=f)
+    for y in range(step, img.height, step):
+        d.line((0, y, img.width, y), fill=(0, 200, 255, 90))
+        d.text((2, y + 2), str(y), fill=(0, 120, 255, 255), font=f)
+
+
+def draw_marks(img: PILImage.Image, items: list[dict]) -> None:
+    d = ImageDraw.Draw(img, "RGBA")
+    f = font(12)
+    for i, it in enumerate(items, 1):
+        if it.get("w", 0) <= 0:
+            continue
+        x0, y0 = shot(it["x"], it["y"])
+        x1, y1 = shot(it["x"] + it["w"], it["y"] + it["h"])
+        color = (0, 200, 120, 235) if it.get("ocr") else (255, 170, 0, 235)
+        d.rectangle((x0, y0, x1, y1), outline=color, width=1)
+        tw = d.textlength(str(i), font=f)
+        d.rectangle((x0, y0, x0 + tw + 4, y0 + 14), fill=color)
+        d.text((x0 + 2, y0), str(i), fill=(0, 0, 0, 255), font=f)
+
+
+def to_image(img: PILImage.Image) -> Image:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return Image(data=buf.getvalue(), format="jpeg")
+
+
+def render(grid: bool = False, marks: list[dict] | None = None, img: PILImage.Image | None = None) -> Image:
+    v = view()
+    img = img or grab_view()
+    if v["k"] < 1:
+        img = img.resize((round(img.width * v["k"]), round(img.height * v["k"])), PILImage.LANCZOS)
+    if marks:
+        draw_marks(img, marks)
+    draw_cursor(img)
+    if grid:
+        draw_grid(img)
+    return to_image(img)
+
+
+# ---------------- human takeover guard ----------------
+
+def guard() -> None:
+    """Refuse to act if the human used mouse or keyboard since our last action.
+
+    Our own synthetic input also resets the OS idle timer, so: idle shorter than the time since
+    our last action means someone else touched the machine. Checked only mid-task (within
+    WATCH_SECONDS of our last action), so chatting between turns never trips it. Backends without
+    an idle clock fall back to "the pointer moved away from where we left it".
+    """
+    if _state["paused"]:
+        raise BackendError("Пауза: человек взял управление. Спроси его, потом вызови resume.")
+    t = _state["t_act"]
+    if t is None or time.monotonic() - t > WATCH_SECONDS:
+        return
+    since = time.monotonic() - t
+    idle = backend().idle_ms()
+    touched = False
+    if idle is not None:
+        touched = idle / 1000 < since - 0.4
+    elif _state["last_pos"] is not None:
+        try:
+            x, y = backend().cursor()
+            lx, ly = _state["last_pos"]
+            touched = abs(x - lx) > 25 or abs(y - ly) > 25
+        except Exception:
+            pass
+    if touched:
+        _state["paused"] = True
+        raise BackendError("Человек тронул мышь или клавиатуру, агент на паузе. Спроси его, потом вызови resume.")
+
+
+def before() -> None:
+    guard()
+    try:
+        _state["thumb"] = thumb()
+    except Exception:
+        _state["thumb"] = None
+
+
+def after(look: bool, msg: str, settle: float = 0.35):
+    """Finish an action: forget stale element numbers, note no-op actions, optionally show the screen."""
+    _state["tree"] = None
+    time.sleep(settle)
+    img = None
+    try:
+        img = grab_view()
+        if _state["thumb"] is not None and hashlib.md5(bytes(p // 8 for p in img.resize((96, 54)).convert("L").tobytes())).digest() == _state["thumb"]:
+            msg += " (экран не изменился: проверь, сработало ли)"
+    except Exception:
+        pass
+    _state["t_act"] = time.monotonic()
+    try:
+        _state["last_pos"] = backend().cursor()
+    except Exception:
+        _state["last_pos"] = None
+    if not look:
+        return msg
+    return [msg, render(img=img)]
+
+
+# ---------------- windows ----------------
+
+def find_window(query: str) -> dict:
+    ws = backend().windows()
+    if not query:
+        for w in ws:
+            if w["active"]:
+                return w
+        raise BackendError("активное окно не найдено, укажи window")
+    try:
+        num = int(query, 0)
+    except ValueError:
+        num = None
+    for w in ws:
+        try:
+            if w["id"] == query or (num is not None and int(w["id"], 0) == num):
+                return w
+        except ValueError:
+            pass
+    q = query.casefold()
+    ranked = []
+    for w in ws:
+        t, c = w["title"].casefold(), w["app"].casefold()
+        if t == q:
+            score = 0
+        elif q in t or q in c:
+            score = 1 if not w["hidden"] else 2
+        else:
+            continue
+        ranked.append((score, not w["active"], w["title"], w))
+    if not ranked:
+        raise BackendError(f"окно «{query}» не найдено, вызови list_windows")
+    return min(ranked, key=lambda r: r[:3])[3]
+
+
+# ---------------- element lists: accessibility tree or OCR ----------------
+
+def load_tree(window: str, query: str = "", role: str = "") -> dict:
+    w = find_window(window)
+    r = backend().a11y_tree(w, query, role)
+    _state["tree"] = {"win": w, "items": r["items"], "total": r["total"], "window": r.get("window") or w["title"]}
+    return _state["tree"]
+
+
+def load_ocr(query: str = "", region: tuple[int, int, int, int] | None = None) -> dict:
+    """OCR the current view (or a real-pixel region) into tree-like items with real coordinates."""
+    v = view()
+    if region:
+        left, top, w, h = region
+    else:
+        left, top, w, h = v["left"], v["top"], v["w"], v["h"]
+    img = grab(left, top, w, h)
+    boxes = OCR.read(img)
+    if query:
+        boxes = OCR.find(boxes, query)
+    items = [{"path": "", "role": "text", "name": b["text"], "states": [], "ocr": True, "score": b["score"],
+              "x": left + b["x"], "y": top + b["y"], "w": b["w"], "h": b["h"]} for b in boxes[:150]]
+    win = {"id": "", "title": "экран (OCR)", "app": "", "pid": 0}
+    _state["tree"] = {"win": win, "items": items, "total": len(boxes), "window": "экран (OCR)"}
+    return _state["tree"]
+
+
+def format_tree(t: dict) -> str:
+    lines = [f'«{t["window"]}»: найдено {t["total"]}, показано {len(t["items"])}']
+    for i, it in enumerate(t["items"], 1):
+        pos = ""
+        if it.get("w", 0) > 0:
+            cx, cy = shot(it["x"] + it["w"] / 2, it["y"] + it["h"] / 2)
+            pos = f" @{cx},{cy}"
+        st = f' [{", ".join(it["states"])}]' if it.get("states") else ""
+        val = f' = «{it["value"]}»' if it.get("value") else ""
+        kind = "текст (OCR)" if it.get("ocr") else it["role"]
+        lines.append(f'{i}. {kind} «{it["name"]}»{val}{st}{pos}')
+    return "\n".join(lines)
+
+
+def tree_item(index: int) -> tuple[dict, dict]:
+    t = _state["tree"]
+    if not t:
+        raise BackendError("номера устарели после действия: вызови ui_find, find_text или screenshot(marks=True)")
+    if not 1 <= index <= len(t["items"]):
+        raise BackendError(f"нет номера {index}, есть 1..{len(t['items'])}")
+    return t["items"][index - 1], t["win"]
+
+
+# ================= tools: looking =================
+
+@mcp.tool(annotations=READ)
+def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = None):
+    """Capture the screen. The red circle is the mouse cursor; every other tool takes pixels of
+    this image. grid=True overlays a labeled 100px grid. marks=True numbers the clickable elements
+    of the active window (accessibility tree; falls back to OCR text boxes, drawn green, when the
+    app exposes no tree) so you can ui_click(number). monitor: 0 = all screens, 1..n = one screen;
+    default = the screen with the cursor."""
+    _state["view"] = pick_view(monitor)
+    v = view()
+    info = (f'{backend().name}, монитор {v["monitor"]} из {len(backend().monitors()) - 1}, {v["w"]}x{v["h"]}, '
+            f'снимок {round(v["w"] * v["k"])}x{round(v["h"] * v["k"])}')
+    img = grab_view()
+    items = None
+    if marks:
+        t = None
+        try:
+            t = load_tree("")
+        except BackendError as e:
+            info += f"\nдерево доступности: {e}"
+        if (t is None or not t["items"]) and OCR.available():
+            t = load_ocr()
+            info += "\nдерева нет, метки по распознанному тексту (OCR)"
+        if t:
+            items = t["items"]
+            info += "\n" + format_tree(t)
+    try:
+        info += f"\nактивное окно: «{find_window('')['title']}»"
+    except BackendError:
+        pass
+    return [info, render(grid, items, img)]
+
+
+@mcp.tool(annotations=READ)
+def zoom(x0: int, y0: int, x1: int, y1: int):
+    """Look closer at a rectangle (screenshot coordinates) at full resolution, e.g. to read small text.
+    Click coordinates stay in the normal screenshot frame."""
+    (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
+    img = grab(min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    if img.width < 700:
+        f = 700 / img.width
+        img = img.resize((700, round(img.height * f)), PILImage.LANCZOS)
+    return [f"увеличено ({x0},{y0})-({x1},{y1})", to_image(img)]
+
+
+@mcp.tool(annotations=READ)
+def find_text(query: str = "", x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None) -> str:
+    """Find text on screen with OCR (works in any app: browsers, Electron, games, images).
+    query: text to look for (case-insensitive; empty = list all text). Optional x0,y0,x1,y1 limit
+    the search to a region (faster). Results are numbered for ui_click (clicks the text's center).
+    Full screen takes a few seconds; a region well under a second."""
+    if not OCR.available():
+        raise BackendError('OCR не установлен: pip install "desktop-control[ocr]"')
+    region = None
+    if None not in (x0, y0, x1, y1):
+        (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
+        region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    t = load_ocr(query, region)
+    if query and not t["items"]:
+        return f"текст «{query}» на экране не найден (OCR). Проверь screenshot или zoom."
+    return format_tree(t)
+
+
+@mcp.tool(annotations=READ)
+def cursor_position() -> str:
+    """Where the mouse pointer is, in screenshot coordinates."""
+    x, y = shot(*backend().cursor())
+    return f"{x},{y}"
+
+
+# ================= tools: mouse =================
+
+@mcp.tool(annotations=ACT)
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False):
+    """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
+    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click."""
+    before()
+    mods = [K.canon_key(m) for m in modifiers.replace("+", " ").split()]
+    bad = [m for m in mods if m not in K.MODIFIERS]
+    if bad:
+        raise BackendError(f"модификаторы: ctrl, alt, shift, super (не {bad})")
+    backend().click(*real(x, y), button=button, clicks=max(1, min(clicks, 3)), modifiers=mods)
+    return after(look, f"клик {button}×{clicks} в {x},{y}")
+
+
+@mcp.tool(annotations=ACT)
+def move_mouse(x: int, y: int, look: bool = False):
+    """Move the pointer to (x, y) without clicking, e.g. to open hover menus or tooltips."""
+    before()
+    backend().move(*real(x, y))
+    return after(look, f"курсор в {x},{y}")
+
+
+@mcp.tool(annotations=ACT)
+def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
+    """Drag with the left button held from (x0, y0) to (x1, y1)."""
+    before()
+    a, b = real(x0, y0), real(x1, y1)
+    be = backend()
+    be.move(*a)
+    be.button("left", True)
+    try:
+        for i in range(1, 13):
+            be.move(a[0] + (b[0] - a[0]) * i // 12, a[1] + (b[1] - a[1]) * i // 12)
+            time.sleep(0.02)
+    finally:
+        be.button("left", False)
+    return after(look, f"перетащено {x0},{y0} → {x1},{y1}")
+
+
+@mcp.tool(annotations=ACT)
+def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False):
+    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches."""
+    before()
+    if direction not in ("up", "down", "left", "right"):
+        raise BackendError("direction: up, down, left или right")
+    backend().scroll(*real(x, y), direction, max(1, min(amount, 30)))
+    return after(look, f"прокрутка {direction}×{amount} в {x},{y}")
+
+
+# ================= tools: keyboard =================
+
+@mcp.tool(annotations=ACT)
+def type_text(text: str, enter: bool = False, look: bool = False):
+    """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
+    clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
+    enter=True presses Enter after. For accessible text fields ui_set_text is more reliable because
+    it reads the value back."""
+    before()
+    backend().type_text(text)
+    if enter:
+        time.sleep(0.15)
+        backend().keys(["Return"])
+    return after(look, f"введено {len(text)} символов" + (" + Enter" if enter else ""), settle=0.1)
+
+
+@mcp.tool(annotations=ACT)
+def key(combo: str, repeat: int = 1, look: bool = False):
+    """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
+    Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
+    pgdn, cmd, win work. repeat repeats the whole sequence. Unknown names raise an error."""
+    before()
+    try:
+        combos = K.parse(combo)
+    except ValueError as e:
+        raise BackendError(str(e))
+    backend().keys(combos * max(1, min(repeat, 50)))
+    return after(look, f"нажато {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""))
+
+
+# ================= tools: windows & apps =================
+
+@mcp.tool(annotations=READ)
+def list_windows() -> str:
+    """Open windows: id, app, title, geometry in screenshot coordinates, flags."""
+    lines = []
+    k = view()["k"]
+    for w in backend().windows():
+        x, y = shot(w["x"], w["y"])
+        flags = "".join([" АКТИВНО" if w["active"] else "", " свёрнуто" if w["hidden"] else "",
+                         " все-столы" if w.get("desk", 0) < 0 else ""])
+        lines.append(f'{w["id"]}  {w["app"]}  «{w["title"]}»  [{x},{y} {round(w["w"] * k)}x{round(w["h"] * k)}]{flags}')
+    return "\n".join(lines) or "окон нет"
+
+
+@mcp.tool(annotations=ACT)
+def focus_window(window: str, look: bool = False):
+    """Bring a window to the front (also un-minimizes). window: id or part of title/app name."""
+    before()
+    w = find_window(window)
+    backend().focus(w)
+    return after(look, f"активировано «{w['title']}»", settle=0.4)
+
+
+@mcp.tool(annotations=ACT)
+def launch(app: str, accessibility: bool = True) -> str:
+    """Start an app by name ("firefox", "telegram", "code"), by command, or open a URL/file with its
+    default handler. accessibility=True starts Chromium/Electron apps (Chrome, Edge, Brave, VS Code,
+    Slack, Discord...) with web-content accessibility on, so ui_find sees their pages.
+    An already running instance usually ignores the flag: restart that app for it."""
+    guard()
+    msg = backend().launch(app, accessibility)
+    _state["t_act"] = time.monotonic()
+    return msg + "; подожди 2-3 с и сделай screenshot"
+
+
+# ================= tools: accessibility =================
+
+@mcp.tool(annotations=READ)
+def ui_find(query: str = "", role: str = "", window: str = "") -> str:
+    """Find clickable/typeable elements via the accessibility tree. query: text in the name;
+    role: e.g. "push button", "entry", "link", "menu item", "check box". Empty query+role lists
+    the window's controls. window: id or title/app part, empty = active window. Numbers are valid
+    for ui_click/ui_set_text until the next action. If an app shows nothing (Chrome/Electron
+    started without accessibility, games), use find_text."""
+    return format_tree(load_tree(window, query, role))
+
+
+@mcp.tool(annotations=ACT)
+def ui_click(index: int, look: bool = False):
+    """Activate element number `index` from the last ui_find / find_text / screenshot(marks=True):
+    the element's own accessible action, or a mouse click at its center (always for OCR text)."""
+    before()
+    it, w = tree_item(index)
+    if it["role"] == "password text":
+        raise BackendError("это поле пароля: его заполняет человек")
+    if it.get("ocr"):
+        backend().click(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2)
+        return after(look, f'клик по тексту «{it["name"]}»')
+    r = backend().a11y_act(w, it)
+    if r.get("error") == "stale":
+        raise BackendError("интерфейс изменился: вызови ui_find заново")
+    if r.get("error"):
+        raise BackendError(r["error"])
+    if r.get("ok"):
+        return after(look, f'«{it["name"]}»: выполнено {r.get("action", "действие")}')
+    box = r if r.get("w", 0) > 0 else it
+    if box.get("w", 0) <= 0:
+        raise BackendError("у элемента нет ни действия, ни видимой области")
+    backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
+    return after(look, f'«{it["name"]}»: клик мышью')
+
+
+@mcp.tool(annotations=ACT)
+def ui_set_text(index: int, text: str, look: bool = False):
+    """Replace the text of field number `index` (from ui_find) through the accessibility API and
+    read it back. Works with any language and never touches the clipboard. Refuses password fields."""
+    before()
+    it, w = tree_item(index)
+    if it.get("ocr"):
+        raise BackendError("это текст из OCR, а не поле: кликни по полю и используй type_text")
+    if it["role"] == "password text":
+        raise BackendError("это поле пароля: его заполняет человек")
+    r = backend().a11y_set_text(w, it, text)
+    if r.get("error") == "stale":
+        raise BackendError("интерфейс изменился: вызови ui_find заново")
+    if r.get("error") == "password":
+        raise BackendError("это поле пароля: его заполняет человек")
+    if r.get("error"):
+        raise BackendError(r["error"] + "; попробуй ui_click по полю и type_text")
+    note = "значение совпало" if r.get("match") else f'ВНИМАНИЕ: в поле «{str(r.get("value", ""))[:120]}»'
+    return after(look, f'поле «{it["name"]}» заполнено, {note}')
+
+
+@mcp.tool(annotations=READ)
+def read_text(window: str = "") -> str:
+    """Read the visible text of a window through the accessibility tree (fast, no screenshot).
+    For apps without a tree use find_text() with no query."""
+    w = find_window(window)
+    text = backend().a11y_text(w)
+    return f'«{w["title"]}»:\n{text or "(текста не видно: попробуй find_text или screenshot)"}'
+
+
+# ================= tools: control =================
+
+BATCHABLE = {"click": click, "move_mouse": move_mouse, "drag": drag, "scroll": scroll, "type_text": type_text,
+             "key": key, "focus_window": focus_window, "ui_click": ui_click, "ui_set_text": ui_set_text}
+
+
+@mcp.tool(annotations=ACT)
+def batch(actions: list[dict], look: bool = True):
+    """Run several actions in one call, stopping at the first error or human takeover.
+    actions: [{"tool": "click", "x": 10, "y": 20}, {"tool": "wait", "seconds": 0.5},
+    {"tool": "type_text", "text": "привет", "enter": true}]. Allowed tools: click, move_mouse, drag,
+    scroll, type_text, key, focus_window, ui_click, ui_set_text, wait. Use only for steps whose
+    outcome you are sure of; returns a screenshot at the end when look=True."""
+    log = []
+    for n, a in enumerate(actions[:50], 1):
+        a = dict(a)
+        name = a.pop("tool", None)
+        try:
+            if name == "wait":
+                time.sleep(max(0.0, min(float(a.get("seconds", 1)), 10.0)))
+                log.append(f"{n}. wait {a.get('seconds', 1)} с")
+                continue
+            fn = BATCHABLE.get(name)
+            if fn is None:
+                raise BackendError(f"нельзя в batch: {name}")
+            a.pop("look", None)
+            log.append(f"{n}. {fn(**a)}")
+        except Exception as e:
+            log.append(f"{n}. ОШИБКА в {name}: {e}. Остальные шаги пропущены.")
+            break
+    text = "\n".join(log)
+    return [text, render()] if look else text
+
+
+@mcp.tool(annotations=READ)
+def wait(seconds: float = 1.0) -> str:
+    """Wait for the UI to settle (max 30 s)."""
+    time.sleep(max(0.0, min(seconds, 30.0)))
+    return f"подождал {seconds} с"
+
+
+@mcp.tool(annotations=ACT)
+def resume() -> str:
+    """Lift the pause after the human took over. Call only after the human agreed."""
+    _state["paused"] = False
+    _state["t_act"] = None
+    return "продолжаю"
+
+
+@mcp.tool(annotations=READ)
+def doctor() -> str:
+    """Check that everything this machine needs is installed and allowed."""
+    rows: list[tuple[str, bool, str]] = []
+    try:
+        be = backend()
+        rows.append(("платформа", True, be.name))
+        rows += be.doctor()
+        v = pick_view(None)
+        rows.append(("снимок экрана", True, f'{len(be.monitors()) - 1} монитор(а), {v["w"]}x{v["h"]}'))
+    except Exception as e:
+        rows.append(("бэкенд", False, str(e)))
+    rows.append(("OCR (find_text)", OCR.available(),
+                 "rapidocr, модель " + os.environ.get("DESKTOP_OCR_LANG", "ESLAV") if OCR.available()
+                 else 'не установлен: pip install "desktop-control[ocr]"'))
+    return "\n".join(f'{"✓" if ok else "✗"} {name}: {detail}' for name, ok, detail in rows)
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

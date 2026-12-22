@@ -1,0 +1,121 @@
+"""The contract every platform backend implements.
+
+Coordinates here are always REAL screen pixels in the virtual-desktop space (the same space
+`monitors()[0]` describes). Scaling to screenshot pixels happens in the server, not here.
+
+Key names are canonical (xdotool/X keysym style): letters/digits as is, "Return", "Escape",
+"Tab", "BackSpace", "Delete", "space", "Up", "Down", "Left", "Right", "Home", "End",
+"Prior" (PageUp), "Next" (PageDown), "Insert", "F1".."F24", modifiers "ctrl", "alt",
+"shift", "super". A combo is "ctrl+shift+t"; a sequence is a list of combos.
+Backends map these names to their native codes and MUST raise BackendError on an unknown
+name instead of silently skipping it.
+
+Window dicts: {"id": str, "title": str, "app": str, "pid": int, "x": int, "y": int, "w": int,
+"h": int, "active": bool, "hidden": bool, "desk": int}. "id" is the backend's own handle as text.
+
+Accessibility items: {"path": str, "role": str, "name": str, "states": [str], "x": int, "y": int,
+"w": int, "h": int, "value": str (optional)}. "path" is an opaque string the same backend can
+resolve again; roles use AT-SPI-like lowercase names where possible ("push button", "entry",
+"link", "menu item", "check box", "radio button", "combo box", "list item", "page tab",
+"text", "password text").
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+
+from PIL import Image
+
+
+class BackendError(RuntimeError):
+    """A readable failure to report to the model (Russian or English text is fine)."""
+
+
+class Backend(ABC):
+    name: str = "base"
+
+    # ---- screen ----
+    @abstractmethod
+    def monitors(self) -> list[dict]:
+        """[{"left","top","width","height"}, ...]; [0] is the whole virtual desktop, [1..] each monitor."""
+
+    @abstractmethod
+    def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
+        """RGB screenshot of a rectangle (already clamped to the desktop by the caller)."""
+
+    @abstractmethod
+    def cursor(self) -> tuple[int, int]:
+        ...
+
+    # ---- input ----
+    @abstractmethod
+    def move(self, x: int, y: int) -> None:
+        ...
+
+    @abstractmethod
+    def click(self, x: int, y: int, button: str = "left", clicks: int = 1, modifiers: list[str] | None = None) -> None:
+        """button: left|right|middle. Modifiers must always be released, even on error."""
+
+    @abstractmethod
+    def button(self, button: str, down: bool) -> None:
+        """Press or release a mouse button at the current position (for drag)."""
+
+    @abstractmethod
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        """direction: up|down|left|right; amount in wheel notches."""
+
+    @abstractmethod
+    def keys(self, combos: list[str]) -> None:
+        """Press each combo in order, e.g. ["ctrl+l"], ["Down", "Down", "Return"]."""
+
+    @abstractmethod
+    def type_text(self, text: str) -> None:
+        """Type arbitrary Unicode into the focused control. May use the clipboard; if so it must
+        restore the previous clipboard content afterwards."""
+
+    # ---- windows & apps ----
+    @abstractmethod
+    def windows(self) -> list[dict]:
+        """Normal application windows only (no docks/desktop), front-to-back order not required."""
+
+    @abstractmethod
+    def focus(self, window: dict) -> None:
+        """Raise, un-minimize and focus."""
+
+    @abstractmethod
+    def launch(self, app: str, accessibility: bool = True) -> str:
+        """Start an app by name/id/command, or open a URL/file with the default handler.
+        Never through a shell. accessibility=True: for Chromium/Electron apps add flags that
+        expose web content to the accessibility API (e.g. --force-renderer-accessibility).
+        Returns a short human-readable note of what was started."""
+
+    # ---- accessibility (optional: raise BackendError("...not supported...") if missing) ----
+    def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
+        """{"window": title, "items": [item...], "total": int}. With query/role: matches ranked
+        best-first (exact name, prefix, substring, value). Without: visible interactive items."""
+        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+
+    def a11y_act(self, window: dict, item: dict) -> dict:
+        """Perform the element's default action. {"ok": True, "action": str} or {"ok": False, "x","y","w","h"}
+        (fresh bounds for a mouse fallback) or {"error": "stale"|text}."""
+        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+
+    def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
+        """Replace a field's text and read it back: {"ok", "value", "match"} or {"error": "stale"|"password"|text}."""
+        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+
+    def a11y_text(self, window: dict) -> str:
+        """Visible text of the window in reading order (<= ~6000 chars)."""
+        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+
+    # ---- misc ----
+    def idle_ms(self) -> int | None:
+        """Milliseconds since the last input from ANY source (synthetic input counts too), or None."""
+        return None
+
+    def terminal_paste_combo(self) -> str | None:
+        """Paste shortcut for the focused app if it is a terminal, else None (backend-specific)."""
+        return None
+
+    @abstractmethod
+    def doctor(self) -> list[tuple[str, bool, str]]:
+        """[(check name, ok, detail/how to fix)]."""
