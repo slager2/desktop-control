@@ -44,6 +44,7 @@ class FakeBackend(Backend):
         self.pos = (100, 200)
         self.idle: int | None = None  # what idle_ms() returns
         self.mons: list[dict] | None = None  # monitors() override: [virtual desktop, monitor 1, ...]
+        self.focus_sticks = True  # focus() really activates the window (False: the WM refuses)
         self.wins = [
             {"id": "0x1", "title": "Mozilla Firefox", "app": "firefox", "pid": 11, "x": 0, "y": 0,
              "w": 1366, "h": 768, "active": True, "hidden": False, "desk": 0},
@@ -103,6 +104,9 @@ class FakeBackend(Backend):
 
     def focus(self, window):
         self.calls.append(("focus", window["id"]))
+        if self.focus_sticks:
+            for w in self.wins:
+                w["active"] = w["id"] == window["id"]
 
     def launch(self, app, accessibility=True):
         self.calls.append(("launch", app, accessibility))

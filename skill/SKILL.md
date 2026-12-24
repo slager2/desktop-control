@@ -14,6 +14,8 @@ with a human, so be precise and brief, and stop when they take over.
    - `marks=True` numbers the clickable elements of the active window. Orange marks come from the
      accessibility tree, green ones from OCR. Act on them with `ui_click(n)`.
    - `grid=True` adds a 100 px grid for aiming by pixels. `zoom(x0, y0, x1, y1)` reads small text.
+   - `screenshot(x0=.., y0=.., x1=.., y1=..)` returns only that part of the screen (cheaper in
+     tokens when you only need to check one area). Coordinates stay those of the full screenshot.
 2. **Act** with the most robust tool that fits:
    | Goal | Tool |
    |---|---|
@@ -24,7 +26,7 @@ with a human, so be precise and brief, and stop when they take over.
    | Type into whatever has focus | `type_text(text, enter=...)` |
    | Shortcuts | `key("ctrl+l")`, `key("Down Down Return")`, `key("ctrl++")` |
    | Switch or start apps | `list_windows`, `focus_window`, `launch` |
-   | Read a window without a screenshot | `read_text(window)` |
+   | Read a window without a screenshot | `read_text(window)`, and `read_text(window, offset=N)` for the rest |
 3. **Verify.** `look=True` returns a screenshot after the action. If a reply says
    "экран не изменился", the action probably missed. Look again instead of repeating it blindly.
 4. **Chain** steps you are sure of with `batch([...])`. Element numbers inside a batch refer to
@@ -62,9 +64,11 @@ Get fresh ones before the next `ui_click`.
   - Letters are case-insensitive (`ctrl+L` = `ctrl+l`). Use `shift+` for an uppercase letter, or `type_text`.
   - An unknown name is an error, never a silent no-op.
   - On **macOS** the app shortcuts use `cmd`: `cmd+l`, `cmd+c`, `cmd+Tab`.
-- **New lines:** in `type_text`, `\n` inserts a line break without submitting on Windows and macOS.
-  On Linux text is pasted, and in a terminal a pasted newline runs the line. Submit with
-  `enter=True` or `key("Return")`.
+- **New lines:** in `type_text`, `\n` inserts a line break without submitting (Shift+Enter in
+  chats) on every platform. In a terminal, multi-line text is refused: send one line with
+  `type_text(line, enter=True)`. To submit anywhere, use `enter=True` or `key("Return")`.
+- `ui_set_text(n, text, enter=True)` brings the element's window to the front before pressing
+  Return, and doesn't press it if that fails.
 - **Multiple monitors:** `screenshot(monitor=n)` picks a screen (0 = all). By default you get the
   screen with the cursor, and `focus_window` follows the window to its screen.
 - **Something broken?** Call `doctor()`. It reports what is missing on this machine.

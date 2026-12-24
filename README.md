@@ -23,14 +23,14 @@ If something breaks on your setup, `doctor()` tells you what is missing. Issues 
 
 | Tool | What it does |
 |---|---|
-| `screenshot(grid, marks, monitor)` | Screenshot 1366 px wide with the cursor marked. `marks=True` numbers the buttons and fields of the active window, using the accessibility tree, or OCR text when the app has no tree. `grid=True` adds a grid for aiming |
+| `screenshot(grid, marks, monitor, x0, y0, x1, y1)` | Screenshot 1366 px wide with the cursor marked. `marks=True` numbers the buttons and fields of the active window, using the accessibility tree, or OCR text when the app has no tree. In Chrome/Electron started without page accessibility the tree holds only the browser frame, so the page below the address bar is marked by OCR too (green marks, at most 120 marks in all). Overlapping number labels move to another corner or are left out. `grid=True` adds a grid for aiming. `x0..y1` return only that part of the screenshot at the same scale, to save tokens while watching one area; coordinates stay those of the full screenshot |
 | `find_text(query, region)` | OCR: finds text anywhere (browser pages, Electron, games, images) so `ui_click` can press it. Reads Russian and Latin |
 | `zoom` | Shows a region at full resolution |
 | `click`, `move_mouse`, `drag`, `scroll` | Mouse actions in screenshot coordinates, converted to real pixels |
 | `type_text` | Types any text: Cyrillic, emoji. Native Unicode input on Windows and macOS; clipboard paste on Linux, with the old clipboard restored afterwards |
-| `key` | `ctrl+l`, `alt+Tab`, `Down Down Return`. An unknown key name is an error, not a silent no-op |
-| `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element by its own action, set a field and read it back, read a window's text |
-| `list_windows`, `focus_window`, `launch` | Windows and apps. `launch` starts Chrome, Edge, VS Code, Slack and Discord with web accessibility on, so their pages show up in `ui_find` |
+| `key` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++` / `ctrl+plus` (zoom in), `ctrl+minus`. Letters are case-insensitive (`ctrl+L` is `ctrl+l`; add `shift` for capitals). An unknown key name is an error, not a silent no-op |
+| `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element by its own action, set a field and read it back, read a window's text. `ui_set_text(enter=True)` brings a background window forward before pressing Enter, and skips Enter if it can't. `read_text(window, offset, limit)` pages long text and says how to get the rest; backends return at most ~6000 characters |
+| `list_windows`, `focus_window`, `launch` | Windows and apps. With several monitors each window is tagged `[мон. N]`. `launch` starts Chrome, Edge, VS Code, Slack and Discord with web accessibility on, so their pages show up in `ui_find` |
 | `batch` | Several actions in one call. Stops at the first error |
 | `doctor` | Checks dependencies and permissions on this machine |
 
@@ -80,9 +80,23 @@ pip install "desktop-control[all] @ git+https://github.com/slager2/desktop-contr
 claude mcp add desktop -s user -- desktop-control
 ```
 
-Settings (environment variables): `DESKTOP_SHOT_WIDTH` (default 1366), `DESKTOP_OCR_LANG`
-(default `ESLAV`: Russian + Latin; also `EN`, `CH`, `LATIN`, `JAPAN`...), and `DESKTOP_BACKEND`
-to force a backend.
+Settings (environment variables):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESKTOP_SHOT_WIDTH` | 1366 | Screenshot width in pixels (never upscaled) |
+| `DESKTOP_SHOT_MAX_EDGE` | 1568 | Longest side of a screenshot |
+| `DESKTOP_SHOT_MAX_PIXELS` | 1150000 | Total pixels of a screenshot |
+| `DESKTOP_OCR_LANG` | `ESLAV` | OCR model: Russian + Latin; also `EN`, `CH`, `LATIN`, `JAPAN`... |
+| `DESKTOP_OCR_MIN_SCORE` | 0.5 | OCR boxes recognised with lower confidence are dropped as junk |
+| `DESKTOP_ATSPI_COORDS` | auto | Wayland: force AT-SPI element boxes to be read as `absolute` or `window`-relative |
+| `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
+
+The two screenshot caps exist because Claude's vision silently shrinks bigger images, and
+then every click lands in the wrong place (portrait monitors and stacked screens hit this
+first). Opus 4.7 and newer accept larger images: there you can raise them, e.g.
+`DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000` together with a larger
+`DESKTOP_SHOT_WIDTH`, for sharper screenshots.
 
 ## Limitations
 

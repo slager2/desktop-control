@@ -29,7 +29,7 @@ def test_view_fields_and_scale():
 
 
 def test_never_upscales():
-    v = make_view({"left": 0, "top": 0, "width": 1280, "height": 1024}, 1366)
+    v = make_view({"left": 0, "top": 0, "width": 1280, "height": 800}, 1366)  # 1.02 MP: under every cap
     assert v["k"] == 1.0
     assert to_real(v, 640, 512) == (640, 512)
     assert to_shot(v, 640, 512) == (640, 512)

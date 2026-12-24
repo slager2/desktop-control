@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
 import time
 
@@ -26,6 +27,11 @@ SHOT_WIDTH = int(os.environ.get("DESKTOP_SHOT_WIDTH", "1366"))
 # Claude's vision downsizes images whose long side exceeds ~1568 px, which would silently break
 # the coordinate mapping on portrait monitors or vertically stacked multi-monitor desktops.
 MAX_EDGE = int(os.environ.get("DESKTOP_SHOT_MAX_EDGE", "1568"))
+# ...and, on many models, images above ~1.15 megapixels (e.g. 1080x1920 portrait at full width).
+# Opus 4.7+ accepts more: DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000.
+MAX_PIXELS = int(os.environ.get("DESKTOP_SHOT_MAX_PIXELS", "1150000"))
+MAX_MARKS = 120  # tree + OCR marks drawn on one screenshot
+TEXT_CAP = 6000  # backends cap a11y_text at about this many characters
 WATCH_SECONDS = 20  # human input this soon after our last action = takeover
 TEXT_ROLES = {"entry", "text", "password text"}
 BUTTONS = ("left", "right", "middle")
@@ -74,9 +80,15 @@ def set_backend(b: Backend | None) -> None:
 
 def make_view(rect: dict, shot_width: int = SHOT_WIDTH, monitor: int = 0) -> dict:
     """A screenshot frame over a real-pixel rectangle {"left","top","width","height"}.
-    The scale k never upscales and keeps the width <= shot_width and the long edge <= MAX_EDGE."""
+    The scale k never upscales and keeps the width <= shot_width, the long edge <= MAX_EDGE and
+    the area <= MAX_PIXELS."""
     w, h = rect["width"], rect["height"]
-    k = min(1.0, shot_width / w, MAX_EDGE / max(w, h, 1))
+    if w <= 0 or h <= 0:
+        k = 1.0
+    else:
+        # floor to 1e-6 so float rounding in sqrt can't put the area a hair above the cap
+        k_area = math.floor(math.sqrt(MAX_PIXELS / (w * h)) * 1e6) / 1e6
+        k = min(1.0, shot_width / w, MAX_EDGE / max(w, h), k_area)
     return {"monitor": monitor, "left": rect["left"], "top": rect["top"], "w": rect["width"],
             "h": rect["height"], "k": k}
 
@@ -96,8 +108,7 @@ def pick_view(monitor: int | None) -> dict:
             monitor = 0
         else:
             cx, cy = backend().cursor()
-            monitor = next((i for i, m in enumerate(ms[1:], 1) if m["left"] <= cx < m["left"] + m["width"]
-                            and m["top"] <= cy < m["top"] + m["height"]), 1)
+            monitor = monitor_at(ms, cx, cy) or 1
     if not 0 <= monitor < len(ms):
         raise BackendError(f"нет монитора {monitor}, есть 0..{len(ms) - 1} (0 = все)")
     return make_view(ms[monitor], SHOT_WIDTH, monitor)
@@ -165,20 +176,40 @@ def draw_cursor(img: PILImage.Image) -> None:
     d.line((x, y - 14, x, y + 14), fill=(255, 0, 80))
 
 
-def draw_grid(img: PILImage.Image, step: int = 100) -> None:
+def draw_grid(img: PILImage.Image, step: int = 100, ox: int = 0, oy: int = 0) -> None:
+    """Grid lines every `step` px of the full screenshot; (ox, oy) is where img sits in it
+    (a crop), so the labels always show full-screenshot coordinates."""
     d = ImageDraw.Draw(img, "RGBA")
     f = font(11)
-    for x in range(step, img.width, step):
-        d.line((x, 0, x, img.height), fill=(0, 200, 255, 90))
-        d.text((x + 2, 2), str(x), fill=(0, 120, 255, 255), font=f)
-    for y in range(step, img.height, step):
-        d.line((0, y, img.width, y), fill=(0, 200, 255, 90))
-        d.text((2, y + 2), str(y), fill=(0, 120, 255, 255), font=f)
+    for x in range((ox // step + 1) * step, ox + img.width, step):
+        d.line((x - ox, 0, x - ox, img.height), fill=(0, 200, 255, 90))
+        d.text((x - ox + 2, 2), str(x), fill=(0, 120, 255, 255), font=f)
+    for y in range((oy // step + 1) * step, oy + img.height, step):
+        d.line((0, y - oy, img.width, y - oy), fill=(0, 200, 255, 90))
+        d.text((2, y - oy + 2), str(y), fill=(0, 120, 255, 255), font=f)
+
+
+def overlaps(a: tuple, b: tuple) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def place_label(box: tuple[int, int, int, int], size: tuple[int, int], taken: list[tuple]) -> tuple | None:
+    """Where to put a number label of `size` (w, h) for element `box` (x0, y0, x1, y1) so it
+    covers no label in `taken`: inside the top-left corner, else inside the bottom-left corner,
+    else just right of the element. None if all three collide (draw the box without a number)."""
+    x0, y0, x1, y1 = box
+    lw, lh = size
+    for cx, cy in ((x0, y0), (x0, y1 - lh), (x1 + 1, y0)):
+        r = (cx, cy, cx + lw, cy + lh)
+        if not any(overlaps(r, t) for t in taken):
+            return r
+    return None
 
 
 def draw_marks(img: PILImage.Image, items: list[dict]) -> None:
     d = ImageDraw.Draw(img, "RGBA")
     f = font(12)
+    taken: list[tuple] = []
     for i, it in enumerate(items, 1):
         if it.get("w", 0) <= 0:
             continue
@@ -187,8 +218,12 @@ def draw_marks(img: PILImage.Image, items: list[dict]) -> None:
         color = (0, 200, 120, 235) if it.get("ocr") else (255, 170, 0, 235)
         d.rectangle((x0, y0, x1, y1), outline=color, width=1)
         tw = d.textlength(str(i), font=f)
-        d.rectangle((x0, y0, x0 + tw + 4, y0 + 14), fill=color)
-        d.text((x0 + 2, y0), str(i), fill=(0, 0, 0, 255), font=f)
+        r = place_label((x0, y0, x1, y1), (round(tw) + 4, 14), taken)
+        if r is None:
+            continue
+        taken.append(r)
+        d.rectangle(r, fill=color)
+        d.text((r[0] + 2, r[1]), str(i), fill=(0, 0, 0, 255), font=f)
 
 
 def to_image(img: PILImage.Image) -> Image:
@@ -197,7 +232,10 @@ def to_image(img: PILImage.Image) -> Image:
     return Image(data=buf.getvalue(), format="jpeg")
 
 
-def render(grid: bool = False, marks: list[dict] | None = None, img: PILImage.Image | None = None) -> Image:
+def render(grid: bool = False, marks: list[dict] | None = None, img: PILImage.Image | None = None,
+           crop: tuple[int, int, int, int] | None = None) -> Image:
+    """The current view as a picture, with marks and cursor. crop=(x0, y0, x1, y1) in screenshot
+    coordinates returns only that part, at the same scale (grid labels stay full-frame)."""
     v = view()
     img = img or grab_view()
     if v["k"] < 1:
@@ -205,9 +243,23 @@ def render(grid: bool = False, marks: list[dict] | None = None, img: PILImage.Im
     if marks:
         draw_marks(img, marks)
     draw_cursor(img)
+    ox = oy = 0
+    if crop:
+        img = img.crop(crop)
+        ox, oy = crop[0], crop[1]
     if grid:
-        draw_grid(img)
+        draw_grid(img, ox=ox, oy=oy)
     return to_image(img)
+
+
+def crop_box(x0: int, y0: int, x1: int, y1: int, size: tuple[int, int]) -> tuple[int, int, int, int]:
+    """A screenshot-coordinate rectangle, ordered and clipped to an image of `size`."""
+    w, h = size
+    ax, bx = sorted((max(0, min(x0, w)), max(0, min(x1, w))))
+    ay, by = sorted((max(0, min(y0, h)), max(0, min(y1, h))))
+    if bx - ax < 1 or by - ay < 1:
+        raise BackendError(f"кроп вне снимка: снимок {w}x{h}")
+    return ax, ay, bx, by
 
 
 # ---------------- human takeover guard ----------------
@@ -226,13 +278,14 @@ def guard() -> None:
     if t is None or time.monotonic() - t > WATCH_SECONDS:
         return
     since = time.monotonic() - t
-    idle = backend().idle_ms()
+    be = backend()
+    idle = be.idle_ms()
     touched = False
     if idle is not None:
         touched = idle / 1000 < since - 0.4
-    elif _state["last_pos"] is not None:
+    elif _state["last_pos"] is not None and getattr(be, "cursor_is_real", True):
         try:
-            x, y = backend().cursor()
+            x, y = be.cursor()
             lx, ly = _state["last_pos"]
             touched = abs(x - lx) > 25 or abs(y - ly) > 25
         except Exception:
@@ -263,12 +316,14 @@ def before() -> None:
         _state["thumb"] = None
 
 
-def after(look: bool, msg: str, settle: float = 0.35):
-    """Finish an action: forget stale element numbers, note no-op actions, optionally show the screen."""
+def after(look: bool, msg: str, settle: float = 0.35, full_settle: bool = False):
+    """Finish an action: forget stale element numbers, note no-op actions, optionally show the screen.
+    Inside batch the settle is shortened to BATCH_SETTLE unless full_settle (e.g. a window switch,
+    where the next step must land in the new window)."""
     _state["tree"] = None
     img = None
     if _state["batch"]:
-        time.sleep(min(settle, BATCH_SETTLE))
+        time.sleep(settle if full_settle else min(settle, BATCH_SETTLE))
         look = False
     else:
         time.sleep(settle)
@@ -362,20 +417,23 @@ def load_ocr(query: str = "", region: tuple[int, int, int, int] | None = None) -
 
 def chromium_content_region(t: dict) -> tuple[int, int, int, int] | None:
     """For a Chromium/Electron window whose tree shows only the browser chrome (renderer
-    accessibility off), the real-pixel rectangle of the page below the toolbar; else None."""
+    accessibility off), the real-pixel rectangle of the page below the toolbar; else None.
+
+    Only the app/class name decides "Chromium-like" (a page title like "Chrome tips" in Firefox
+    must not). The toolbar ends at the lowest address-bar entry in the top 200 px, else 90 px
+    down; page tabs are ignored, since vertical tabs run down the side of the page. Any element starting
+    clearly below the toolbar (past a bookmarks bar) means the page is in the tree: no OCR."""
     w = t["win"]
-    if not (is_chromium_like(w.get("app", "")) or is_chromium_like(w.get("title", ""))):
+    if not is_chromium_like(w.get("app", "")):
         return None
     if w.get("w", 0) <= 0 or w.get("h", 0) <= 0:
         return None
     items = [i for i in t["items"] if i.get("w", 0) > 0]
-    upper = w["y"] + w["h"] / 3
-    bars = [i["y"] + i["h"] for i in items if i["role"] in ("entry", "page tab") and i["y"] < upper]
-    top = max(bars, default=w["y"])
-    content = [i for i in items if i["y"] >= top + 4 and i["y"] < w["y"] + w["h"]]
-    if content and len(t["items"]) > 25:
-        return None  # the page itself is in the tree
+    bars = [i["y"] + i["h"] for i in items if i["role"] == "entry" and w["y"] <= i["y"] < w["y"] + 200]
+    top = max(bars, default=w["y"] + 90)
     bottom = w["y"] + w["h"]
+    if any(i["role"] != "page tab" and top + 40 <= i["y"] < bottom for i in items):
+        return None  # the page itself is in the tree
     if bottom - top < 20:
         return None
     return w["x"], top, w["w"], bottom - top
@@ -408,16 +466,24 @@ def tree_item(index: int) -> tuple[dict, dict]:
 # ================= tools: looking =================
 
 @mcp.tool(annotations=READ)
-def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = None):
+def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = None,
+               x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None):
     """Capture the screen. The red circle is the mouse cursor; every other tool takes pixels of
     this image. grid=True overlays a labeled 100px grid. marks=True numbers the clickable elements
     of the active window (accessibility tree; falls back to OCR text boxes, drawn green, when the
     app exposes no tree) so you can ui_click(number). monitor: 0 = all screens, 1..n = one screen;
-    default = the screen with the cursor."""
+    default = the screen with the cursor. x0,y0,x1,y1 (coordinates of the full screenshot) return
+    only that part, to save tokens when watching one area; coordinates stay those of the full
+    screenshot (use zoom to read small text)."""
     _state["view"] = pick_view(monitor)
     v = view()
+    full = (round(v["w"] * v["k"]), round(v["h"] * v["k"]))
     info = (f'{backend().name}, монитор {v["monitor"]} из {len(backend().monitors()) - 1}, {v["w"]}x{v["h"]}, '
-            f'снимок {round(v["w"] * v["k"])}x{round(v["h"] * v["k"])}')
+            f'снимок {full[0]}x{full[1]}')
+    crop = None
+    if None not in (x0, y0, x1, y1):
+        crop = crop_box(x0, y0, x1, y1, full)
+        info += f"\nкроп ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), координаты как на полном снимке"
     img = grab_view()
     items = None
     if marks:
@@ -434,10 +500,13 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
             if region:
                 try:
                     vr = (v["left"], v["top"], v["w"], v["h"])
-                    x0, y0 = max(region[0], vr[0]), max(region[1], vr[1])
-                    x1 = min(region[0] + region[2], vr[0] + vr[2])
-                    y1 = min(region[1] + region[3], vr[1] + vr[3])
-                    extra, _ = ocr_items(region=(x0, y0, x1 - x0, y1 - y0)) if x1 > x0 and y1 > y0 else ([], 0)
+                    rx0, ry0 = max(region[0], vr[0]), max(region[1], vr[1])
+                    rx1 = min(region[0] + region[2], vr[0] + vr[2])
+                    ry1 = min(region[1] + region[3], vr[1] + vr[3])
+                    room = MAX_MARKS - len(t["items"])
+                    extra = []
+                    if rx1 > rx0 and ry1 > ry0 and room > 0:
+                        extra, _ = ocr_items(region=(rx0, ry0, rx1 - rx0, ry1 - ry0), limit=room)
                 except BackendError:
                     extra = []
                 if extra:
@@ -452,7 +521,7 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         info += f"\nактивное окно: «{find_window('')['title']}»"
     except BackendError:
         pass
-    return [info, render(grid, items, img)]
+    return [info, render(grid, items, img, crop)]
 
 
 @mcp.tool(annotations=READ)
@@ -582,21 +651,43 @@ def key(combo: str, repeat: int = 1, look: bool = False):
 
 @mcp.tool(annotations=READ)
 def list_windows() -> str:
-    """Open windows: id, app, title, geometry in screenshot coordinates, flags."""
+    """Open windows: id, app, title, geometry in screenshot coordinates, flags. With several
+    monitors each window is tagged [мон. N] and its geometry is in the frame of screenshot(monitor=N)."""
     lines = []
-    k = view()["k"]
+    cur = view()
     be = backend()
-    for w in be.windows():
-        x, y = shot(w["x"], w["y"])
+    ms = be.monitors()
+    wins = be.windows()
+    if not wins:
+        return "окон нет"
+    multi = len(ms) > 2 and cur["monitor"] != 0
+    if multi:
+        lines.append(f"координаты: в снимке монитора окна [мон. N]; текущий снимок: монитор {cur['monitor']}")
+    for w in wins:
+        v, tag = cur, ""
+        if len(ms) > 2:
+            mon = monitor_at(ms, w["x"] + w["w"] / 2, w["y"] + w["h"] / 2)
+            if mon is not None:
+                tag = f" [мон. {mon}]"
+                if multi:
+                    v = make_view(ms[mon], SHOT_WIDTH, mon)
+        k = v["k"]
+        x, y = to_shot(v, w["x"], w["y"])
         desk = w.get("desk", 0)
         where = ""
         if desk == -1 and be.name == "x11":  # _NET_WM_DESKTOP 0xFFFFFFFF = sticky
             where = " все-столы"
         elif desk == -1 and be.name == "wayland":  # sway's __i3_scratch
             where = " scratchpad"
-        flags = "".join([" АКТИВНО" if w["active"] else "", " свёрнуто" if w["hidden"] else "", where])
+        flags = "".join([tag, " АКТИВНО" if w["active"] else "", " свёрнуто" if w["hidden"] else "", where])
         lines.append(f'{w["id"]}  {w["app"]}  «{w["title"]}»  [{x},{y} {round(w["w"] * k)}x{round(w["h"] * k)}]{flags}')
-    return "\n".join(lines) or "окон нет"
+    return "\n".join(lines)
+
+
+def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
+    """Number (1..n) of the monitor in `ms` (monitors() list) containing the point, or None."""
+    return next((i for i, m in enumerate(ms[1:], 1) if m["left"] <= x < m["left"] + m["width"]
+                 and m["top"] <= y < m["top"] + m["height"]), None)
 
 
 @mcp.tool(annotations=ACT)
@@ -609,7 +700,7 @@ def focus_window(window: str, look: bool = False):
     mon = follow_window(w)
     if mon is not None:
         msg += f", снимки теперь с монитора {mon}"
-    return after(look, msg, settle=0.4)
+    return after(look, msg, settle=0.4, full_settle=True)
 
 
 def follow_window(w: dict) -> int | None:
@@ -621,8 +712,7 @@ def follow_window(w: dict) -> int | None:
             return None
         fresh = next((x for x in backend().windows() if x["id"] == w["id"]), w)  # minimized: real geometry now
         cx, cy = fresh["x"] + fresh["w"] / 2, fresh["y"] + fresh["h"] / 2
-        mon = next((i for i, m in enumerate(ms[1:], 1) if m["left"] <= cx < m["left"] + m["width"]
-                    and m["top"] <= cy < m["top"] + m["height"]), None)
+        mon = monitor_at(ms, cx, cy)
         if mon is None or view()["monitor"] == mon:
             return None
         _state["view"] = make_view(ms[mon], SHOT_WIDTH, mon)
@@ -710,21 +800,60 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False):
         raise BackendError(r["error"] + "; попробуй ui_click по полю и type_text")
     note = "значение совпало" if r.get("match") else f'ВНИМАНИЕ: в поле «{str(r.get("value", ""))[:120]}»'
     if enter and r.get("match"):
-        time.sleep(0.1)
-        backend().keys(["Return"])
-        note += " + Enter"
+        # the value is set through the API even in a background window, but Return goes to
+        # whatever has keyboard focus: bring the field's window forward first
+        if ensure_active(w):
+            time.sleep(0.1)
+            backend().keys(["Return"])
+            note += " + Enter"
+        else:
+            note += f"; Enter НЕ нажат: окно «{w['title']}» не стало активным (focus_window, потом key Return)"
     elif enter:
         note += "; Enter НЕ нажат, раз значение не совпало"
     return after(look, f'поле «{it["name"]}» заполнено, {note}')
 
 
+def is_active(w: dict) -> bool:
+    return any(x["id"] == w["id"] and x["active"] for x in backend().windows())
+
+
+def ensure_active(w: dict) -> bool:
+    """Focus window w if it isn't active; True if it is active afterwards."""
+    try:
+        if is_active(w):
+            return True
+        backend().focus(w)
+        time.sleep(0.3)
+        return is_active(w)
+    except Exception:
+        return False
+
+
 @mcp.tool(annotations=READ)
-def read_text(window: str = "") -> str:
+def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
     """Read the visible text of a window through the accessibility tree (fast, no screenshot).
+    Long text comes in pages: offset/limit in characters; the reply says how to get the rest.
     For apps without a tree use find_text() with no query."""
     w = find_window(window)
-    text = backend().a11y_text(w)
-    return f'«{w["title"]}»:\n{text or "(текста не видно: попробуй find_text или screenshot)"}'
+    text = backend().a11y_text(w) or ""
+    if not text:
+        return f'«{w["title"]}»:\n(текста не видно: попробуй find_text или screenshot)'
+    total = len(text)
+    offset = max(0, min(offset, total))
+    limit = max(1, limit)
+    part = text[offset:offset + limit]
+    notes = []
+    end = offset + len(part)
+    if offset > 0 or end < total:
+        notes.append(f"показано {len(part)} из {total} символов" + (f", с {offset}-го" if offset else ""))
+    if end < total:
+        win = f'window="{window}", ' if window else ""
+        notes[-1] += f", продолжение: read_text({win}offset={end})"
+    if total >= TEXT_CAP:
+        notes.append(f"приложение отдаёт не больше ~{TEXT_CAP} символов, текст мог быть обрезан: "
+                     "для остального прокрути окно или используй find_text")
+    tail = "".join(f"\n({n})" for n in notes)
+    return f'«{w["title"]}»:\n{part}{tail}'
 
 
 # ================= tools: control =================
@@ -798,7 +927,9 @@ def doctor() -> str:
         rows += be.doctor()
     except Exception as e:
         rows.append(("бэкенд", False, str(e)))
-    if be is not None and not any("снимок" in n.lower() or "screenshot" in n.lower() for n, _, _ in rows):
+    # Never decide this by row names: they are localized ("скриншот" slipped past a "снимок" check
+    # and the probe below then hit the GNOME portal, hanging install for a minute).
+    if be is not None and not getattr(be, "doctor_covers_screenshot", False):
         try:
             v = pick_view(None)
             root = be.monitors()[0]
@@ -807,7 +938,10 @@ def doctor() -> str:
                          f'{len(be.monitors()) - 1} монитор(а), {v["w"]}x{v["h"]}, пробный снимок {img.width}x{img.height}'))
         except Exception as e:
             rows.append(("снимок экрана", False, str(e) or type(e).__name__))
-    if be is not None and guard_blind():
+    takeover_reported = be is not None and (
+        getattr(be, "doctor_covers_takeover", False) or be.name == "wayland"
+        or any("вмешател" in f"{n} {d}".lower() for n, _, d in rows))
+    if be is not None and guard_blind() and not takeover_reported:
         rows.append(("пауза при вмешательстве", False, "бэкенд не видит ни простоя, ни реального курсора"))
     rows.append(("OCR (find_text)", OCR.available(),
                  "rapidocr, модель " + os.environ.get("DESKTOP_OCR_LANG", "ESLAV") if OCR.available()

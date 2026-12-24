@@ -106,7 +106,20 @@ def test_make_view_caps_long_edge(w, h):
     v = server.make_view({"left": 0, "top": 0, "width": w, "height": h}, 1366)
     assert round(w * v["k"]) <= 1366
     assert max(round(w * v["k"]), round(h * v["k"])) <= server.MAX_EDGE
+    assert w * h * v["k"] ** 2 <= server.MAX_PIXELS
     assert v["k"] <= 1.0
+
+
+@pytest.mark.parametrize("w, h", [(0, 1080), (1920, 0), (-5, -5)])
+def test_make_view_degenerate_rect(w, h):
+    assert server.make_view({"left": 0, "top": 0, "width": w, "height": h}, 1366)["k"] == 1.0
+
+
+def test_make_view_pixel_cap_follows_setting(monkeypatch):
+    monkeypatch.setattr(server, "MAX_PIXELS", 3_750_000)
+    monkeypatch.setattr(server, "MAX_EDGE", 2576)
+    v = server.make_view({"left": 0, "top": 0, "width": 1080, "height": 1920}, 2000)
+    assert v["k"] == 1.0
 
 
 def test_portrait_screenshot_fits_vision_limit(fake):
@@ -340,9 +353,32 @@ def test_doctor_probes_a_real_grab(fake):
 
 
 def test_doctor_does_not_duplicate_backend_screenshot_row(fake, monkeypatch):
+    # the REAL row text of the Wayland backend: a name match ("снимок"/"screenshot") missed it
+    monkeypatch.setattr(fake, "doctor", lambda: [("скриншот", True, "grim")])
+    fake.doctor_covers_screenshot = True
+    monkeypatch.setattr(server, "pick_view", lambda m: pytest.fail("pick_view may hit the portal"))
+    out = server.doctor()
+    assert "снимок экрана" not in out and "скриншот" in out
+    assert not calls(fake, "grab")
+
+
+def test_doctor_row_names_do_not_matter(fake, monkeypatch):
+    """Without the flag the server probes, whatever the backend rows are called."""
     monkeypatch.setattr(fake, "doctor", lambda: [("screenshot (grim)", True, "ok")])
     out = server.doctor()
-    assert "снимок экрана" not in out and "screenshot (grim)" in out
+    assert "снимок экрана" in out and calls(fake, "grab")
+
+
+@pytest.mark.parametrize("name, rows", [
+    ("wayland", []),
+    ("fake", [("ввод", False, "нет libXss: пауза при вмешательстве не сработает")]),
+])
+def test_doctor_no_duplicate_takeover_row(fake, monkeypatch, name, rows):
+    fake.name = name
+    fake.cursor_is_real = False
+    monkeypatch.setattr(fake, "doctor", lambda: list(rows))
+    out = server.doctor()
+    assert "✗ пауза при вмешательстве" not in out
 
 
 # ---------- ocr module ----------
