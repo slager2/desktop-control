@@ -22,21 +22,8 @@ from PIL import Image
 
 from ..a11y import matcher
 from ..apps import is_chromium_like
-from ..keys import MODIFIERS
+from ..keys import MODIFIERS, PUNCT_CHAR
 from .base import Backend, BackendError
-
-try:
-    from ..keys import PUNCT_CHAR, PUNCT_NAMES
-except ImportError:  # older keys.py: same table, kept in sync with the shared key contract
-    PUNCT_CHAR = {
-        "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
-        "semicolon": ";", "apostrophe": "'", "grave": "`", "bracketleft": "[", "bracketright": "]",
-        "less": "<", "greater": ">", "question": "?", "exclam": "!", "at": "@", "numbersign": "#",
-        "dollar": "$", "percent": "%", "asciicircum": "^", "ampersand": "&", "asterisk": "*",
-        "parenleft": "(", "parenright": ")", "underscore": "_", "colon": ":", "quotedbl": '"', "bar": "|",
-        "braceleft": "{", "braceright": "}", "asciitilde": "~",
-    }
-    PUNCT_NAMES = frozenset(PUNCT_CHAR)
 
 # Fixed-width types so the struct layouts are right on Windows and checkable on Linux.
 DWORD, LONG, WORD, UINT = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint32
@@ -157,7 +144,13 @@ def resolve_vk(name: str, scan) -> tuple[int, bool]:
     """Canonical key name -> (virtual key, needs shift). scan(ch) is VkKeyScanExW for the current
     layout: returns a short, -1 if the char is not on the layout, bit 0x100 = shift.
     Letters and digits use the fixed VK_A..Z / VK_0..9 codes (layout independent) and never add
-    shift: "ctrl+L" means ctrl+l, not ctrl+shift+l."""
+    shift: "ctrl+L" means ctrl+l, not ctrl+shift+l.
+
+    Layout caveat: punctuation is looked up in the foreground window's keyboard layout. On a
+    non-US layout (Russian, for one) a character may sit on another physical key than on US
+    ("ctrl+period" presses the key that types "." there, which on ЙЦУКЕН is the US "/" key), and
+    characters missing from the layout ("[", "`", "~" on Russian) raise BackendError instead of
+    pressing a wrong key. Switch the layout to English for such shortcuts, or use type_text."""
     if name in VK:
         return VK[name], False
     ch = PUNCT_CHAR.get(name, name)
@@ -167,7 +160,8 @@ def resolve_vk(name: str, scan) -> tuple[int, bool]:
         return ord(ch.upper()), False
     r = scan(ch)
     if r is None or r == -1 or (r & 0xFF) == 0xFF:
-        raise BackendError(f"клавиши «{name}» нет в текущей раскладке")
+        raise BackendError(f"символа «{ch}» (клавиша «{name}») нет в текущей раскладке клавиатуры: "
+                           "переключи раскладку на английскую для этого сочетания или введи текст через type_text")
     return r & 0xFF, bool(r & 0x100)
 
 
@@ -243,6 +237,7 @@ class _Api:
 
 class WindowsBackend(Backend):
     name = "windows"
+    doctor_covers_screenshot = True  # doctor() grabs 32x32 through mss
 
     def __init__(self):
         if sys.platform != "win32":
@@ -352,7 +347,7 @@ class WindowsBackend(Backend):
         if spec is None:
             raise BackendError("direction: up, down, left или right")
         self.move(x, y)
-        for _ in range(max(1, amount)):
+        for _ in range(max(1, min(int(amount), 30))):
             self._send([self._mouse(spec[0], data=spec[1] * WHEEL_DELTA)])
             time.sleep(0.02)
 
@@ -828,9 +823,21 @@ class WindowsBackend(Backend):
             rows.append(("DPI awareness", False, str(e)))
         try:
             ms = self.monitors()
+            img = self.grab(ms[0]["left"], ms[0]["top"], 32, 32)  # a real grab, not just the monitor list
+            if img.size != (32, 32):
+                raise BackendError(f"снимок вернул {img.size[0]}x{img.size[1]} вместо 32x32")
             rows.append(("mss / снимок экрана", True, f"{len(ms) - 1} монитор(а), рабочий стол {ms[0]['width']}x{ms[0]['height']}"))
         except Exception as e:
             rows.append(("mss / снимок экрана", False, f"{e} (pip install mss)"))
+        try:
+            hkl = self.api.GetKeyboardLayout(self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None))
+            lang = (hkl or 0) & 0xFFFF
+            us = lang == 0x0409
+            rows.append(("раскладка", True, "английская (US): знаки в сочетаниях клавиш совпадают с US" if us else
+                         f"LANGID 0x{lang:04x}: знаки препинания в key() идут по текущей раскладке; "
+                         "каких-то символов в ней может не быть (будет ошибка) — для таких сочетаний включи английскую"))
+        except Exception as e:
+            rows.append(("раскладка", True, f"не определена: {e}"))
         try:
             self._run_uia(lambda: self._uia() and True, timeout=20)
             rows.append(("UI Automation (comtypes)", True, "работает"))

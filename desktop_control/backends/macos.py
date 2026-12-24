@@ -26,21 +26,8 @@ from PIL import Image
 
 from ..a11y import matcher
 from ..apps import is_chromium_like
-from ..keys import canon_key, split
+from ..keys import PUNCT_CHAR, canon_key, split
 from .base import Backend, BackendError
-
-try:
-    from ..keys import PUNCT_CHAR, PUNCT_NAMES
-except ImportError:  # older keys.py: same table, kept in sync with the shared key contract
-    PUNCT_CHAR = {
-        "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
-        "semicolon": ";", "apostrophe": "'", "grave": "`", "bracketleft": "[", "bracketright": "]",
-        "less": "<", "greater": ">", "question": "?", "exclam": "!", "at": "@", "numbersign": "#",
-        "dollar": "$", "percent": "%", "asciicircum": "^", "ampersand": "&", "asterisk": "*",
-        "parenleft": "(", "parenright": ")", "underscore": "_", "colon": ":", "quotedbl": '"', "bar": "|",
-        "braceleft": "{", "braceright": "}", "asciitilde": "~",
-    }
-    PUNCT_NAMES = frozenset(PUNCT_CHAR)
 
 # ---- keys (Carbon kVK_* virtual keycodes, ANSI layout) ----
 ANSI = {
@@ -148,6 +135,7 @@ def _s(v) -> str:
 
 class MacBackend(Backend):
     name = "macos"
+    doctor_covers_screenshot = True  # doctor() checks Screen Recording and grabs 32x32
 
     def __init__(self) -> None:
         try:
@@ -331,7 +319,7 @@ class MacBackend(Backend):
         # for that setting is applied here. If a future macOS starts inverting them, flip dy/dx here.
         self.move(x, y)
         make = getattr(Q, "CGEventCreateScrollWheelEvent2", None)  # 10.13+, not variadic
-        for _ in range(max(1, min(int(amount), 50))):  # one notch ~ 3 lines, like an X11 wheel click
+        for _ in range(max(1, min(int(amount), 30))):  # one notch ~ 3 lines, like an X11 wheel click
             if make is not None:
                 ev = make(None, Q.kCGScrollEventUnitLine, 2, dy * 3, dx * 3, 0)
             else:
@@ -964,6 +952,9 @@ class MacBackend(Backend):
             rows.append(("заголовки окон", False, str(e)))
         try:
             mons = self.monitors()
+            img = self.grab(mons[0]["left"], mons[0]["top"], 32, 32)  # a real grab, not just the display list
+            if img.size[0] < 1 or img.size[1] < 1:
+                raise BackendError("пустой снимок")
             rows.append(("снимок экрана", True, f"{len(mons) - 1} дисплей(я), {mons[0]['width']}x{mons[0]['height']} px, "
                                                f"масштаб {self._scale():g}"))
         except Exception as e:

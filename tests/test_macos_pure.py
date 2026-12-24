@@ -3,11 +3,7 @@ import pytest
 
 from desktop_control.backends import macos as m
 from desktop_control.backends.base import BackendError
-
-try:
-    from desktop_control.keys import PUNCT_CHAR, PUNCT_NAMES
-except ImportError:
-    PUNCT_CHAR, PUNCT_NAMES = m.PUNCT_CHAR, m.PUNCT_NAMES
+from desktop_control.keys import PUNCT_CHAR, PUNCT_NAMES
 
 SHIFT = m.MOD_FLAG["shift"]
 kVK_ANSI_Equal, kVK_ANSI_Minus, kVK_ANSI_L, kVK_ANSI_1 = 0x18, 0x1B, 0x25, 0x12
@@ -88,3 +84,28 @@ def test_plan_tiny_limit_has_no_empty_chunks():
 def test_matcher_is_shared():
     from desktop_control import a11y
     assert m.matcher is a11y.matcher
+
+
+def test_scroll_clamps_amount(monkeypatch):
+    class Q:
+        kCGScrollEventUnitLine = 0
+
+        @staticmethod
+        def CGEventCreateScrollWheelEvent2(*a):
+            return a
+
+    b = object.__new__(m.MacBackend)
+    b.Q = Q
+    posted = []
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    b.move = lambda x, y: None
+    b._post = lambda ev, flags=None: posted.append(ev)
+    b.scroll(0, 0, "down", 1000)
+    assert len(posted) == 30 and posted[0][3] == -3
+    posted.clear()
+    b.scroll(0, 0, "up", 0)
+    assert len(posted) == 1
+
+
+def test_doctor_covers_screenshot():
+    assert m.MacBackend.doctor_covers_screenshot is True

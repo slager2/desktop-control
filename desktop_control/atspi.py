@@ -124,8 +124,9 @@ def walk(node, path, out, count, match=None):
 
 
 def text(node, out, seen, budget):
-    """Visible text of a subtree in reading order: names and Text contents."""
-    if budget[0] <= 0 or sum(map(len, out)) > TEXT_LIMIT:
+    """Visible text of a subtree in reading order: names and Text contents.
+    budget = [nodes left, characters collected so far] (a running total, not a re-sum per node)."""
+    if budget[0] <= 0 or budget[1] > TEXT_LIMIT:
         return
     budget[0] -= 1
     try:
@@ -144,6 +145,7 @@ def text(node, out, seen, budget):
             if p and p not in seen:
                 seen.add(p)
                 out.append(p)
+                budget[1] += len(p)
         n = node.childCount
     except Exception:
         return
@@ -189,7 +191,7 @@ def main():
         except Exception:
             print(json.dumps({"error": "stale"}))
             return
-        text(node, out, set(), [SEARCH_BUDGET])
+        text(node, out, set(), [SEARCH_BUDGET, 0])
         print(json.dumps({"window": w.name or "", "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
         return
     path, role, name = sys.argv[4], sys.argv[5], sys.argv[6]
@@ -219,6 +221,9 @@ def main():
         same = False
     if not same:
         print(json.dumps({"error": "stale"}))
+        return
+    if role == "password text":  # the server refuses too; never touch a password field from here
+        print(json.dumps({"error": "password"}))
         return
     out = {"ok": False}
     if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses

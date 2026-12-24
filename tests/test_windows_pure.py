@@ -3,11 +3,7 @@ import pytest
 
 from desktop_control.backends import windows as w
 from desktop_control.backends.base import BackendError
-
-try:
-    from desktop_control.keys import PUNCT_CHAR, PUNCT_NAMES
-except ImportError:
-    PUNCT_CHAR, PUNCT_NAMES = w.PUNCT_CHAR, w.PUNCT_NAMES
+from desktop_control.keys import PUNCT_CHAR, PUNCT_NAMES
 
 UNI_UP = [("unicode", ord("a"), False), ("unicode", ord("a"), True)]
 
@@ -141,6 +137,11 @@ def test_unknown_or_missing_keys_raise():
         w.resolve_vk("plus", lambda ch: None)
 
 
+def test_char_missing_from_layout_names_it():
+    with pytest.raises(BackendError, match="раскладк"):
+        w.resolve_vk("bracketleft", lambda ch: -1)  # "[" on a Russian layout
+
+
 def test_non_ascii_char_uses_layout():
     assert w.resolve_vk("ж", lambda ch: 0xBA) == (0xBA, False)
 
@@ -171,3 +172,22 @@ def test_is_web_app_detects_electron_asar(tmp_path):
 def test_matcher_is_shared():
     from desktop_control import a11y
     assert w.matcher is a11y.matcher
+
+
+# ---------- backend-level guards ----------
+
+def test_scroll_clamps_amount(monkeypatch):
+    b = object.__new__(w.WindowsBackend)
+    sent = []
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b.move = lambda x, y: None
+    b._send = lambda events: sent.append(events)
+    b.scroll(0, 0, "down", 1000)
+    assert len(sent) == 30
+    sent.clear()
+    b.scroll(0, 0, "up", -5)
+    assert len(sent) == 1
+
+
+def test_doctor_covers_screenshot():
+    assert w.WindowsBackend.doctor_covers_screenshot is True

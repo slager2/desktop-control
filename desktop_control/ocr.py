@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 
 from PIL import Image
@@ -70,12 +71,14 @@ def read(img: Image.Image) -> list[dict]:
     import hashlib
 
     import numpy as np
-    rgb = img.convert("RGB")
-    key = hashlib.md5(rgb.tobytes()).digest() + bytes(str(rgb.size), "ascii")
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    # One pixel copy (PIL -> numpy), hashed through a buffer view and reused for OCR on a miss.
+    arr = np.ascontiguousarray(np.asarray(rgb))
+    key = hashlib.md5(memoryview(arr)).digest() + bytes(str(rgb.size), "ascii")
     floor = min_score()
     if key in _cache:
         return [dict(b) for b in _cache[key] if b["score"] >= floor]
-    r = _get()(np.array(rgb))
+    r = _get()(arr)
     out = []
     if r.txts is None:
         _cache[key] = out
@@ -91,16 +94,98 @@ def read(img: Image.Image) -> list[dict]:
     return [dict(b) for b in out if b["score"] >= floor]
 
 
+# OCR mixes look-alike Latin and Cyrillic letters ("Вoйти" with a Latin o). After casefold both
+# scripts fold to one form; the pairs are chosen by their capitals, so case-insensitivity holds.
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "в": "b", "с": "c", "е": "e", "ё": "e", "н": "h", "к": "k", "м": "m", "о": "o",
+    "р": "p", "т": "t", "х": "x", "у": "y",
+})
+_ZERO_IN_WORD = re.compile(r"(?<=[^\W\d_])0|0(?=[^\W\d_])")
+
+
+def fold(s: str) -> str:
+    """Normalise text for matching: casefold, Latin/Cyrillic look-alikes unified, a 0 touching a
+    letter read as o, whitespace collapsed."""
+    s = " ".join(s.casefold().split())
+    s = _ZERO_IN_WORD.sub("o", s)
+    return s.translate(_HOMOGLYPHS)
+
+
+def _rank(t: str, q: str) -> int | None:
+    """0 exact, 1 prefix, 2 substring, None no match (both already folded)."""
+    for score, ok in enumerate((t == q, t.startswith(q), q in t)):
+        if ok:
+            return score
+    return None
+
+
+def _merge(parts: list[dict]) -> dict:
+    x0 = min(b["x"] for b in parts)
+    y0 = min(b["y"] for b in parts)
+    x1 = max(b["x"] + b["w"] for b in parts)
+    y1 = max(b["y"] + b["h"] for b in parts)
+    return {"text": " ".join(b["text"] for b in parts), "score": min(b["score"] for b in parts),
+            "x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+
+
+def _next_on_line(cur: dict, boxes: list[dict]) -> dict | None:
+    """The nearest box to the right of cur on the same line, within 1.5 line heights."""
+    cy = cur["y"] + cur["h"] / 2
+    right = cur["x"] + cur["w"]
+    best = None
+    for b in boxes:
+        if b is cur:
+            continue
+        line = max(cur["h"], b["h"], 1)
+        if abs(b["y"] + b["h"] / 2 - cy) > line / 2:
+            continue
+        gap = b["x"] - right
+        if gap < -line / 2 or gap > 1.5 * line:  # overlapping a lot or too far
+            continue
+        if best is None or b["x"] < best["x"]:
+            best = b
+    return best
+
+
+def _merged_matches(boxes: list[dict], q: str, limit: int = 8) -> list[tuple]:
+    """Runs of horizontally adjacent boxes whose joined text matches q (a phrase OCR split)."""
+    found = []
+    q_tight = q.replace(" ", "")
+    for start in boxes:
+        run, cur = [start], start
+        while len(run) < limit:
+            nxt = _next_on_line(cur, boxes)
+            if nxt is None or nxt in run:
+                break
+            run.append(nxt)
+            cur = nxt
+            t = fold(" ".join(b["text"] for b in run))
+            rank = _rank(t, q)
+            if rank is None:
+                rank = _rank(t.replace(" ", ""), q_tight)  # a word split mid-way: "Сохр" + "анить"
+            if rank is not None:
+                m = _merge(run)
+                found.append((rank, -m["score"], m))
+                break
+            if len(t) > len(q) * 2 + 10:
+                break
+    return found
+
+
 def find(boxes: list[dict], query: str) -> list[dict]:
-    """Boxes whose text matches query, best first (exact, prefix, substring; case-insensitive)."""
-    q = query.casefold().strip()
+    """Boxes whose text matches query, best first (exact, prefix, substring). Case, whitespace and
+    Latin/Cyrillic look-alikes are ignored. If no single box matches, runs of adjacent boxes on one
+    line are tried and returned merged ({"text", "score", "x", "y", "w", "h"} spanning the run)."""
+    q = fold(query)
+    if not q:
+        return []
     ranked = []
     for b in boxes:
-        t = b["text"].casefold().strip()
-        for score, ok in enumerate((t == q, t.startswith(q), q in t)):
-            if ok:
-                ranked.append((score, -b["score"], b))
-                break
+        rank = _rank(fold(b["text"]), q)
+        if rank is not None:
+            ranked.append((rank, -b["score"], b))
+    if not ranked:
+        ranked = _merged_matches(boxes, q)
     return [b for *_, b in sorted(ranked, key=lambda r: r[:2])]
 
 

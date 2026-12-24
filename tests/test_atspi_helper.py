@@ -121,10 +121,19 @@ def test_text_never_queries_password_fields(atspi):
     pw = Node("Пароль", role="password text", text="hunter2")
     root = Node("Login", children=[Node("Имя", role="entry", text="bob"), pw])
     out = []
-    atspi.text(root, out, set(), [100])
+    atspi.text(root, out, set(), [100, 0])
     assert not pw.text_queried
     assert "hunter2" not in out and "Пароль" not in out
     assert "bob" in out and "Login" in out
+
+
+def test_text_stops_at_char_limit_with_running_total(atspi, monkeypatch):
+    monkeypatch.setattr(atspi, "TEXT_LIMIT", 25)
+    root = Node("", children=[Node(f"строка номер {i}", role="label") for i in range(10)])
+    out, budget = [], [100, 0]
+    atspi.text(root, out, set(), budget)
+    assert budget[1] == sum(map(len, out))
+    assert 25 < budget[1] <= 25 + len("строка номер 9") and len(out) < 10
 
 
 # ---------------- act ----------------
@@ -164,3 +173,9 @@ def test_act_on_entry_does_not_activate(atspi, monkeypatch, capsys):
 def test_act_stale(atspi, monkeypatch, capsys):
     n = Node("OK", role="push button", actions=["click"])
     assert run_main(atspi, monkeypatch, capsys, n, "push button", "Cancel") == {"error": "stale"}
+
+
+def test_act_refuses_password_field(atspi, monkeypatch, capsys):
+    n = Node("Пароль", role="password text", actions=["activate"], extents=(1, 2, 3, 4))
+    r = run_main(atspi, monkeypatch, capsys, n, "password text", "Пароль")
+    assert r == {"error": "password"} and n.done == []
