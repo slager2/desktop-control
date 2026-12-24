@@ -7,6 +7,7 @@ import subprocess
 import pytest
 from PIL import Image
 
+from desktop_control import desktop_entry
 from desktop_control.backends import wayland as wl
 from desktop_control.backends.base import BackendError
 from desktop_control.keys import MODIFIERS, NAMED
@@ -186,19 +187,6 @@ def test_parse_kscreen():
                                       {"left": 2048, "top": 0, "width": 1080, "height": 1920}]
 
 
-@pytest.mark.parametrize("line,argv", [
-    ("firefox %u", ["firefox"]),
-    ("/usr/bin/code --unity-launch %F", ["/usr/bin/code", "--unity-launch"]),
-    ('"/opt/My App/app" --name "a b" %U', ["/opt/My App/app", "--name", "a b"]),
-    ("printf 100%% %f", ["printf", "100%"]),
-    ("flatpak run --branch=stable com.visualstudio.code --file-forwarding @@ %F @@",
-     ["flatpak", "run", "--branch=stable", "com.visualstudio.code", "--file-forwarding", "@@", "@@"]),
-    ('broken "quote %U', ["broken", '"quote']),
-])
-def test_parse_exec(line, argv):
-    assert wl.parse_exec(line) == argv
-
-
 # ---------------- AT-SPI coordinates ----------------
 
 WIN = {"x": 400, "y": 300, "w": 800, "h": 600}
@@ -271,32 +259,127 @@ def test_password_fields_refused_at_backend_level(monkeypatch):
 
 @pytest.mark.parametrize("exec_line,stem,app", [
     ("/usr/share/code/code --unity-launch %F", "code", "code"),
-    ("flatpak run com.visualstudio.code %F", "com.visualstudio.code", "vscode"),
+    ("flatpak run com.visualstudio.code %F", "com.visualstudio.code", "code"),
     ("/usr/bin/discord", "discord", "discord"),
     ("/opt/Obsidian/obsidian %u", "obsidian", "obsidian"),
     ("/usr/bin/google-chrome-stable %U", "google-chrome", "chrome"),
+    ("env BAMF_DESKTOP_FILE_HINT=/x.desktop /snap/bin/slack %U", "my-chat", "my-chat"),
+    ("flatpak run --branch=stable --arch=x86_64 com.discordapp.Discord", "discord-flatpak", "discord-flatpak"),
+    ('sh -c "exec /opt/brave.com/brave/brave-browser %U"', "web", "web"),
 ])
 def test_launch_adds_accessibility_flag_for_chromium_like(monkeypatch, tmp_path, exec_line, stem, app):
-    desktop = tmp_path / f"{stem}.desktop"
-    desktop.write_text(f"[Desktop Entry]\nName=X\nExec={exec_line}\n")
+    (tmp_path / f"{stem}.desktop").write_text(f"[Desktop Entry]\nName=X\nExec={exec_line}\n")
+    monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_desktop_files", lambda q: [desktop])
     monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
     b.launch(app)
     assert spawned and spawned[0][-1] == "--force-renderer-accessibility"
+    assert spawned[0][:-1] == tuple(desktop_entry.parse_exec(exec_line))
+
+
+@pytest.mark.parametrize("exec_line", [
+    "/usr/bin/codeblocks --chrome-theme %F",   # a word in the arguments is not the program
+    "env NAME=slack /usr/bin/gedit %U",        # nor an env value
+    "sh -c 'notify-send discord'",             # nor an argument inside sh -c
+])
+def test_launch_classifies_by_program_not_raw_exec_line(monkeypatch, tmp_path, exec_line):
+    (tmp_path / "tool.desktop").write_text(f"[Desktop Entry]\nExec={exec_line}\n")
+    monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
+    b = make(monkeypatch, "sway")
+    spawned = []
+    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
+    b.launch("tool")
+    assert spawned == [("gtk-launch", "tool")]
 
 
 def test_launch_plain_app_uses_gtk_launch(monkeypatch, tmp_path):
-    desktop = tmp_path / "org.gnome.gedit.desktop"
-    desktop.write_text("[Desktop Entry]\nExec=gedit %U\n")
+    (tmp_path / "org.gnome.gedit.desktop").write_text("[Desktop Entry]\nExec=gedit %U\n")
+    monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_desktop_files", lambda q: [desktop])
     monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
     monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
     b.launch("gedit")
     assert spawned == [("gtk-launch", "org.gnome.gedit")]
+
+
+def test_launch_skips_hidden_and_nodisplay_fuzzy_matches(monkeypatch, tmp_path):
+    for name, body in {"tg-url": "Exec=telegram -- %u\nNoDisplay=true\n", "org.telegram.desktop": "Exec=telegram %u\n",
+                       "tg-old": "Exec=telegram\nHidden=true\n"}.items():
+        (tmp_path / f"{name}.desktop").write_text("[Desktop Entry]\n" + body)
+    monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
+    b = make(monkeypatch, "sway")
+    spawned = []
+    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
+    b.launch("t")
+    assert spawned == [("gtk-launch", "org.telegram.desktop")]
+
+
+# ---------------- type_text newline contract ----------------
+
+@pytest.mark.parametrize("text,calls", [
+    ("hello", [["--", "hello"]]),
+    ("-rf", [["--", "-rf"]]),
+    ("a\nb", [["--", "a"], ["-M", "shift", "-k", "Return", "-m", "shift", "--", "b"]]),
+    ("a\r\nb\rc", [["--", "a"], ["-M", "shift", "-k", "Return", "-m", "shift", "--", "b"],
+                    ["-M", "shift", "-k", "Return", "-m", "shift", "--", "c"]]),
+    ("x\ty\n", [["--", "x"], ["-k", "Tab", "--", "y"], ["-M", "shift", "-k", "Return", "-m", "shift"]]),
+    ("\n\n", [["-M", "shift", "-k", "Return", "-m", "shift", "-M", "shift", "-k", "Return", "-m", "shift"]]),
+    ("привет\nмир", [["--", "привет"], ["-M", "shift", "-k", "Return", "-m", "shift", "--", "мир"]]),
+])
+def test_wtype_text_calls(text, calls):
+    assert wl.wtype_text_calls(text) == calls
+    assert not any("\n" in a or "\r" in a for c in calls for a in c)
+
+
+def test_type_text_wtype_runs_each_call(monkeypatch):
+    b = make(monkeypatch, "sway")
+    runs = []
+    monkeypatch.setattr(b, "_has", lambda tool: tool == "wtype")
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: runs.append(cmd) or b"")
+    b.type_text("one\ntwo")
+    assert runs == [("wtype", "--", "one"), ("wtype", "-M", "shift", "-k", "Return", "-m", "shift", "--", "two")]
+
+
+def _paste_backend(monkeypatch, terminal):
+    b = make(monkeypatch, "gnome")
+    log, clip = [], {"data": b"old"}
+    monkeypatch.setattr(b, "_has", lambda tool: tool in ("wl-copy", "wl-paste"))
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: terminal)
+    monkeypatch.setattr(b, "_clip_get", lambda sel: ("text/plain", b"old"))
+
+    def clip_set(data, sel, mime="text/plain;charset=utf-8"):
+        clip["data"] = data
+        log.append(("clip", data))
+    monkeypatch.setattr(b, "_clip_set", clip_set)
+    monkeypatch.setattr(b, "keys", lambda combos: log.append(("keys", *combos)))
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: clip["data"])
+    monkeypatch.setattr(wl.time, "sleep", lambda s: None)
+    return b, log, clip
+
+
+def test_type_text_paste_path_follows_newline_contract(monkeypatch):
+    b, log, clip = _paste_backend(monkeypatch, None)
+    b.type_text("a\r\nb\tc")
+    assert log == [("clip", b"a"), ("keys", "ctrl+v"), ("keys", "shift+Return"), ("clip", b"b"), ("keys", "ctrl+v"),
+                   ("keys", "Tab"), ("clip", b"c"), ("keys", "ctrl+v"), ("clip", b"old")]
+    assert clip["data"] == b"old"
+
+
+def test_type_text_paste_path_terminal_trailing_newline_is_return(monkeypatch):
+    b, log, _ = _paste_backend(monkeypatch, "ctrl+shift+v")
+    b.type_text("ls\n")
+    assert log == [("clip", b"ls"), ("keys", "ctrl+shift+v"), ("keys", "Return"), ("clip", b"old")]
+
+
+def test_type_text_paste_path_terminal_refuses_multiline(monkeypatch):
+    b, log, _ = _paste_backend(monkeypatch, "ctrl+shift+v")
+    with pytest.raises(BackendError, match="перевод строки"):
+        b.type_text("ls\npwd")
+    assert log == []
 
 
 def _png(w=1, h=1) -> bytes:
@@ -380,3 +463,22 @@ def test_doctor_grim_failure_falls_back_to_next_method(monkeypatch):
     _stub_doctor_env(monkeypatch, b, {"grim"}, _fail_run)
     ok, note = {n: (o, t) for n, o, t in b.doctor()}["скриншот"]
     assert ok is True and "grim не сработал" in note and "портал" in note
+
+
+def test_doctor_grim_probe_at_first_monitor_origin(monkeypatch):
+    b = make(monkeypatch, "hyprland")
+    calls = []
+
+    def run(*cmd, **k):
+        calls.append(cmd)
+        if cmd[0] == "grim":
+            return _png()
+        if cmd[:2] == ("hyprctl", "monitors"):
+            return (b'[{"x":-1920,"y":200,"width":1920,"height":1080,"scale":1,"transform":0},'
+                    b'{"x":0,"y":0,"width":2560,"height":1440,"scale":1,"transform":0}]')
+        raise BackendError("нет")
+    _stub_doctor_env(monkeypatch, b, {"grim", "hyprctl"}, run)
+    b.doctor()
+    grims = [c for c in calls if c[0] == "grim"]
+    assert grims == [("grim", "-t", "png", "-g", "-1920,200 1x1", "-")]
+    assert wl.WaylandBackend.doctor_covers_screenshot is True

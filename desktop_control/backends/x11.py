@@ -1,5 +1,11 @@
 """X11 backend: xdotool (input), xclip (clipboard), wmctrl/xprop/xwininfo (windows),
-AT-SPI (accessibility, through atspi.py under the system python), libXss (idle time)."""
+AT-SPI (accessibility, through atspi.py under the system python), libXss (idle time).
+
+type_text pastes through the clipboard (PRIMARY in xterm/urxvt), so newlines arrive as pasted
+text: most apps insert a line break. In a terminal (TERMINALS/LEGACY_TERMINALS) a pasted "\n" would
+run the line, so there text with newlines is refused, except one trailing "\n": the line is pasted
+without it and Return is pressed, which runs it deliberately. Send multi-line commands line by line.
+"""
 from __future__ import annotations
 
 import ctypes
@@ -14,16 +20,14 @@ from pathlib import Path
 
 from PIL import Image
 
+from .. import desktop_entry
 from ..apps import is_chromium_like
 from ..keys import NAMED, PUNCT_NAMES, split
-from .base import Backend, BackendError
+from .base import Backend, BackendError, terminal_line
 
 TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
              "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
 LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")  # no ctrl+shift+v: paste PRIMARY with shift+Insert
-# XDG order: user entries override (and may hide) system ones with the same id.
-APP_DIRS = ["~/.local/share/applications", "~/.local/share/flatpak/exports/share/applications",
-            "/var/lib/flatpak/exports/share/applications", "/usr/share/applications"]
 X_KEYS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "super"}
 
 
@@ -123,44 +127,10 @@ def parse_xprop_props(out: str) -> dict[str, str]:
     return props
 
 
-def desktop_program(argv: list[str]) -> str:
-    """The program an Exec line runs, past `env VAR=x` wrappers."""
-    for a in argv:
-        base = os.path.basename(a)
-        if base == "env" or "=" in a or a.startswith("-"):
-            continue
-        return a
-    return ""
-
-
 def spawn(*cmd: str) -> None:
     """Start a GUI program fully detached: inherited pipes would make our calls hang."""
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
-
-
-def parse_desktop_entry(content: str) -> dict[str, str]:
-    """Unlocalized keys of the [Desktop Entry] group of a .desktop file."""
-    entry, in_entry = {}, False
-    for line in content.splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            in_entry = line == "[Desktop Entry]"
-        elif in_entry and "=" in line and not line.startswith("#"):
-            k, _, v = line.partition("=")
-            entry.setdefault(k.strip(), v.strip())
-    return entry
-
-
-def parse_exec(line: str) -> list[str] | None:
-    """Exec value -> argv: field codes (%f %U...) dropped, "%%" turned into "%", no shell."""
-    import shlex
-    try:
-        parts = shlex.split(line)
-    except ValueError:
-        return None
-    args = [a.replace("%%", "%") for a in parts if not (len(a) == 2 and a.startswith("%") and a != "%%")]
-    return args or None
 
 
 class _XSSInfo(ctypes.Structure):
@@ -192,6 +162,7 @@ def _idle_reader():
 
 class X11Backend(Backend):
     name = "x11"
+    doctor_covers_screenshot = True
 
     def __init__(self) -> None:
         x11_env()
@@ -278,9 +249,19 @@ class X11Backend(Backend):
     def type_text(self, text: str) -> None:
         if not text:
             return
-        data = text.encode()
         cls = self._active_class()
         legacy = any(t in cls for t in LEGACY_TERMINALS)
+        terminal = legacy or any(t in cls for t in TERMINALS)
+        press_return = False
+        if terminal:
+            text, press_return = terminal_line(text)
+        if text:
+            self._paste(text, cls, legacy)
+        if press_return:
+            xdo("key", "--clearmodifiers", "Return")
+
+    def _paste(self, text: str, cls: str, legacy: bool) -> None:
+        data = text.encode()
         sel = "primary" if legacy else "clipboard"  # save, use and restore the same selection
         saved = self._clip_get(sel)
         self._clip_set(data, selection=sel)
@@ -432,50 +413,17 @@ class X11Backend(Backend):
         except BackendError:  # wmctrl can crash on odd windows; xdotool sends the same EWMH request
             xdo("windowactivate", "--sync", str(int(window["id"], 16)))
 
-    @staticmethod
-    def _desktop_ids(q: str) -> list[str]:
-        found = []
-        for d in APP_DIRS:
-            d = os.path.expanduser(d)
-            if os.path.isdir(d):
-                found += [f[:-8] for f in os.listdir(d) if f.endswith(".desktop") and q.lower() in f.lower()]
-        return sorted(set(found), key=len)
-
-    @staticmethod
-    def _desktop_entry(desktop_id: str) -> dict[str, str]:
-        """Keys of the [Desktop Entry] group of the first (highest-priority) file with this id."""
-        for d in APP_DIRS:
-            p = Path(os.path.expanduser(d)) / f"{desktop_id}.desktop"
-            if p.exists():
-                try:
-                    return parse_desktop_entry(p.read_text(errors="replace"))
-                except OSError:
-                    return {}
-        return {}
-
-    @classmethod
-    def _desktop_hidden(cls, desktop_id: str) -> bool:
-        e = cls._desktop_entry(desktop_id)
-        return e.get("Hidden", "").lower() == "true" or e.get("NoDisplay", "").lower() == "true"
-
-    @classmethod
-    def _desktop_exec(cls, desktop_id: str) -> list[str] | None:
-        """Exec line of a .desktop file without field codes, split without a shell."""
-        line = cls._desktop_entry(desktop_id).get("Exec")
-        return parse_exec(line) if line else None
-
     def launch(self, app: str, accessibility: bool = True) -> str:
         if "://" in app or app.startswith(("/", "~")):
             spawn("xdg-open", os.path.expanduser(app))
             return f"открыто {app}"
-        ids = self._desktop_ids(app)
-        exact = [i for i in ids if i.lower() == app.lower() or i.lower().endswith("." + app.lower())]
-        if not exact:  # among fuzzy matches skip helper entries hidden from menus
-            ids = [i for i in ids if not self._desktop_hidden(i)]
-        target = (exact or ids or [None])[0]
+        ids = desktop_entry.find_ids(app)
+        a = app.lower()
+        exact = [i for i in ids if i.lower() == a or i.lower().endswith("." + a)]
+        target = ids[0] if ids else None
         if target:
-            argv = self._desktop_exec(target) if accessibility else None
-            if argv and not (is_chromium_like(target) or is_chromium_like(desktop_program(argv))):
+            argv = desktop_entry.exec_for(target) if accessibility else None
+            if argv and not (is_chromium_like(target) or is_chromium_like(desktop_entry.desktop_program(argv))):
                 argv = None
             if argv:
                 spawn(*argv, "--force-renderer-accessibility")
@@ -535,6 +483,12 @@ class X11Backend(Backend):
                           ("xwininfo", "x11-utils"), ("gtk-launch", "libgtk-3-bin"), ("xdg-open", "xdg-utils")):
             path = shutil.which(tool)
             rows.append((tool, path is not None, path or f"sudo apt install {pkg}"))
+        try:
+            root = self.monitors()[0]
+            img = self.grab(root["left"], root["top"], 32, 32)
+            rows.append(("снимок экрана", img.size == (32, 32), f"mss, проверен снимок {img.width}x{img.height}"))
+        except Exception as e:
+            rows.append(("снимок экрана", False, f"mss не снимает экран: {e}"))
         rows.append(("детектор человека (libXss)", self._idle is not None,
                      "работает" if self._idle else "нет libXss: пауза при вмешательстве не сработает"))
         try:

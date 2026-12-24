@@ -33,6 +33,9 @@ class BackendError(RuntimeError):
 
 class Backend(ABC):
     name: str = "base"
+    doctor_covers_screenshot: bool = False
+    """True when doctor() already reports a screenshot check: the server then skips its own
+    screenshot probe in doctor() (which could otherwise trigger a slow or interactive capture)."""
 
     # ---- screen ----
     @abstractmethod
@@ -120,3 +123,36 @@ class Backend(ABC):
     @abstractmethod
     def doctor(self) -> list[tuple[str, bool, str]]:
         """[(check name, ok, detail/how to fix)]."""
+
+
+# ---- newline contract helpers (pure) ----
+# The same on every backend: "\n" in type_text is Shift+Enter (a new line that does not submit in
+# chats), "\t" is a Tab key press, "\r\n" and "\r" count as one "\n". Backends that paste into a
+# terminal use terminal_line() instead, since a newline there runs the command.
+
+def text_plan(text: str) -> list[tuple[str, str]]:
+    """Text -> [("text", chunk) | ("newline", "") | ("tab", "")] in order, empty chunks dropped."""
+    plan: list[tuple[str, str]] = []
+    buf = ""
+    for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+        if ch in "\n\t":
+            if buf:
+                plan.append(("text", buf))
+            buf = ""
+            plan.append(("newline" if ch == "\n" else "tab", ""))
+        else:
+            buf += ch
+    if buf:
+        plan.append(("text", buf))
+    return plan
+
+
+def terminal_line(text: str) -> tuple[str, bool]:
+    """Text for a terminal -> (text to paste, press Return after it). A pasted newline would run
+    the line, so only one trailing "\\n" is allowed, and it becomes an explicit Return."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\n" not in text:
+        return text, False
+    if text.endswith("\n") and text.count("\n") == 1:
+        return text[:-1], True
+    raise BackendError("в терминале перевод строки выполнит команду: отправляй по строке и жми Return через key")

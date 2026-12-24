@@ -30,7 +30,6 @@ import ast
 import io
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -40,31 +39,16 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
+from .. import desktop_entry
 from ..apps import is_chromium_like
-from ..keys import MODIFIERS, NAMED
-from .base import Backend, BackendError
-
-try:
-    from ..keys import PUNCT_CHAR, PUNCT_NAMES
-except ImportError:  # older keys.py without the shared punctuation table
-    PUNCT_CHAR = {
-        "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
-        "semicolon": ";", "apostrophe": "'", "grave": "`", "bracketleft": "[", "bracketright": "]",
-        "less": "<", "greater": ">", "question": "?", "exclam": "!", "at": "@", "numbersign": "#",
-        "dollar": "$", "percent": "%", "asciicircum": "^", "ampersand": "&", "asterisk": "*",
-        "parenleft": "(", "parenright": ")", "underscore": "_", "colon": ":", "quotedbl": '"', "bar": "|",
-        "braceleft": "{", "braceright": "}", "asciitilde": "~",
-    }
-    PUNCT_NAMES = frozenset(PUNCT_CHAR)
-CHAR_PUNCT = {c: n for n, c in PUNCT_CHAR.items()}  # '+' -> 'plus'
+from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
+from .base import Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
 WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
 TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
              "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
 LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")
-APP_DIRS = ["/usr/share/applications", "~/.local/share/applications", "/var/lib/flatpak/exports/share/applications",
-            "~/.local/share/flatpak/exports/share/applications"]
 INSTALL = {  # package names: apt / dnf / pacman
     "grim": "apt install grim | dnf install grim | pacman -S grim",
     "ydotool": "apt install ydotool | dnf install ydotool | pacman -S ydotool",
@@ -156,6 +140,25 @@ def wtype_args(combo: str) -> list[str]:
     return args
 
 
+def wtype_text_calls(text: str) -> list[list[str]]:
+    """type_text through wtype -> argument lists, one wtype run each. Text goes after "--" (so a
+    leading "-" is not an option), which must end a run; keys before it: "\n" is Shift+Enter, "\t"
+    is Tab. Raw "\n" is never sent as text: wtype would turn it into a plain Return."""
+    calls: list[list[str]] = []
+    cur: list[str] = []
+    for kind, chunk in text_plan(text):
+        if kind == "text":
+            calls.append(cur + ["--", chunk])
+            cur = []
+        elif kind == "newline":
+            cur += ["-M", "shift", "-k", "Return", "-m", "shift"]
+        else:
+            cur += ["-k", "Tab"]
+    if cur:
+        calls.append(cur)
+    return calls
+
+
 # ---- pure parsers (unit-testable on fabricated JSON) ----
 
 def bbox(mons: list[dict]) -> list[dict]:
@@ -245,15 +248,6 @@ def parse_hypr_clients(clients: list, active_addr: str = "") -> list[dict]:
                     "hidden": bool(c.get("hidden")) or str(ws.get("name", "")).startswith("special"),
                     "desk": int(ws.get("id", 0))})
     return res
-
-
-def parse_exec(line: str) -> list[str]:
-    """Desktop-entry Exec value -> argv without field codes (%U, %f, ...)."""
-    try:
-        argv = shlex.split(line)
-    except ValueError:
-        argv = line.split()
-    return [a.replace("%%", "%") for a in argv if not (len(a) == 2 and a[0] == "%")]
 
 
 def window_relative(items: list[dict], win: dict) -> bool:
@@ -364,6 +358,7 @@ def _atspi_path() -> Path:
 
 class WaylandBackend(Backend):
     name = "wayland"
+    doctor_covers_screenshot = True  # the "скриншот" row; never triggers the portal
 
     def __init__(self) -> None:
         env = os.environ
@@ -679,22 +674,39 @@ class WaylandBackend(Backend):
                 self._ydo_checked("key", *ydotool_key_args(combo))
 
     def type_text(self, text: str) -> None:
+        """Newline contract (as on Windows/macOS): "\n" is Shift+Enter, "\t" is Tab, "\r\n"/"\r" are
+        one "\n". The wl-copy paste path in a terminal instead allows only one trailing "\n", sent as
+        Return (a pasted newline would run the line). wtype cannot tell terminals apart: there
+        Shift+Enter usually runs the line too, so send commands line by line with key("Return")."""
         if not text:
             return
         if self._use_wtype():
-            self._run("wtype", "--", text, timeout=max(10, len(text) / 20))
+            for args in wtype_text_calls(text):
+                self._run("wtype", *args, timeout=max(10, len(text) / 20))
             return
         if not (self._has("wl-copy") and self._has("wl-paste")):
             raise BackendError(f"для ввода текста нужен wl-clipboard ({INSTALL['wl-clipboard']}) или wtype")
-        combo = self.terminal_paste_combo() or "ctrl+v"
-        primary = combo == "shift+Insert"
-        sel = ["--primary"] if primary else []
-        saved = self._clip_get(sel)
-        data = text.encode()
-        self._clip_set(data, sel)
-        time.sleep(0.05)
-        self.keys([combo])
-        time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
+        terminal = self.terminal_paste_combo()
+        combo = terminal or "ctrl+v"
+        if terminal:
+            line, enter = terminal_line(text)
+            plan = ([("text", line)] if line else []) + ([("return", "")] if enter else [])
+        else:
+            plan = text_plan(text)
+        sel = ["--primary"] if combo == "shift+Insert" else []
+        saved = self._clip_get(sel) if any(k == "text" for k, _ in plan) else None
+        data = None
+        for kind, chunk in plan:
+            if kind == "text":
+                data = chunk.encode()
+                self._clip_set(data, sel)
+                time.sleep(0.05)
+                self.keys([combo])
+                time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
+            else:
+                self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
+        if data is None:
+            return
         try:
             if self._run("wl-paste", "--no-newline", *sel, timeout=2, check=False) == data:
                 if saved:
@@ -830,52 +842,29 @@ class WaylandBackend(Backend):
             raise BackendError(f"активация окон на {self.compositor} не поддерживается")
 
     # ---------------- launch ----------------
-    @staticmethod
-    def _desktop_files(q: str) -> list[Path]:
-        found: dict[str, Path] = {}
-        for d in APP_DIRS:
-            p = Path(os.path.expanduser(d))
-            if p.is_dir():
-                for f in p.glob("*.desktop"):
-                    if q.lower() in f.stem.lower():
-                        found.setdefault(f.stem, f)
-        return sorted(found.values(), key=lambda f: len(f.stem))
-
-    @staticmethod
-    def _exec_line(path: Path) -> str | None:
-        section = ""
-        try:
-            for line in path.read_text(errors="replace").splitlines():
-                line = line.strip()
-                if line.startswith("["):
-                    section = line
-                elif section == "[Desktop Entry]" and line.startswith("Exec="):
-                    return line[5:]
-        except OSError:
-            return None
-        return None
-
     def launch(self, app: str, accessibility: bool = True) -> str:
         if "://" in app or app.startswith(("/", "~")):
             self._spawn("xdg-open", os.path.expanduser(app))
             return f"открыто {app}"
-        files = self._desktop_files(app)
-        exact = [f for f in files if f.stem.lower() == app.lower() or f.stem.lower().endswith("." + app.lower())]
-        target = (exact or files or [None])[0]
+        ids = desktop_entry.find_ids(app)
+        a = app.lower()
+        exact = [i for i in ids if i.lower() == a or i.lower().endswith("." + a)]
+        target = ids[0] if ids else None
         if target is not None:
-            more = f" (ещё похожие: {', '.join(f.stem for f in files[1:4])})" if len(files) > 1 and not exact else ""
-            line = self._exec_line(target) or ""
-            argv = parse_exec(line)
-            if accessibility and argv and any(is_chromium_like(s) for s in (line, target.stem, app)):
+            more = f" (ещё похожие: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
+            argv = desktop_entry.exec_for(target)
+            # classify by the real program (past env/flatpak run/sh -c) and the id, never the raw line
+            if accessibility and argv and (is_chromium_like(target)
+                                           or is_chromium_like(desktop_entry.desktop_program(argv))):
                 self._spawn(*argv, "--force-renderer-accessibility")
-                return f"запущено {target.stem}.desktop с --force-renderer-accessibility{more}"
+                return f"запущено {target}.desktop с --force-renderer-accessibility{more}"
             if self._has("gtk-launch"):
-                self._spawn("gtk-launch", target.stem)
+                self._spawn("gtk-launch", target)
             elif argv:
                 self._spawn(*argv)
             else:
-                raise BackendError(f"в {target} нет строки Exec, а gtk-launch не установлен")
-            return f"запущено {target.stem}.desktop{more}"
+                raise BackendError(f"в {target}.desktop нет строки Exec, а gtk-launch не установлен")
+            return f"запущено {target}.desktop{more}"
         if shutil.which(app):
             extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
             self._spawn(app, *extra)
@@ -944,9 +933,12 @@ class WaylandBackend(Backend):
             return "ctrl+shift+v"
         return None
 
-    def _doctor_shot(self) -> tuple[bool, str]:
+    def _doctor_shot(self, mons: list[dict] | None = None) -> tuple[bool, str]:
         """Which screenshot method grab() would use, testing only cheap paths. Never calls the portal:
-        on GNOME it can open a permission dialog and block an unattended install for a minute."""
+        on GNOME it can open a permission dialog and block an unattended install for a minute.
+        grim grabs 1x1 at the first monitor's origin (0,0 may lie outside every output)."""
+        mons = self._probe_monitors() if mons is None else mons
+        ox, oy = (mons[0]["left"], mons[0]["top"]) if mons else (0, 0)
         methods = self._shot_methods()
         failed: list[str] = []
         for i, m in enumerate(methods):
@@ -954,7 +946,8 @@ class WaylandBackend(Backend):
             rest += "; " + "; ".join(failed) if failed else ""
             if m == "grim":
                 try:
-                    Image.open(io.BytesIO(self._run("grim", "-t", "png", "-g", "0,0 1x1", "-", timeout=5))).load()
+                    Image.open(io.BytesIO(self._run("grim", "-t", "png", "-g", f"{ox},{oy} 1x1", "-",
+                                                         timeout=5))).load()
                     return True, f"grim, проверен снимок 1x1{rest}"
                 except (BackendError, OSError) as e:
                     failed.append(f"grim не сработал: {e}")
@@ -985,7 +978,7 @@ class WaylandBackend(Backend):
         else:
             rows.append(("мониторы", False, "ни hyprctl/swaymsg/kscreen-doctor, ни wlr-randr не ответили: размер "
                          "возьмётся из полного скриншота, мульти-монитор не различается"))
-        ok, note = self._doctor_shot()
+        ok, note = self._doctor_shot(mons)
         if not ok:
             note += "; поставь: " + {"kde": "spectacle", "gnome": "gnome-screenshot или разреши портал"}.get(
                 self.compositor, INSTALL["grim"])

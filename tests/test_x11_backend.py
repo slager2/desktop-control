@@ -5,14 +5,12 @@ import types
 
 import pytest
 
+from desktop_control import desktop_entry
 from desktop_control.backends import x11
 from desktop_control.backends.base import BackendError
 from desktop_control.backends.x11 import (
     X11Backend,
     check_key,
-    desktop_program,
-    parse_desktop_entry,
-    parse_exec,
     parse_tree_geometry,
     parse_xprop_props,
 )
@@ -51,35 +49,6 @@ def test_parse_xprop_props():
     assert "HIDDEN" in p["_NET_WM_STATE"]
     p = parse_xprop_props("_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DOCK\n_NET_WM_STATE:  not found.\n")
     assert "DOCK" in p["_NET_WM_WINDOW_TYPE"] and p["_NET_WM_STATE"] == ""
-
-
-@pytest.mark.parametrize("line, want", [
-    ("/usr/bin/google-chrome-stable %U", ["/usr/bin/google-chrome-stable"]),
-    ("code --new-window %F", ["code", "--new-window"]),
-    ('sh -c "echo 100%%"', ["sh", "-c", "echo 100%"]),
-    ("app --fmt=%%d %f", ["app", "--fmt=%d"]),
-    ("app %%", ["app", "%"]),
-    ("%U", None),
-    ('broken "quote', None),
-])
-def test_parse_exec(line, want):
-    assert parse_exec(line) == want
-
-
-def test_parse_desktop_entry_reads_only_the_main_group():
-    e = parse_desktop_entry("[Desktop Entry]\nName=Code\nName[ru]=Код\nExec=code %F\nNoDisplay=true\n"
-                            "# Exec=commented\n[Desktop Action new]\nExec=code --new-window\n")
-    assert e["Exec"] == "code %F" and e["NoDisplay"] == "true" and e["Name"] == "Code"
-
-
-@pytest.mark.parametrize("argv, want", [
-    (["/usr/bin/code"], "/usr/bin/code"),
-    (["env", "BAMF_DESKTOP_FILE_HINT=/x.desktop", "/snap/bin/code", "--foo"], "/snap/bin/code"),
-    (["/usr/bin/env", "A=1", "-i", "slack"], "slack"),
-    ([], ""),
-])
-def test_desktop_program(argv, want):
-    assert desktop_program(argv) == want
 
 
 def test_check_key_accepts_canonical_names():
@@ -157,6 +126,56 @@ def test_type_text_terminal_uses_ctrl_shift_v(monkeypatch):
     f.install(monkeypatch, b)
     b.type_text("ls")
     assert f.keys == ["ctrl+shift+v"]
+
+
+def test_type_text_terminal_trailing_newline_pastes_line_then_return(monkeypatch):
+    b, f = bare_backend(), FakeClip('"gnome-terminal-server", "Gnome-terminal"')
+    f.install(monkeypatch, b)
+    pasted = []
+    orig = X11Backend._clip_set
+
+    def spy(data, target="UTF8_STRING", selection="clipboard"):
+        pasted.append(data)
+        orig(data, target, selection)
+    monkeypatch.setattr(X11Backend, "_clip_set", staticmethod(spy))
+    b.type_text("ls -la\r\n")
+    assert pasted[0] == b"ls -la"
+    assert f.keys == ["ctrl+shift+v", "Return"]
+
+
+def test_type_text_terminal_lone_newline_is_just_return(monkeypatch):
+    b, f = bare_backend(), FakeClip('"xterm", "XTerm"')
+    f.install(monkeypatch, b)
+    b.type_text("\n")
+    assert f.keys == ["Return"]
+
+
+@pytest.mark.parametrize("cls", ['"gnome-terminal-server", "Gnome-terminal"', '"kitty", "kitty"', '"xterm", "XTerm"'])
+@pytest.mark.parametrize("text", ["ls\npwd", "ls\n\n", "\nls", "a\rb\n"])
+def test_type_text_terminal_refuses_inner_newlines(monkeypatch, cls, text):
+    b, f = bare_backend(), FakeClip(cls)
+    f.install(monkeypatch, b)
+    with pytest.raises(BackendError, match="перевод строки"):
+        b.type_text(text)
+    assert f.keys == [] and f.sel == {"clipboard": b"old clipboard", "primary": b"old primary"}
+
+
+def test_type_text_newlines_pasted_as_is_outside_terminals(monkeypatch):
+    b, f = bare_backend(), FakeClip('"gedit", "Gedit"')
+    f.install(monkeypatch, b)
+    pasted = []
+    orig = X11Backend._clip_set
+
+    def spy(data, target="UTF8_STRING", selection="clipboard"):
+        pasted.append(data)
+        orig(data, target, selection)
+    monkeypatch.setattr(X11Backend, "_clip_set", staticmethod(spy))
+    b.type_text("one\ntwo\n")
+    assert pasted[0] == b"one\ntwo\n" and f.keys == ["ctrl+v"]
+
+
+def test_doctor_covers_screenshot_flag():
+    assert X11Backend.doctor_covers_screenshot is True
 
 
 def test_type_text_empty_does_nothing(monkeypatch):
@@ -243,7 +262,7 @@ def fake_apps(monkeypatch, tmp_path, entries):
     d.mkdir()
     for name, body in entries.items():
         (d / f"{name}.desktop").write_text("[Desktop Entry]\n" + body)
-    monkeypatch.setattr(x11, "APP_DIRS", [str(d)])
+    monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(d)])
     spawned = []
     monkeypatch.setattr(x11, "spawn", lambda *a: spawned.append(a))
     return spawned
@@ -331,3 +350,17 @@ def test_windows_fall_back_to_xprop_when_wmctrl_crashes(monkeypatch):
     assert [(w["id"], w["title"], w["app"], w["pid"], w["active"]) for w in ws] == [
         ("0x01000006", "dc-test-entry", "tk_entry.Tk", 4242, True)]
     assert (ws[0]["x"], ws[0]["y"], ws[0]["w"], ws[0]["h"]) == (10, 20, 300, 80)
+
+
+def test_doctor_reports_screenshot_at_root_origin(monkeypatch):
+    from PIL import Image
+    b = bare_backend()
+    b._idle, b._sys_py = None, "/usr/bin/python3"
+    grabs = []
+    monkeypatch.setattr(b, "monitors", lambda: [{"left": -1920, "top": 0, "width": 3840, "height": 1080}])
+    monkeypatch.setattr(b, "grab", lambda *a: grabs.append(a) or Image.new("RGB", (32, 32)))
+    monkeypatch.setattr(x11.shutil, "which", lambda t: None)
+    monkeypatch.setattr(x11.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=1))
+    rows = {n: (ok, note) for n, ok, note in b.doctor()}
+    assert grabs == [(-1920, 0, 32, 32)]
+    assert rows["снимок экрана"][0] is True
