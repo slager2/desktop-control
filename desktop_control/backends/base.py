@@ -3,12 +3,13 @@
 Coordinates here are always REAL screen pixels in the virtual-desktop space (the same space
 `monitors()[0]` describes). Scaling to screenshot pixels happens in the server, not here.
 
-Key names are canonical (xdotool/X keysym style): letters/digits as is, "Return", "Escape",
-"Tab", "BackSpace", "Delete", "space", "Up", "Down", "Left", "Right", "Home", "End",
-"Prior" (PageUp), "Next" (PageDown), "Insert", "F1".."F24", modifiers "ctrl", "alt",
-"shift", "super". A combo is "ctrl+shift+t"; a sequence is a list of combos.
-Backends map these names to their native codes and MUST raise BackendError on an unknown
-name instead of silently skipping it.
+Key names are canonical (see keys.py): lowercase letters and digits as is (a letter never
+implies shift), "Return", "Escape", "Tab", "BackSpace", "Delete", "space", "Up", "Down", "Left",
+"Right", "Home", "End", "Prior" (PageUp), "Next" (PageDown), "Insert", "F1".."F24", punctuation as
+X keysym names ("plus", "minus", "equal", "comma", "period", "slash", ... see keys.PUNCT_NAMES and
+keys.PUNCT_CHAR for the character), modifiers "ctrl", "alt", "shift", "super". A combo is
+"ctrl+shift+t"; a sequence is a list of combos. Backends map these names to their native codes and
+MUST raise BackendError on an unknown name instead of silently skipping it.
 
 Window dicts: {"id": str, "title": str, "app": str, "pid": int, "x": int, "y": int, "w": int,
 "h": int, "active": bool, "hidden": bool, "desk": int}. "id" is the backend's own handle as text.

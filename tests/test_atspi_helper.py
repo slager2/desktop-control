@@ -1,0 +1,166 @@
+"""atspi.py logic with a fake pyatspi: window choice, password safety, act fallback extents."""
+import importlib.util
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ATSPI = Path(__file__).resolve().parents[1] / "desktop_control" / "atspi.py"
+
+
+class _Const(types.ModuleType):
+    def __getattr__(self, name):
+        return name  # STATE_ACTIVE -> "STATE_ACTIVE", DESKTOP_COORDS -> "DESKTOP_COORDS"
+
+
+@pytest.fixture
+def atspi(monkeypatch):
+    fake = _Const("pyatspi")
+    fake.Registry = types.SimpleNamespace(getDesktop=lambda i: fake.apps)
+    fake.apps = []
+    monkeypatch.setitem(sys.modules, "pyatspi", fake)
+    spec = importlib.util.spec_from_file_location("atspi_under_test", ATSPI)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.delenv("ATSPI_GEOM", raising=False)
+    return mod
+
+
+class State:
+    def __init__(self, *states):
+        self.states = set(states)
+
+    def contains(self, s):
+        return s in self.states
+
+
+class Node:
+    def __init__(self, name="", role="frame", children=(), states=("STATE_SHOWING",), text=None,
+                 actions=(), action_ok=True, extents=(1, 2, 3, 4)):
+        self.name, self.role, self.children = name, role, list(children)
+        self._state, self._text = State(*states), text
+        self.actions, self.action_ok, self.extents = list(actions), action_ok, extents
+        self.text_queried = False
+        self.done = []
+
+    def getState(self):
+        return self._state
+
+    def getRoleName(self):
+        return self.role
+
+    @property
+    def childCount(self):
+        return len(self.children)
+
+    def getChildAtIndex(self, i):
+        return self.children[i]
+
+    def queryText(self):
+        self.text_queried = True
+        if self._text is None:
+            raise NotImplementedError
+        t = self._text
+        return types.SimpleNamespace(characterCount=len(t), getText=lambda a, b: t[a:b])
+
+    def queryAction(self):
+        node = self
+
+        def do(i):
+            node.done.append(node.actions[i])
+            return node.action_ok
+        return types.SimpleNamespace(nActions=len(self.actions), getName=lambda i: self.actions[i], doAction=do)
+
+    def queryComponent(self):
+        x, y, w, h = self.extents
+        e = types.SimpleNamespace(x=x, y=y, width=w, height=h)
+        return types.SimpleNamespace(getExtents=lambda coords: e)
+
+
+class App(list):
+    def __init__(self, pid, wins):
+        super().__init__(wins)
+        self.pid = pid
+
+    def get_process_id(self):
+        return self.pid
+
+
+# ---------------- frame ----------------
+
+def test_frame_exact_title(atspi):
+    a, b = Node("Notes"), Node("Other")
+    sys.modules["pyatspi"].apps = [App(10, [b, a])]
+    assert atspi.frame(10, "Notes") is a
+
+
+def test_frame_empty_title_never_takes_a_foreign_window(atspi):
+    foreign = Node("Some Browser")
+    sys.modules["pyatspi"].apps = [App(99, [foreign]), App(10, [])]
+    assert atspi.frame(10, "") is None
+
+
+def test_frame_empty_title_prefers_own_active_window(atspi):
+    mine_a, mine_b = Node("A"), Node("B", states=("STATE_SHOWING", "STATE_ACTIVE"))
+    sys.modules["pyatspi"].apps = [App(99, [Node("X")]), App(10, [mine_a, mine_b])]
+    assert atspi.frame(10, "") is mine_b
+
+
+def test_frame_title_substring_falls_back_to_other_processes(atspi):
+    # Flatpak: the WM pid is a sandbox pid, AT-SPI reports another one.
+    w = Node("Telegram (5)")
+    sys.modules["pyatspi"].apps = [App(99, [w])]
+    assert atspi.frame(10, "Telegram") is w
+
+
+# ---------------- text ----------------
+
+def test_text_never_queries_password_fields(atspi):
+    pw = Node("Пароль", role="password text", text="hunter2")
+    root = Node("Login", children=[Node("Имя", role="entry", text="bob"), pw])
+    out = []
+    atspi.text(root, out, set(), [100])
+    assert not pw.text_queried
+    assert "hunter2" not in out and "Пароль" not in out
+    assert "bob" in out and "Login" in out
+
+
+# ---------------- act ----------------
+
+def run_main(atspi, monkeypatch, capsys, node, role, name):
+    win = Node("Win", children=[node])
+    monkeypatch.setattr(atspi, "frame", lambda pid, title: win)
+    monkeypatch.setattr(sys, "argv", ["atspi.py", "act", "1", "Win", "0", role, name])
+    atspi.main()
+    return json.loads(capsys.readouterr().out)
+
+
+def test_act_success(atspi, monkeypatch, capsys):
+    n = Node("OK", role="push button", actions=["click"])
+    r = run_main(atspi, monkeypatch, capsys, n, "push button", "OK")
+    assert r == {"ok": True, "action": "click"} and n.done == ["click"]
+
+
+def test_act_refused_returns_fresh_extents(atspi, monkeypatch, capsys):
+    n = Node("OK", role="push button", actions=["press"], action_ok=False, extents=(10, 20, 30, 40))
+    r = run_main(atspi, monkeypatch, capsys, n, "push button", "OK")
+    assert r["ok"] is False and (r["x"], r["y"], r["w"], r["h"]) == (10, 20, 30, 40)
+
+
+def test_act_without_action_returns_extents(atspi, monkeypatch, capsys):
+    n = Node("Cell", role="table cell", actions=[], extents=(5, 6, 7, 8))
+    r = run_main(atspi, monkeypatch, capsys, n, "table cell", "Cell")
+    assert r == {"ok": False, "x": 5, "y": 6, "w": 7, "h": 8}
+
+
+def test_act_on_entry_does_not_activate(atspi, monkeypatch, capsys):
+    n = Node("Search", role="entry", actions=["activate"])
+    r = run_main(atspi, monkeypatch, capsys, n, "entry", "Search")
+    assert r["ok"] is False and n.done == [] and "x" in r
+
+
+def test_act_stale(atspi, monkeypatch, capsys):
+    n = Node("OK", role="push button", actions=["click"])
+    assert run_main(atspi, monkeypatch, capsys, n, "push button", "Cancel") == {"error": "stale"}

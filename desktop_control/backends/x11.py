@@ -6,6 +6,7 @@ import ctypes
 import ctypes.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -13,16 +14,16 @@ from pathlib import Path
 
 from PIL import Image
 
-from ..keys import split
+from ..apps import is_chromium_like
+from ..keys import NAMED, PUNCT_NAMES, split
 from .base import Backend, BackendError
 
 TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
              "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
 LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")  # no ctrl+shift+v: paste PRIMARY with shift+Insert
-CHROMIUM_LIKE = ("chrome", "chromium", "brave", "edge", "vivaldi", "opera", "electron", "code", "cursor",
-                 "slack", "discord", "obsidian", "notion", "teams", "spotify", "figma", "postman")
-APP_DIRS = ["/usr/share/applications", "~/.local/share/applications",
-            "/var/lib/flatpak/exports/share/applications", "~/.local/share/flatpak/exports/share/applications"]
+# XDG order: user entries override (and may hide) system ones with the same id.
+APP_DIRS = ["~/.local/share/applications", "~/.local/share/flatpak/exports/share/applications",
+            "/var/lib/flatpak/exports/share/applications", "/usr/share/applications"]
 X_KEYS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "super"}
 
 
@@ -74,10 +75,92 @@ def xdo(*args: str) -> None:
         raise BackendError(f"xdotool: {err.strip()[:300] or 'ошибка'}")
 
 
+def _keysym_checker():
+    """XStringToKeysym from libX11 (no display needed): tells which names xdotool will accept."""
+    try:
+        x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+        x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        x11.XStringToKeysym.restype = ctypes.c_ulong
+        return lambda name: x11.XStringToKeysym(name.encode()) != 0
+    except (OSError, AttributeError):
+        return None
+
+
+_is_keysym = _keysym_checker()
+
+
+def check_key(k: str) -> None:
+    """Raise on a key name xdotool would reject. Canonical names (keys.py) are X keysyms already."""
+    if len(k) == 1 or k in NAMED or k in PUNCT_NAMES:
+        return
+    if _is_keysym is not None and not _is_keysym(k):
+        raise BackendError(f"неизвестная клавиша «{k}»")
+
+
+# One line of `xwininfo -root -tree`: id, name, "WxH+x+y  +absx+absy" at the end.
+_TREE_LINE = re.compile(r"^\s*(0x[0-9a-fA-F]+)\b.*?\s(\d+)x(\d+)[+-]-?\d+[+-]-?\d+\s+\+(-?\d+)\+(-?\d+)\s*$")
+
+
+def parse_tree_geometry(out: str) -> dict[int, tuple[int, int, int, int]]:
+    """`xwininfo -root -tree` output -> {window id: (abs x, abs y, w, h)} for every window in it."""
+    geo = {}
+    for line in out.splitlines():
+        m = _TREE_LINE.match(line)
+        if m:
+            wid, w, h, x, y = m.groups()
+            geo[int(wid, 16)] = (int(x), int(y), int(w), int(h))
+    return geo
+
+
+def parse_xprop_props(out: str) -> dict[str, str]:
+    """`xprop -id W ATOM1 ATOM2` output -> {"ATOM1": "values...", ...} ("" if not set)."""
+    props = {}
+    for line in out.splitlines():
+        name, sep, val = line.partition("=")
+        key = name.split("(")[0].split(":")[0].strip()
+        if key:
+            props[key] = val.strip() if sep else ""
+    return props
+
+
+def desktop_program(argv: list[str]) -> str:
+    """The program an Exec line runs, past `env VAR=x` wrappers."""
+    for a in argv:
+        base = os.path.basename(a)
+        if base == "env" or "=" in a or a.startswith("-"):
+            continue
+        return a
+    return ""
+
+
 def spawn(*cmd: str) -> None:
     """Start a GUI program fully detached: inherited pipes would make our calls hang."""
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
+
+
+def parse_desktop_entry(content: str) -> dict[str, str]:
+    """Unlocalized keys of the [Desktop Entry] group of a .desktop file."""
+    entry, in_entry = {}, False
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            in_entry = line == "[Desktop Entry]"
+        elif in_entry and "=" in line and not line.startswith("#"):
+            k, _, v = line.partition("=")
+            entry.setdefault(k.strip(), v.strip())
+    return entry
+
+
+def parse_exec(line: str) -> list[str] | None:
+    """Exec value -> argv: field codes (%f %U...) dropped, "%%" turned into "%", no shell."""
+    import shlex
+    try:
+        parts = shlex.split(line)
+    except ValueError:
+        return None
+    args = [a.replace("%%", "%") for a in parts if not (len(a) == 2 and a.startswith("%") and a != "%%")]
+    return args or None
 
 
 class _XSSInfo(ctypes.Structure):
@@ -167,6 +250,7 @@ class X11Backend(Backend):
             for m in mods:
                 if m not in X_KEYS:
                     raise BackendError(f"неизвестный модификатор {m}")
+            check_key(k)
         xdo("key", "--clearmodifiers", "--delay", "60", *combos)
 
     # clipboard (xclip forks a daemon that owns the selection: never give it our pipes)
@@ -176,15 +260,15 @@ class X11Backend(Backend):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
 
     @staticmethod
-    def _clip_get() -> tuple[str, bytes] | None:
+    def _clip_get(selection: str = "clipboard") -> tuple[str, bytes] | None:
         try:
-            targets = run("xclip", "-selection", "clipboard", "-o", "-t", "TARGETS", timeout=2).split()
+            targets = run("xclip", "-selection", selection, "-o", "-t", "TARGETS", timeout=2).split()
         except BackendError:
             return None
         for t in ("image/png", "text/html", "UTF8_STRING", "STRING"):
             if t in targets:
                 try:
-                    p = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", t], capture_output=True, timeout=3)
+                    p = subprocess.run(["xclip", "-selection", selection, "-o", "-t", t], capture_output=True, timeout=3)
                     if p.returncode == 0:
                         return t, p.stdout
                 except subprocess.TimeoutExpired:
@@ -192,22 +276,29 @@ class X11Backend(Backend):
         return None
 
     def type_text(self, text: str) -> None:
-        saved = self._clip_get()
+        if not text:
+            return
         data = text.encode()
         cls = self._active_class()
-        if any(t in cls for t in LEGACY_TERMINALS):
-            self._clip_set(data, selection="primary")
+        legacy = any(t in cls for t in LEGACY_TERMINALS)
+        sel = "primary" if legacy else "clipboard"  # save, use and restore the same selection
+        saved = self._clip_get(sel)
+        self._clip_set(data, selection=sel)
+        if legacy:
             xdo("key", "--clearmodifiers", "shift+Insert")
         else:
-            self._clip_set(data)
             xdo("key", "--clearmodifiers", "ctrl+shift+v" if any(t in cls for t in TERMINALS) else "ctrl+v")
         # Electron/Chromium fetch the selection asynchronously: restore only after they had time,
-        # and only if the clipboard still holds our text (the user may have copied something since).
+        # and only if the selection still holds our text (the user may have copied something since).
         time.sleep(0.6)
         try:
-            now = subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, timeout=2).stdout
+            now = subprocess.run(["xclip", "-selection", sel, "-o"], capture_output=True,
+                                 stdin=subprocess.DEVNULL, timeout=2).stdout
             if now == data:
-                self._clip_set(saved[1], saved[0]) if saved and saved[1] else self._clip_set(b"")
+                if saved and saved[1]:
+                    self._clip_set(saved[1], saved[0], selection=sel)
+                else:
+                    self._clip_set(b"", selection=sel)
         except Exception:
             pass
 
@@ -227,25 +318,65 @@ class X11Backend(Backend):
         except (KeyError, ValueError):
             return None
 
+    @staticmethod
+    def _props_all(wids: list[str]) -> dict[str, dict[str, str]]:
+        """_NET_WM_WINDOW_TYPE and _NET_WM_STATE of every window: one xprop each, run in parallel."""
+        procs = {}
+        for wid in wids:
+            try:
+                procs[wid] = subprocess.Popen(["xprop", "-id", wid, "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"],
+                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                              stderr=subprocess.DEVNULL)
+            except FileNotFoundError:
+                raise BackendError("нет программы xprop: sudo apt install x11-utils")
+        out = {}
+        deadline = time.time() + 3
+        for wid, p in procs.items():
+            try:
+                stdout, _ = p.communicate(timeout=max(0.1, deadline - time.time()))
+                out[wid] = parse_xprop_props(stdout.decode(errors="replace"))
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.communicate()
+                out[wid] = {}
+        return out
+
     def windows(self) -> list[dict]:
         try:
             active = int(run("xdotool", "getactivewindow", check=False).strip() or 0)
         except (BackendError, ValueError):
             active = 0
+        try:
+            p = subprocess.run(["wmctrl", "-lpGx"], capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
+        except FileNotFoundError:
+            raise BackendError("нет программы wmctrl: sudo apt install wmctrl")
+        except subprocess.TimeoutExpired:
+            raise BackendError("оконный менеджер не отвечает (wmctrl): нет ответа за 5 с")
+        err = p.stderr.decode(errors="replace").strip()
+        if p.returncode != 0:
+            if "Cannot get client list" in err:  # no EWMH window manager (yet): no managed windows
+                return []
+            raise BackendError(f"оконный менеджер не отвечает (wmctrl): {err[:300] or p.returncode}")
+        rows = [parts for parts in (line.split(None, 9) for line in p.stdout.decode(errors="replace").splitlines())
+                if len(parts) >= 9]
+        if not rows:
+            return []
+        try:
+            tree = parse_tree_geometry(run("xwininfo", "-root", "-tree", timeout=5))
+        except BackendError:
+            tree = {}
+        props = self._props_all([r[0] for r in rows])
         res = []
-        for line in run("wmctrl", "-lpGx").splitlines():
-            parts = line.split(None, 9)
-            if len(parts) < 9:
-                continue
+        for parts in rows:
             wid, desk, pid, x, y, w, h, cls = parts[:8]
-            wtype = run("xprop", "-id", wid, "_NET_WM_WINDOW_TYPE", timeout=2, check=False)
+            pr = props.get(wid, {})
+            wtype = pr.get("_NET_WM_WINDOW_TYPE", "")
             if "DESKTOP" in wtype or "DOCK" in wtype:
                 continue
-            geo = self._abs_geometry(wid) or (int(x), int(y), int(w), int(h))
-            state = run("xprop", "-id", wid, "_NET_WM_STATE", timeout=2, check=False)
+            geo = tree.get(int(wid, 16)) or self._abs_geometry(wid) or (int(x), int(y), int(w), int(h))
             res.append({"id": wid, "title": parts[9] if len(parts) > 9 else "", "app": cls, "pid": int(pid),
                         "x": geo[0], "y": geo[1], "w": geo[2], "h": geo[3], "active": int(wid, 16) == active,
-                        "hidden": "HIDDEN" in state, "desk": int(desk)})
+                        "hidden": "HIDDEN" in pr.get("_NET_WM_STATE", ""), "desk": int(desk)})
         return res
 
     def _active_class(self) -> str:
@@ -274,20 +405,27 @@ class X11Backend(Backend):
         return sorted(set(found), key=len)
 
     @staticmethod
-    def _desktop_exec(desktop_id: str) -> list[str] | None:
-        """Exec line of a .desktop file without field codes, split without a shell."""
-        import shlex
+    def _desktop_entry(desktop_id: str) -> dict[str, str]:
+        """Keys of the [Desktop Entry] group of the first (highest-priority) file with this id."""
         for d in APP_DIRS:
             p = Path(os.path.expanduser(d)) / f"{desktop_id}.desktop"
             if p.exists():
-                in_entry = False
-                for line in p.read_text(errors="replace").splitlines():
-                    if line.startswith("["):
-                        in_entry = line.strip() == "[Desktop Entry]"
-                    elif in_entry and line.startswith("Exec="):
-                        args = [a for a in shlex.split(line[5:]) if not (len(a) == 2 and a.startswith("%"))]
-                        return args or None
-        return None
+                try:
+                    return parse_desktop_entry(p.read_text(errors="replace"))
+                except OSError:
+                    return {}
+        return {}
+
+    @classmethod
+    def _desktop_hidden(cls, desktop_id: str) -> bool:
+        e = cls._desktop_entry(desktop_id)
+        return e.get("Hidden", "").lower() == "true" or e.get("NoDisplay", "").lower() == "true"
+
+    @classmethod
+    def _desktop_exec(cls, desktop_id: str) -> list[str] | None:
+        """Exec line of a .desktop file without field codes, split without a shell."""
+        line = cls._desktop_entry(desktop_id).get("Exec")
+        return parse_exec(line) if line else None
 
     def launch(self, app: str, accessibility: bool = True) -> str:
         if "://" in app or app.startswith(("/", "~")):
@@ -295,9 +433,13 @@ class X11Backend(Backend):
             return f"открыто {app}"
         ids = self._desktop_ids(app)
         exact = [i for i in ids if i.lower() == app.lower() or i.lower().endswith("." + app.lower())]
+        if not exact:  # among fuzzy matches skip helper entries hidden from menus
+            ids = [i for i in ids if not self._desktop_hidden(i)]
         target = (exact or ids or [None])[0]
         if target:
-            argv = self._desktop_exec(target) if accessibility and any(c in target.lower() for c in CHROMIUM_LIKE) else None
+            argv = self._desktop_exec(target) if accessibility else None
+            if argv and not (is_chromium_like(target) or is_chromium_like(desktop_program(argv))):
+                argv = None
             if argv:
                 spawn(*argv, "--force-renderer-accessibility")
                 return f"запущено {target} с доступностью веб-страниц"
@@ -305,7 +447,7 @@ class X11Backend(Backend):
             more = f" (ещё похожие: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
             return f"запущено {target}.desktop{more}"
         if shutil.which(app):
-            extra = ["--force-renderer-accessibility"] if accessibility and any(c in app.lower() for c in CHROMIUM_LIKE) else []
+            extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
             spawn(app, *extra)
             return f"запущена программа {app}"
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
@@ -330,9 +472,13 @@ class X11Backend(Backend):
         return r
 
     def a11y_act(self, window, item):
+        if item.get("role") == "password text":
+            return {"error": "password"}
         return self._atspi(window, "act", item["path"], item["role"], item["name"])
 
     def a11y_set_text(self, window, item, text):
+        if item.get("role") == "password text":
+            return {"error": "password"}
         return self._atspi(window, "set", item["path"], item["role"], item["name"], text)
 
     def a11y_text(self, window):

@@ -55,12 +55,13 @@ def frame(pid, title):
         best = min(mine, key=_geom_score)
         if _geom_score(best) < 80:  # frame decorations differ a little between WM and toolkit
             return best
-    tests = [
-        lambda w: w.name == title,
-        lambda w: bool(w.name) and (w.name in title or title in w.name),
-    ]
-    # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last.
-    for pool, extra in ((mine, [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True]), (others, [])):
+    tests = [lambda w: w.name == title]
+    if title:  # "" is a substring of every name: no fuzzy title match then
+        tests.append(lambda w: bool(w.name) and (w.name in title or title in w.name))
+    pools = [(mine, [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True])]
+    if title:  # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last
+        pools.append((others, []))
+    for pool, extra in pools:
         for test in tests + extra:
             for w in pool:
                 try:
@@ -130,14 +131,14 @@ def text(node, out, seen, budget):
     try:
         if not node.getState().contains(pyatspi.STATE_SHOWING):
             return
-        parts = [node.name or ""]
-        try:
-            t = node.queryText()
-            parts.append(t.getText(0, min(t.characterCount, 2000)))
-        except Exception:
-            pass
-        if node.getRoleName() == "password text":
-            parts = []
+        parts = []
+        if node.getRoleName() != "password text":  # never read a password over D-Bus
+            parts.append(node.name or "")
+            try:
+                t = node.queryText()
+                parts.append(t.getText(0, min(t.characterCount, 2000)))
+            except Exception:
+                pass
         for p in parts:
             p = " ".join(p.split())
             if p and p not in seen:
@@ -219,17 +220,21 @@ def main():
     if not same:
         print(json.dumps({"error": "stale"}))
         return
+    out = {"ok": False}
     if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses
         try:
             a = node.queryAction()
             names = [a.getName(i).lower() for i in range(a.nActions)]
             for want in ("click", "press", "activate", "jump", "toggle", "open"):
                 if want in names:
-                    print(json.dumps({"ok": bool(a.doAction(names.index(want))), "action": want}))
-                    return
+                    out["action"] = want
+                    if a.doAction(names.index(want)):
+                        out["ok"] = True
+                        print(json.dumps(out))
+                        return
+                    break  # refused: fall back to the mouse with fresh extents
         except Exception:
             pass
-    out = {"ok": False}
     try:  # fresh position for the mouse fallback, the cached one may be stale
         e = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
         out.update(x=e.x, y=e.y, w=e.width, h=e.height)
