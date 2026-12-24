@@ -12,8 +12,12 @@ Coordinates are compositor LOGICAL pixels (what window rects and cursor commands
 output scaling the captured image is resized to logical size, so pixels stay 1:1 with clicks.
 
 Known limits:
-- cursor(): only Hyprland can report the pointer; elsewhere it is the last position WE moved to.
-- idle_ms(): no portable idle query on Wayland, returns None (the server then skips takeover detection).
+- cursor(): only Hyprland can report the pointer (cursor_is_real = True). Elsewhere it is the last
+  position WE moved to and cursor_is_real = False.
+- idle_ms(): no portable idle query on Wayland, returns None. Human-takeover detection therefore
+  works only on Hyprland, and only for the mouse (the server compares hyprctl cursorpos with where
+  we left the pointer); keyboard use is never noticed. On other compositors there is none.
+- Key codes for ydotool assume a US layout (wtype is layout-aware).
 - ydotool moves through a virtual relative mouse: pointer acceleration distorts it. Set a flat
   acceleration profile for the "ydotoold virtual device" or prefer sway/Hyprland native moves.
 - AT-SPI extents on Wayland are often window-relative (GTK4, some Qt) or 0: see _fix_items().
@@ -36,15 +40,29 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
+from ..apps import is_chromium_like
 from ..keys import MODIFIERS, NAMED
 from .base import Backend, BackendError
+
+try:
+    from ..keys import PUNCT_CHAR, PUNCT_NAMES
+except ImportError:  # older keys.py without the shared punctuation table
+    PUNCT_CHAR = {
+        "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
+        "semicolon": ";", "apostrophe": "'", "grave": "`", "bracketleft": "[", "bracketright": "]",
+        "less": "<", "greater": ">", "question": "?", "exclam": "!", "at": "@", "numbersign": "#",
+        "dollar": "$", "percent": "%", "asciicircum": "^", "ampersand": "&", "asterisk": "*",
+        "parenleft": "(", "parenright": ")", "underscore": "_", "colon": ":", "quotedbl": '"', "bar": "|",
+        "braceleft": "{", "braceright": "}", "asciitilde": "~",
+    }
+    PUNCT_NAMES = frozenset(PUNCT_CHAR)
+CHAR_PUNCT = {c: n for n, c in PUNCT_CHAR.items()}  # '+' -> 'plus'
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
 WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
 TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
              "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
 LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")
-CHROMIUM_LIKE = ("chrome", "chromium", "brave", "msedge", "microsoft-edge", "vivaldi", "opera", "electron")
 APP_DIRS = ["/usr/share/applications", "~/.local/share/applications", "/var/lib/flatpak/exports/share/applications",
             "~/.local/share/flatpak/exports/share/applications"]
 INSTALL = {  # package names: apt / dnf / pacman
@@ -65,7 +83,7 @@ EVDEV.update({f"F{i}": 58 + i for i in range(1, 11)})
 EVDEV.update({"F11": 87, "F12": 88})
 EVDEV.update({f"F{i}": 170 + i for i in range(13, 25)})  # KEY_F13 = 183
 _ROWS = {"1234567890-=": 2, "qwertyuiop[]": 16, "asdfghjkl;'`": 30, "zxcvbnm,./": 44}
-CHARS: dict[str, tuple[int, bool]] = {}  # char -> (code, needs shift) on a US layout
+CHARS: dict[str, tuple[int, bool]] = {}  # char -> (code, needs shift); ASSUMES A US LAYOUT (evdev codes are positions)
 for _row, _start in _ROWS.items():
     for _i, _c in enumerate(_row):
         CHARS[_c] = (_start + _i, False)
@@ -76,11 +94,11 @@ for _shifted, _base in zip('!@#$%^&*()_+{}:"~<>?|', "1234567890-=[];'`,./\\"):
     CHARS[_shifted] = (CHARS[_base][0], True)
 CHARS[" "] = (57, False)
 WTYPE_MODS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "logo"}
-WTYPE_SAFE_CHARS = {"-": "minus", "+": "plus", " ": "space"}  # chars wtype would misparse as options
 
 
 def _split(combo: str) -> tuple[list[str], str]:
-    """'ctrl+shift+t' -> (['ctrl', 'shift'], 't'); the plus key itself survives: 'ctrl++' -> (['ctrl'], '+')."""
+    """'ctrl+shift+t' -> (['ctrl', 'shift'], 't'). keys.parse sends the plus key as 'plus'; a raw
+    'ctrl++' from an older caller still splits to (['ctrl'], '+')."""
     if combo.endswith("+") and (combo == "+" or combo.endswith("++")):
         return [m for m in combo[:-2].split("+") if m], "+"
     *mods, key = combo.split("+")
@@ -95,6 +113,7 @@ def keycodes(combo: str) -> list[int]:
         if m not in MODIFIERS:
             raise BackendError(f"неизвестный модификатор «{m}»")
         codes.append(EVDEV[m])
+    key = PUNCT_CHAR.get(key, key)  # 'plus' -> '+' (shift + KEY_EQUAL on a US layout)
     if key in EVDEV:
         code, shift = EVDEV[key], False
     elif len(key) == 1 and key in CHARS:
@@ -122,10 +141,14 @@ def wtype_args(combo: str) -> list[str]:
         args += ["-M", WTYPE_MODS[m]]
     if key in MODIFIERS:
         args += ["-k", {"ctrl": "Control_L", "alt": "Alt_L", "shift": "Shift_L", "super": "Super_L"}[key]]
-    elif key in NAMED:
-        args += ["-k", key]
+    elif key in NAMED or key in PUNCT_NAMES:
+        args += ["-k", key]  # wtype resolves xkb keysym names (plus, minus, Return...) on the active layout
+    elif key in CHAR_PUNCT or key == " ":
+        args += ["-k", CHAR_PUNCT.get(key, "space")]  # raw '-'/'+' would be misparsed as options
+    elif len(key) == 1 and key.isascii() and key.isalnum():
+        args += ["-k", key]  # letters and digits are their own keysym names
     elif len(key) == 1:
-        args += ["-k", WTYPE_SAFE_CHARS[key]] if key in WTYPE_SAFE_CHARS else [key]
+        args += [key]  # other Unicode: typed as text while the modifiers are held
     else:
         raise BackendError(f"неизвестная клавиша «{key}»")
     for m in reversed(mods):
@@ -234,9 +257,12 @@ def parse_exec(line: str) -> list[str]:
 
 
 def window_relative(items: list[dict], win: dict) -> bool:
-    """Heuristic: AT-SPI extents are window-relative when elements sit left of / above the window's
-    on-screen origin (impossible for absolute coordinates of in-window elements), or when they all
-    fit inside the window's own size measured from 0,0 while the window is far from 0,0."""
+    """Heuristic: AT-SPI extents are window-relative when some element sits left of / above the
+    window's on-screen origin (impossible for absolute coordinates of in-window elements).
+
+    A window at or near 0,0 gives no evidence either way and is treated as absolute. A "fits inside
+    the window's own size" test adds nothing: any box with x >= win.x that fits in 0..win.w also fits
+    in the absolute rect, so the case is ambiguous. Set DESKTOP_ATSPI_COORDS=absolute|window to force it."""
     if os.environ.get("DESKTOP_ATSPI_COORDS") in ("absolute", "window"):
         return os.environ["DESKTOP_ATSPI_COORDS"] == "window"
     boxes = [i for i in items if i.get("w", 0) > 0 and "x" in i]
@@ -356,6 +382,10 @@ class WaylandBackend(Backend):
         self._shot_method: str | None = None
         self._mon_cache: tuple[float, list[dict]] | None = None
         self._last = (0, 0)
+        self._moved = False  # has move() run yet? until then _last means nothing
+        # True only where cursor() asks the compositor; elsewhere it echoes our own last move, so the
+        # server's "pointer moved away" takeover check must not trust it.
+        self.cursor_is_real = self.compositor == "hyprland"
         self._ydo_legacy: bool | None = None
 
     # ---------------- process helpers ----------------
@@ -399,6 +429,16 @@ class WaylandBackend(Backend):
     def monitors(self) -> list[dict]:
         if self._mon_cache and time.monotonic() - self._mon_cache[0] < 2:
             return self._mon_cache[1]
+        mons = self._probe_monitors()
+        if not mons:  # last resort: one monitor the size of a full screenshot
+            img = self._full_shot()
+            mons = [{"left": 0, "top": 0, "width": img.width, "height": img.height}]
+        res = bbox(mons)
+        self._mon_cache = (time.monotonic(), res)
+        return res
+
+    def _probe_monitors(self) -> list[dict]:
+        """Monitors from compositor IPC / wlr-randr; [] when none answers (never takes a screenshot)."""
         mons: list[dict] = []
         probes = []
         if self.compositor == "hyprland":
@@ -417,12 +457,7 @@ class WaylandBackend(Backend):
                 mons = []
             if mons:
                 break
-        if not mons:  # last resort: one monitor the size of a full screenshot
-            img = self._full_shot()
-            mons = [{"left": 0, "top": 0, "width": img.width, "height": img.height}]
-        res = bbox(mons)
-        self._mon_cache = (time.monotonic(), res)
-        return res
+        return mons
 
     def _shot_methods(self) -> list[str]:
         order = []
@@ -435,8 +470,8 @@ class WaylandBackend(Backend):
         order.append("portal")
         if self._has("gnome-screenshot"):
             order.append("gnome-screenshot")
-        if self._has("grim") and "grim" not in order:
-            order.insert(0, "grim")
+        if self._has("grim") and "grim" not in order:  # GNOME/KDE lack wlr-screencopy: grim is a long shot there
+            order.append("grim")
         return order
 
     def _shot_once(self, method: str) -> Image.Image:
@@ -503,14 +538,16 @@ class WaylandBackend(Backend):
         return full.crop((x0, y0, x0 + width, y0 + height))
 
     def cursor(self) -> tuple[int, int]:
-        if self.compositor == "hyprland":
+        """Real pointer position on Hyprland; elsewhere the last position we moved to (see cursor_is_real)."""
+        if self.cursor_is_real:
             try:
                 x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
                 return int(float(x)), int(float(y))
             except (BackendError, ValueError):
                 pass
-        if self._last == (0, 0):
-            m = self.monitors()[1] if len(self.monitors()) > 1 else self.monitors()[0]
+        if not self._moved:  # nothing known yet: report the centre of the first monitor
+            mons = self.monitors()
+            m = mons[1] if len(mons) > 1 else mons[0]
             return m["left"] + m["width"] // 2, m["top"] + m["height"] // 2
         return self._last
 
@@ -554,6 +591,7 @@ class WaylandBackend(Backend):
                 self._ydo_checked("mousemove", "-x", "-10000", "-y", "-10000")
                 self._ydo_checked("mousemove", "-x", str(x), "-y", str(y))
         self._last = (x, y)
+        self._moved = True
 
     def _hold(self, mods: list[str], down: bool) -> None:
         codes = [EVDEV[m] for m in mods if m in EVDEV]
@@ -826,8 +864,9 @@ class WaylandBackend(Backend):
         target = (exact or files or [None])[0]
         if target is not None:
             more = f" (ещё похожие: {', '.join(f.stem for f in files[1:4])})" if len(files) > 1 and not exact else ""
-            argv = parse_exec(self._exec_line(target) or "")
-            if accessibility and argv and any(c in " ".join(argv).lower() for c in CHROMIUM_LIKE):
+            line = self._exec_line(target) or ""
+            argv = parse_exec(line)
+            if accessibility and argv and any(is_chromium_like(s) for s in (line, target.stem, app)):
                 self._spawn(*argv, "--force-renderer-accessibility")
                 return f"запущено {target.stem}.desktop с --force-renderer-accessibility{more}"
             if self._has("gtk-launch"):
@@ -838,7 +877,7 @@ class WaylandBackend(Backend):
                 raise BackendError(f"в {target} нет строки Exec, а gtk-launch не установлен")
             return f"запущено {target.stem}.desktop{more}"
         if shutil.which(app):
-            extra = ["--force-renderer-accessibility"] if accessibility and any(c in app.lower() for c in CHROMIUM_LIKE) else []
+            extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
             self._spawn(app, *extra)
             return f"запущена программа {app}"
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
@@ -880,6 +919,8 @@ class WaylandBackend(Backend):
         return r
 
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
+        if item.get("role") == "password text":
+            return {"error": "password"}
         return self._atspi(window, "set", item["path"], item["role"], item["name"], text)
 
     def a11y_text(self, window: dict) -> str:
@@ -903,24 +944,53 @@ class WaylandBackend(Backend):
             return "ctrl+shift+v"
         return None
 
+    def _doctor_shot(self) -> tuple[bool, str]:
+        """Which screenshot method grab() would use, testing only cheap paths. Never calls the portal:
+        on GNOME it can open a permission dialog and block an unattended install for a minute."""
+        methods = self._shot_methods()
+        failed: list[str] = []
+        for i, m in enumerate(methods):
+            rest = f" (запасные: {', '.join(methods[i + 1:])})" if methods[i + 1:] else ""
+            rest += "; " + "; ".join(failed) if failed else ""
+            if m == "grim":
+                try:
+                    Image.open(io.BytesIO(self._run("grim", "-t", "png", "-g", "0,0 1x1", "-", timeout=5))).load()
+                    return True, f"grim, проверен снимок 1x1{rest}"
+                except (BackendError, OSError) as e:
+                    failed.append(f"grim не сработал: {e}")
+            elif m == "gnome-shell":
+                try:
+                    self._run("gdbus", "introspect", "--session", "--dest", "org.gnome.Shell.Screenshot",
+                              "--object-path", "/org/gnome/Shell/Screenshot", timeout=5)
+                    return True, ("org.gnome.Shell.Screenshot есть на шине (не проверялся снимком; GNOME 41+ может "
+                                  f"отказать посторонним программам, тогда следующий способ){rest}")
+                except BackendError as e:
+                    failed.append(f"org.gnome.Shell.Screenshot недоступен: {e}")
+            elif m == "portal":
+                return True, ("XDG-портал (не проверялся: при первом снимке может спросить разрешение в диалоге; "
+                              f"поставь grim/spectacle, чтобы обойтись без него){rest}")
+            else:
+                return True, f"{m} (установлен, не проверялся, чтобы не делать снимок){rest}"
+        return False, "; ".join(failed) or "нет ни одного способа"
+
     def doctor(self) -> list[tuple[str, bool, str]]:
         env = os.environ
         rows: list[tuple[str, bool, str]] = []
         rows.append(("сеанс Wayland", bool(env.get("WAYLAND_DISPLAY")),
                      f'WAYLAND_DISPLAY={env.get("WAYLAND_DISPLAY")}, композитор: {self.compositor}'))
-        try:
-            m = self.monitors()
-            rows.append(("мониторы", True, f"{len(m) - 1} шт., рабочий стол {m[0]['width']}x{m[0]['height']}"))
-        except BackendError as e:
-            rows.append(("мониторы", False, str(e)))
-        try:
-            self._full_shot()
-            note = " (портал мог один раз спросить разрешение)" if self._shot_method == "portal" else ""
-            rows.append(("скриншот", True, f"через {self._shot_method}{note}"))
-        except BackendError as e:
-            hint = {"kde": "spectacle", "gnome": "разреши портал или gnome-screenshot"}.get(self.compositor, INSTALL["grim"])
-            rows.append(("скриншот", False, f"{e}; поставь: {hint}"))
-        mouse = {"hyprland": "hyprctl movecursor", "sway": "swaymsg seat cursor"}.get(self.compositor)
+        mons = self._probe_monitors()  # no screenshot fallback here
+        if mons:
+            root = bbox(mons)[0]
+            rows.append(("мониторы", True, f"{len(mons)} шт., рабочий стол {root['width']}x{root['height']}"))
+        else:
+            rows.append(("мониторы", False, "ни hyprctl/swaymsg/kscreen-doctor, ни wlr-randr не ответили: размер "
+                         "возьмётся из полного скриншота, мульти-монитор не различается"))
+        ok, note = self._doctor_shot()
+        if not ok:
+            note += "; поставь: " + {"kde": "spectacle", "gnome": "gnome-screenshot или разреши портал"}.get(
+                self.compositor, INSTALL["grim"])
+        rows.append(("скриншот", ok, note))
+
         ydo = self._has("ydotool")
         legacy = ydo and self._ydo_is_legacy()
         sock = env.get("YDOTOOL_SOCKET") or next((s for s in (f'{env.get("XDG_RUNTIME_DIR", "")}/.ydotool_socket',
@@ -930,7 +1000,14 @@ class WaylandBackend(Backend):
                     f", сокет ydotoold: {sock or 'не найден'}, /dev/uinput {'доступен' if uinput else 'недоступен'}"
                     if ydo else f"ydotool не установлен: {INSTALL['ydotool']}")
         ydo_ok = ydo and (bool(sock) if not legacy else uinput)
-        rows.append(("мышь", bool(mouse) or ydo_ok, mouse or ydo_note))
+        ydo_full = ydo_ok and not legacy  # keys, held buttons/modifiers and wheel need ydotool 1.x
+        if self.compositor == "sway":
+            rows.append(("мышь", True, "swaymsg seat cursor: движение, клики, прокрутка, drag"))
+        elif self.compositor == "hyprland":
+            rows.append(("движение мыши", True, "hyprctl movecursor"))
+            rows.append(("клики, прокрутка, drag", ydo_full, f"через {ydo_note}"))
+        else:
+            rows.append(("мышь", ydo_ok, ydo_note))
         if ydo:
             rows.append(("ydotool", ydo_ok, ydo_note + "; запусти ydotoold (systemctl --user enable --now ydotool или "
                          "sudo ydotoold) и дай доступ к /dev/uinput (группа input или udev-правило). "
@@ -939,13 +1016,19 @@ class WaylandBackend(Backend):
             rows.append(("клавиатура и текст", True, "wtype (Unicode, учитывает раскладку)"))
         else:
             clip = self._has("wl-copy") and self._has("wl-paste")
-            rows.append(("клавиатура", ydo_ok, "ydotool (коды US-раскладки)" if ydo_ok else ydo_note))
-            rows.append(("ввод текста", clip and ydo_ok, "wl-copy + вставка, буфер восстанавливается" if clip
-                         else f"нет wl-clipboard: {INSTALL['wl-clipboard']}"))
+            rows.append(("клавиатура", ydo_full, "ydotool (коды US-раскладки)" if ydo_full else
+                         f"нужен рабочий ydotool >= 1.0: {ydo_note}"))
+            if clip and ydo_full:
+                text_note = "wl-copy + вставка клавишами через ydotool, буфер восстанавливается"
+            elif clip:
+                text_note = f"wl-clipboard есть, но вставку нечем нажать: {ydo_note}"
+            else:
+                text_note = f"нет wl-clipboard: {INSTALL['wl-clipboard']}"
+            rows.append(("ввод текста", clip and ydo_full, text_note))
             if self.wlroots:
                 rows.append(("wtype", False, f"лучше для wlroots: {INSTALL['wtype']}"))
-        rows.append(("позиция курсора", self.compositor == "hyprland",
-                     "hyprctl cursorpos" if self.compositor == "hyprland" else "запоминается последняя позиция, куда двигали мы"))
+        rows.append(("позиция курсора", self.cursor_is_real,
+                     "hyprctl cursorpos" if self.cursor_is_real else "не читается: запоминается последняя позиция, куда двигали мы"))
         win = {"sway": "swaymsg get_tree", "hyprland": "hyprctl clients"}.get(self.compositor)
         if self.compositor == "kde":
             win = "kdotool" if self._has("kdotool") else None
@@ -965,7 +1048,12 @@ class WaylandBackend(Backend):
                          "(DESKTOP_ATSPI_COORDS=absolute|window чтобы задать явно)" if ok else INSTALL["pyatspi"]))
         except (OSError, subprocess.TimeoutExpired) as e:
             rows.append(("AT-SPI", False, str(e)))
-        rows.append(("детектор человека", False, "на Wayland нет общего способа узнать простой ввода: пауза при вмешательстве не работает"))
+        if self.cursor_is_real:
+            rows.append(("детектор человека", True, "только мышь: пауза, если указатель ушёл с места, где его оставил "
+                         "агент; клавиатура человека не замечается (на Wayland нет общего счётчика простоя)"))
+        else:
+            rows.append(("детектор человека", False, f"не работает на {self.compositor}: нет ни счётчика простоя, ни "
+                         "позиции курсора (работает только на Hyprland и только для мыши)"))
         rows.append(("запуск приложений", self._has("gtk-launch") and self._has("xdg-open"),
                      "gtk-launch + xdg-open" if self._has("gtk-launch") else "нет gtk-launch (пакет libgtk-3-bin / gtk3)"))
         return rows
