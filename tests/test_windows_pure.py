@@ -1,0 +1,173 @@
+"""Pure helpers of the Windows backend: run on any OS (the module loads Windows APIs lazily)."""
+import pytest
+
+from desktop_control.backends import windows as w
+from desktop_control.backends.base import BackendError
+
+try:
+    from desktop_control.keys import PUNCT_CHAR, PUNCT_NAMES
+except ImportError:
+    PUNCT_CHAR, PUNCT_NAMES = w.PUNCT_CHAR, w.PUNCT_NAMES
+
+UNI_UP = [("unicode", ord("a"), False), ("unicode", ord("a"), True)]
+
+
+# ---------- type_text grouping ----------
+
+def test_plain_char_is_one_down_up_group():
+    assert w.char_groups("a") == [tuple(UNI_UP)]
+
+
+def test_newline_is_shift_enter_group():
+    assert w.char_groups("\n") == [w.NEWLINE_GROUP]
+    kinds = [(c, up) for _, c, up in w.NEWLINE_GROUP]
+    assert kinds == [(0x10, False), (0x0D, False), (0x0D, True), (0x10, True)]
+
+
+@pytest.mark.parametrize("text", ["\r\n", "\r", "\n"])
+def test_line_endings_collapse_to_one_newline(text):
+    assert w.char_groups(text) == [w.NEWLINE_GROUP]
+
+
+def test_tab_group():
+    assert w.char_groups("\t") == [w.TAB_GROUP]
+    assert len(w.TAB_GROUP) == 2
+
+
+def test_surrogate_pair_is_one_group_of_four():
+    (g,) = w.char_groups("😀")
+    assert len(g) == 4
+    units = [c for _, c, _ in g]
+    assert units == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
+    assert [up for *_, up in g] == [False, True, False, True]
+
+
+def test_cyrillic_is_one_unit():
+    (g,) = w.char_groups("ж")
+    assert g == (("unicode", ord("ж"), False), ("unicode", ord("ж"), True))
+
+
+def test_batches_never_split_a_group():
+    text = ("a" * 31 + "\n") * 5 + "😀" * 40 + "x\tб" * 20
+    groups = w.char_groups(text)
+    batches = w.batch_groups(groups)
+    assert all(len(b) <= w.BATCH for b in batches)
+    assert [e for b in batches for e in b] == [e for g in groups for e in g]
+    # every batch is a concatenation of whole groups
+    gi = 0
+    for b in batches:
+        pos = 0
+        while pos < len(b):
+            g = groups[gi]
+            assert tuple(b[pos:pos + len(g)]) == g
+            pos += len(g)
+            gi += 1
+    assert gi == len(groups)
+
+
+def test_batch_boundary_at_63_events():
+    # 31 chars = 62 events, then shift+Enter (4) does not fit: starts a new batch
+    batches = w.batch_groups(w.char_groups("a" * 31 + "\n"))
+    assert [len(b) for b in batches] == [62, 4]
+    assert batches[1] == list(w.NEWLINE_GROUP)
+
+
+def test_batch_exact_fit_and_oversized_group():
+    assert [len(b) for b in w.batch_groups(w.char_groups("a" * 32))] == [64]
+    assert w.batch_groups([(1, 2, 3)], limit=2) == [[1, 2, 3]]
+    assert w.batch_groups([]) == []
+
+
+def test_stuck_modifiers_after_short_send():
+    specs = list(w.NEWLINE_GROUP)
+    assert w.stuck_modifiers(specs, 0) == []
+    assert w.stuck_modifiers(specs, 1) == [0x10]
+    assert w.stuck_modifiers(specs, 3) == [0x10]
+    assert w.stuck_modifiers(specs, 4) == []
+    assert w.stuck_modifiers(UNI_UP, 1) == []
+
+
+# ---------- key name -> (vk, shift) ----------
+
+US = {  # VkKeyScan results on a US layout: low byte VK, 0x100 = shift
+    "+": 0x1BB, "=": 0xBB, "-": 0xBD, "_": 0x1BD, ",": 0xBC, "<": 0x1BC, ".": 0xBE, ">": 0x1BE,
+    "/": 0xBF, "?": 0x1BF, ";": 0xBA, ":": 0x1BA, "'": 0xDE, '"': 0x1DE, "`": 0xC0, "~": 0x1C0,
+    "[": 0xDB, "{": 0x1DB, "]": 0xDD, "}": 0x1DD, "\\": 0xDC, "|": 0x1DC, "!": 0x131, "@": 0x132,
+    "#": 0x133, "$": 0x134, "%": 0x135, "^": 0x136, "&": 0x137, "*": 0x138, "(": 0x139, ")": 0x130,
+}
+
+
+def us_scan(ch):
+    return US.get(ch, -1)
+
+
+def test_plus_is_shift_equal():
+    assert w.resolve_vk("plus", us_scan) == (0xBB, True)
+    assert w.resolve_vk("minus", us_scan) == (0xBD, False)
+    assert w.resolve_vk("equal", us_scan) == (0xBB, False)
+
+
+@pytest.mark.parametrize("name", sorted(PUNCT_NAMES))
+def test_every_punct_name_maps(name):
+    vk, shift = w.resolve_vk(name, us_scan)
+    assert vk == US[PUNCT_CHAR[name]] & 0xFF
+    assert shift == bool(US[PUNCT_CHAR[name]] & 0x100)
+
+
+def test_letters_and_digits_use_fixed_vk_without_shift():
+    calls = []
+
+    def scan(ch):
+        calls.append(ch)
+        return -1
+    assert w.resolve_vk("l", scan) == (ord("L"), False)
+    assert w.resolve_vk("L", scan) == (ord("L"), False)  # no implicit shift
+    assert w.resolve_vk("7", scan) == (ord("7"), False)
+    assert calls == []  # layout independent
+
+
+@pytest.mark.parametrize("name, vk", [("Return", 0x0D), ("F5", 0x74), ("F24", 0x87), ("super", 0x5B),
+                                      ("Prior", 0x21), ("space", 0x20)])
+def test_named_keys(name, vk):
+    assert w.resolve_vk(name, us_scan) == (vk, False)
+
+
+def test_unknown_or_missing_keys_raise():
+    with pytest.raises(BackendError):
+        w.resolve_vk("XF86AudioMute", us_scan)
+    with pytest.raises(BackendError):
+        w.resolve_vk("ж", us_scan)  # not on the US layout
+    with pytest.raises(BackendError):
+        w.resolve_vk("plus", lambda ch: None)
+
+
+def test_non_ascii_char_uses_layout():
+    assert w.resolve_vk("ж", lambda ch: 0xBA) == (0xBA, False)
+
+
+# ---------- app detection ----------
+
+@pytest.mark.parametrize("path, web", [
+    (r"C:\Program Files\Google\Chrome\Application\chrome.exe", True),
+    (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", True),
+    (r"C:\Users\u\AppData\Local\Yandex\YandexBrowser\Application\browser.exe", True),
+    (r"C:\Windows\notepad.exe", False),
+    (r"C:\Program Files\CodeBlocks\codeblocks.exe", False),
+])
+def test_is_web_app(path, web, monkeypatch):
+    monkeypatch.setattr(w.os, "path", __import__("ntpath"))
+    assert w.is_web_app(path) is web
+
+
+def test_is_web_app_detects_electron_asar(tmp_path):
+    exe = tmp_path / "Whatever.exe"
+    exe.write_text("")
+    assert not w.is_web_app(str(exe))
+    (tmp_path / "resources").mkdir()
+    (tmp_path / "resources" / "app.asar").write_text("")
+    assert w.is_web_app(str(exe))
+
+
+def test_matcher_is_shared():
+    from desktop_control import a11y
+    assert w.matcher is a11y.matcher

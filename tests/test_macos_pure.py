@@ -1,0 +1,90 @@
+"""Pure helpers of the macOS backend: run on any OS (pyobjc is imported lazily)."""
+import pytest
+
+from desktop_control.backends import macos as m
+from desktop_control.backends.base import BackendError
+
+try:
+    from desktop_control.keys import PUNCT_CHAR, PUNCT_NAMES
+except ImportError:
+    PUNCT_CHAR, PUNCT_NAMES = m.PUNCT_CHAR, m.PUNCT_NAMES
+
+SHIFT = m.MOD_FLAG["shift"]
+kVK_ANSI_Equal, kVK_ANSI_Minus, kVK_ANSI_L, kVK_ANSI_1 = 0x18, 0x1B, 0x25, 0x12
+
+CANONICAL = (["Return", "Escape", "Tab", "BackSpace", "Delete", "space", "Up", "Down", "Left", "Right",
+              "Home", "End", "Prior", "Next", "Insert", "Menu", "Caps_Lock", "ctrl", "alt", "shift", "super"]
+             + [f"F{i}" for i in range(1, 21)]
+             + list("abcdefghijklmnopqrstuvwxyz0123456789"))
+
+
+@pytest.mark.parametrize("name", CANONICAL + sorted(PUNCT_NAMES))
+def test_every_canonical_name_maps(name):
+    code, flags = m.keycode_for(name)
+    assert 0 <= code <= 0x7F
+    allowed = SHIFT | m.FN | m.PAD | m.MOD_FLAG.get(name, 0)
+    assert flags & ~allowed == 0
+
+
+def test_plus_minus():
+    assert m.keycode_for("plus") == (kVK_ANSI_Equal, SHIFT)
+    assert m.keycode_for("equal") == (kVK_ANSI_Equal, 0)
+    assert m.keycode_for("minus") == (kVK_ANSI_Minus, 0)
+    assert m.keycode_for("underscore") == (kVK_ANSI_Minus, SHIFT)
+
+
+@pytest.mark.parametrize("name", sorted(PUNCT_NAMES))
+def test_punct_name_matches_its_char(name):
+    assert m.keycode_for(name) == m.keycode_for(PUNCT_CHAR[name])
+
+
+def test_shift_only_for_shifted_punct():
+    shifted = set("<>?!@#$%^&*()_:\"|{}~+")
+    for name in PUNCT_NAMES:
+        assert bool(m.keycode_for(name)[1] & SHIFT) == (PUNCT_CHAR[name] in shifted), name
+
+
+def test_letters_never_add_shift():
+    assert m.keycode_for("l") == (kVK_ANSI_L, 0)
+    assert m.keycode_for("L") == (kVK_ANSI_L, 0)
+    assert m.keycode_for("1") == (kVK_ANSI_1, 0)
+
+
+def test_unknown_raises():
+    for bad in ("F21", "XF86AudioMute", "ж", "Print-ish"):
+        with pytest.raises(BackendError):
+            m.keycode_for(bad)
+
+
+# ---------- type_text plan ----------
+
+def test_plan_plain_text():
+    assert m.text_plan("hello") == [("text", "hello")]
+    assert m.text_plan("") == []
+
+
+def test_plan_newline_and_tab():
+    assert m.text_plan("a\nb\tc") == [("text", "a"), ("newline", ""), ("text", "b"), ("tab", ""), ("text", "c")]
+    assert m.text_plan("\r\n\r") == [("newline", ""), ("newline", "")]
+
+
+def test_plan_chunks_at_20_units():
+    plan = m.text_plan("я" * 45)
+    assert [len(c) for _, c in plan] == [20, 20, 5]
+
+
+def test_plan_never_splits_surrogate_pairs():
+    plan = m.text_plan("a" * 19 + "😀" + "b")
+    assert plan == [("text", "a" * 19), ("text", "😀b")]
+    for _, chunk in m.text_plan("😀" * 25):
+        assert len(chunk.encode("utf-16-le")) // 2 <= m.UNICODE_CHUNK
+    assert "".join(c for _, c in m.text_plan("😀" * 25)) == "😀" * 25
+
+
+def test_plan_tiny_limit_has_no_empty_chunks():
+    assert m.text_plan("😀", limit=1) == [("text", "😀")]
+
+
+def test_matcher_is_shared():
+    from desktop_control import a11y
+    assert m.matcher is a11y.matcher

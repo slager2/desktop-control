@@ -20,8 +20,23 @@ import time
 
 from PIL import Image
 
+from ..a11y import matcher
+from ..apps import is_chromium_like
 from ..keys import MODIFIERS
 from .base import Backend, BackendError
+
+try:
+    from ..keys import PUNCT_CHAR, PUNCT_NAMES
+except ImportError:  # older keys.py: same table, kept in sync with the shared key contract
+    PUNCT_CHAR = {
+        "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
+        "semicolon": ";", "apostrophe": "'", "grave": "`", "bracketleft": "[", "bracketright": "]",
+        "less": "<", "greater": ">", "question": "?", "exclam": "!", "at": "@", "numbersign": "#",
+        "dollar": "$", "percent": "%", "asciicircum": "^", "ampersand": "&", "asterisk": "*",
+        "parenleft": "(", "parenright": ")", "underscore": "_", "colon": ":", "quotedbl": '"', "bar": "|",
+        "braceleft": "{", "braceright": "}", "asciitilde": "~",
+    }
+    PUNCT_NAMES = frozenset(PUNCT_CHAR)
 
 # Fixed-width types so the struct layouts are right on Windows and checkable on Linux.
 DWORD, LONG, WORD, UINT = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint32
@@ -77,11 +92,9 @@ VK = {"Return": 0x0D, "Escape": 0x1B, "Tab": 0x09, "BackSpace": 0x08, "Delete": 
       "ctrl": 0x11, "alt": 0x12, "shift": 0x10, "super": 0x5B}
 VK.update({f"F{i}": 0x6F + i for i in range(1, 25)})
 EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5D, 0x2C}
-KEYSYM_CHARS = {"minus": "-", "equal": "=", "plus": "+", "comma": ",", "period": ".", "slash": "/",
-                "backslash": "\\", "semicolon": ";", "apostrophe": "'", "grave": "`",
-                "bracketleft": "[", "bracketright": "]"}
+VK_SHIFT, VK_RETURN, VK_TAB = 0x10, 0x0D, 0x09
+BATCH = 64  # SendInput events per call: some apps drop input from huge bursts
 
-CHROMIUM = {"chrome", "msedge", "brave", "vivaldi", "opera", "chromium", "browser", "yandex", "arc"}
 SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 
 # ---- UI Automation ids ----
@@ -96,24 +109,89 @@ ROLE_OF = {50000: "push button", 50031: "push button", 50004: "entry", 50005: "l
            50019: "page tab", 50024: "tree item", 50029: "table cell", 50015: "slider", 50016: "spin button"}
 CT_EDIT, CT_DOCUMENT = 50004, 50030
 TEXT_ROLES = {"entry", "password text", "text"}
+MODIFIER_VKS = {0x10, 0x11, 0x12, 0x5B}
+PASSWORD_MSG = "это поле пароля: его заполняет человек"  # a11y_act; a11y_set_text uses the contract's "password"
 LIMIT, BUDGET, SEARCH_BUDGET, TEXT_LIMIT = 80, 4000, 20000, 6000
 
 
-def matcher(query: str, role: str):
-    """Same ranking as atspi.py: exact name, prefix, substring, value substring."""
-    q, r = query.casefold(), role.casefold()
+# ---- pure helpers (no Windows API; unit-tested on any OS) ----
 
-    def rank(item):
-        if r and r not in item["role"]:
-            return None
-        if not q:
-            return 0
-        name, value = item["name"].casefold(), item.get("value", "").casefold()
-        for score, ok in enumerate((name == q, name.startswith(q), q in name, q in value)):
-            if ok:
-                return score
-        return None
-    return rank
+# Newline contract, the same on every backend: "\n" in type_text is Shift+Enter, i.e. a new line
+# that does not submit in chats and messengers (plain editors treat it as Enter). To submit, use
+# enter=True or key("Return"). "\t" is a Tab key press; "\r\n" and "\r" count as one "\n".
+# An event spec is (kind, code, up): kind "vk" (virtual key) or "unicode" (one UTF-16 unit).
+NEWLINE_GROUP = (("vk", VK_SHIFT, False), ("vk", VK_RETURN, False), ("vk", VK_RETURN, True), ("vk", VK_SHIFT, True))
+TAB_GROUP = (("vk", VK_TAB, False), ("vk", VK_TAB, True))
+
+
+def char_groups(text: str) -> list[tuple]:
+    """Text -> one tuple of event specs per character. A group must be sent in one SendInput call:
+    splitting shift+Enter or a surrogate pair across calls can leave shift held or emit half a char."""
+    groups = []
+    for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+        if ch == "\n":
+            groups.append(NEWLINE_GROUP)
+        elif ch == "\t":
+            groups.append(TAB_GROUP)
+        else:
+            data = ch.encode("utf-16-le", "surrogatepass")
+            units = [int.from_bytes(data[i:i + 2], "little") for i in range(0, len(data), 2)]
+            groups.append(tuple(("unicode", u, up) for u in units for up in (False, True)))
+    return groups
+
+
+def batch_groups(groups: list[tuple], limit: int = BATCH) -> list[list]:
+    """Pack whole groups into batches of at most `limit` events (a group larger than limit goes alone)."""
+    batches, cur = [], []
+    for g in groups:
+        if cur and len(cur) + len(g) > limit:
+            batches.append(cur)
+            cur = []
+        cur.extend(g)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def resolve_vk(name: str, scan) -> tuple[int, bool]:
+    """Canonical key name -> (virtual key, needs shift). scan(ch) is VkKeyScanExW for the current
+    layout: returns a short, -1 if the char is not on the layout, bit 0x100 = shift.
+    Letters and digits use the fixed VK_A..Z / VK_0..9 codes (layout independent) and never add
+    shift: "ctrl+L" means ctrl+l, not ctrl+shift+l."""
+    if name in VK:
+        return VK[name], False
+    ch = PUNCT_CHAR.get(name, name)
+    if len(ch) != 1:
+        raise BackendError(f"неизвестная клавиша «{name}»")
+    if ch.isascii() and ch.isalnum():
+        return ord(ch.upper()), False
+    r = scan(ch)
+    if r is None or r == -1 or (r & 0xFF) == 0xFF:
+        raise BackendError(f"клавиши «{name}» нет в текущей раскладке")
+    return r & 0xFF, bool(r & 0x100)
+
+
+def stuck_modifiers(specs: list, sent: int) -> list[int]:
+    """VKs of modifiers pressed by specs[:sent] and not released in that prefix (after a short SendInput)."""
+    down = []
+    for kind, code, up in specs[:sent]:
+        if kind != "vk" or code not in MODIFIER_VKS:
+            continue
+        if up and code in down:
+            down.remove(code)
+        elif not up:
+            down.append(code)
+    return down
+
+
+def is_web_app(path: str) -> bool:
+    """Chromium/Electron executable: name check plus an Electron app.asar next to it."""
+    base = os.path.basename(path)
+    stem = os.path.splitext(base)[0].casefold()
+    if is_chromium_like(base) or (stem == "browser" and "yandex" in path.casefold()):
+        return True
+    res = os.path.join(os.path.dirname(path), "resources")
+    return any(os.path.exists(os.path.join(res, f)) for f in ("app.asar", os.path.join("app", "package.json")))
 
 
 class _Api:
@@ -213,14 +291,15 @@ class WindowsBackend(Backend):
 
     # ================= input =================
 
-    def _send(self, events: list[INPUT]) -> None:
+    def _send(self, events: list[INPUT]) -> int:
         if not events:
-            return
+            return 0
         arr = (INPUT * len(events))(*events)
         sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
         if sent != len(events):
             raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка "
                                f"{ctypes.get_last_error()}): окно запущено от администратора или открыт UAC/экран блокировки")
+        return sent
 
     @staticmethod
     def _mouse(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
@@ -278,19 +357,11 @@ class WindowsBackend(Backend):
             time.sleep(0.02)
 
     def _vk(self, name: str) -> tuple[int, bool]:
-        """Canonical key name -> (virtual key, needs shift)."""
-        if name in VK:
-            return VK[name], False
-        ch = KEYSYM_CHARS.get(name, name)
-        if len(ch) != 1:
-            raise BackendError(f"неизвестная клавиша «{name}»")
-        if ch.isascii() and ch.isalnum():
-            return ord(ch.upper()), False  # VK_0..9 / VK_A..Z are fixed in every layout
-        tid = self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None)
-        r = self.api.VkKeyScanExW(ch, self.api.GetKeyboardLayout(tid))
-        if r == -1:
-            raise BackendError(f"клавиши «{name}» нет в текущей раскладке")
-        return r & 0xFF, bool(r & 0x100)
+        """Canonical key name -> (virtual key, needs shift), punctuation via the foreground layout."""
+        def scan(ch: str) -> int:
+            tid = self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None)
+            return self.api.VkKeyScanExW(ch, self.api.GetKeyboardLayout(tid))
+        return resolve_vk(name, scan)
 
     def keys(self, combos: list[str]) -> None:
         plans = []
@@ -314,22 +385,29 @@ class WindowsBackend(Backend):
             finally:
                 self._send(up)
 
+    def _spec_input(self, spec: tuple) -> INPUT:
+        kind, code, up = spec
+        if kind == "vk":
+            return self._key(code, up)
+        flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0)
+        return INPUT(INPUT_KEYBOARD, _INPUTUNION(ki=KEYBDINPUT(0, code, flags, 0, 0)))
+
     def type_text(self, text: str) -> None:
         # KEYEVENTF_UNICODE per UTF-16 unit: any script, emoji (surrogate pairs), no clipboard.
-        events: list[INPUT] = []
-        for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
-            if ch == "\n":  # shift+Enter: a line break in chats instead of "send"
-                events += [self._key(0x10, False), self._key(0x0D, False), self._key(0x0D, True), self._key(0x10, True)]
-            elif ch == "\t":
-                events += [self._key(0x09, False), self._key(0x09, True)]
-            else:
-                data = ch.encode("utf-16-le")
-                for i in range(0, len(data), 2):
-                    unit = int.from_bytes(data[i:i + 2], "little")
-                    for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
-                        events.append(INPUT(INPUT_KEYBOARD, _INPUTUNION(ki=KEYBDINPUT(0, unit, flags, 0, 0))))
-        for i in range(0, len(events), 64):  # small batches: some apps drop input from huge bursts
-            self._send(events[i:i + 64])
+        # "\n" is Shift+Enter (see NEWLINE_GROUP). Batches hold whole characters only.
+        for specs in batch_groups(char_groups(text)):
+            events = [self._spec_input(s) for s in specs]
+            arr = (INPUT * len(events))(*events)
+            sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+            if sent != len(events):
+                err = ctypes.get_last_error()
+                for vk in stuck_modifiers(specs, sent):  # never leave shift held
+                    try:
+                        self._send([self._key(vk, True)])
+                    except BackendError:
+                        pass
+                raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка {err}): "
+                                   "окно запущено от администратора или открыт UAC/экран блокировки")
             time.sleep(0.005)
 
     # ================= windows & apps =================
@@ -459,10 +537,7 @@ class WindowsBackend(Backend):
         if not found:
             raise BackendError(f"приложение «{app}» не найдено ни в App Paths, ни в PATH, ни в меню Пуск")
         path, how = found
-        stem = os.path.splitext(os.path.basename(path))[0].casefold()
-        res = os.path.join(os.path.dirname(path), "resources")
-        electron = any(os.path.exists(os.path.join(res, f)) for f in ("app.asar", os.path.join("app", "package.json")))
-        if accessibility and (electron or any(c in stem for c in CHROMIUM)):
+        if accessibility and is_web_app(path):
             args.append("--force-renderer-accessibility")
         if path.lower().endswith(".lnk"):  # ShellExecute resolves the shortcut; no cmd.exe involved
             os.startfile(path, arguments=subprocess.list2cmdline(args)) if args else os.startfile(path)
@@ -641,11 +716,16 @@ class WindowsBackend(Backend):
             return None
 
     def a11y_act(self, window: dict, item: dict) -> dict:
+        if item.get("role") == "password text":  # refused here too, not only in the server
+            return {"error": PASSWORD_MSG}
+
         def work():
             UIA = self._uia()[0]
             el, it = self._resolve(window, item)
             if el is None:
                 return {"error": "stale"}
+            if it["_password"] or it["role"] == "password text":
+                return {"error": PASSWORD_MSG}
             if it["role"] not in TEXT_ROLES:  # invoking an entry could submit it; a click just focuses
                 if p := self._pattern(UIA, el, PAT_INVOKE, UIA.IUIAutomationInvokePattern):
                     try:
@@ -684,6 +764,9 @@ class WindowsBackend(Backend):
         return self._run_uia(work, timeout=20)
 
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
+        if item.get("role") == "password text":  # refused before touching UIA
+            return {"error": "password"}
+
         def work():
             UIA = self._uia()[0]
             el, it = self._resolve(window, item)

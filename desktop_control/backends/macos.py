@@ -24,8 +24,23 @@ from pathlib import Path
 
 from PIL import Image
 
+from ..a11y import matcher
+from ..apps import is_chromium_like
 from ..keys import canon_key, split
 from .base import Backend, BackendError
+
+try:
+    from ..keys import PUNCT_CHAR, PUNCT_NAMES
+except ImportError:  # older keys.py: same table, kept in sync with the shared key contract
+    PUNCT_CHAR = {
+        "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
+        "semicolon": ";", "apostrophe": "'", "grave": "`", "bracketleft": "[", "bracketright": "]",
+        "less": "<", "greater": ">", "question": "?", "exclam": "!", "at": "@", "numbersign": "#",
+        "dollar": "$", "percent": "%", "asciicircum": "^", "ampersand": "&", "asterisk": "*",
+        "parenleft": "(", "parenright": ")", "underscore": "_", "colon": ":", "quotedbl": '"', "bar": "|",
+        "braceleft": "{", "braceright": "}", "asciitilde": "~",
+    }
+    PUNCT_NAMES = frozenset(PUNCT_CHAR)
 
 # ---- keys (Carbon kVK_* virtual keycodes, ANSI layout) ----
 ANSI = {
@@ -51,6 +66,51 @@ FKEYS = [0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
 NAMED.update({f"F{i + 1}": (c, FN) for i, c in enumerate(FKEYS)})
 MOD_KEY = {"ctrl": 0x3B, "alt": 0x3A, "shift": 0x38, "super": 0x37}
 MOD_FLAG = {"ctrl": 0x40000, "alt": 0x80000, "shift": 0x20000, "super": 0x100000}
+UNICODE_CHUNK = 20  # UTF-16 units per CGEventKeyboardSetUnicodeString event (longer strings get cut)
+
+# Newline contract, the same on every backend: "\n" in type_text is Shift+Enter, i.e. a new line
+# that does not submit in chats and messengers (plain editors treat it as Enter). To submit, use
+# enter=True or key("Return"). "\t" is a Tab key press; "\r\n" and "\r" count as one "\n".
+
+
+def keycode_for(name: str) -> tuple[int, int]:
+    """Canonical key name -> (kVK code, extra event flags). Static ANSI table: punctuation names
+    (plus = shift+kVK_ANSI_Equal, minus = kVK_ANSI_Minus...) map to the US key position, which is
+    what shortcuts use. Letters never add shift: "ctrl+L" means ctrl+l. Raises BackendError."""
+    if name in NAMED:
+        return NAMED[name]
+    if name in MOD_KEY:
+        return MOD_KEY[name], MOD_FLAG[name]
+    ch = PUNCT_CHAR.get(name, name)
+    if len(ch) == 1:
+        if ch.isascii() and ch.isalpha():
+            ch = ch.lower()
+        if ch in ANSI:
+            return ANSI[ch], 0
+        if ch in SHIFTED:
+            return ANSI[SHIFTED[ch]], MOD_FLAG["shift"]
+    raise BackendError(f"неизвестная клавиша «{name}» для macOS (для текста используй type_text)")
+
+
+def text_plan(text: str, limit: int = UNICODE_CHUNK) -> list[tuple[str, str]]:
+    """Text -> [("text", chunk) | ("newline", "") | ("tab", "")]. Chunks hold at most `limit` UTF-16
+    units and never split a surrogate pair (an astral char counts as 2)."""
+    plan, buf, units = [], "", 0
+    for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+        if ch in "\n\t":
+            if buf:
+                plan.append(("text", buf))
+            buf, units = "", 0
+            plan.append(("newline" if ch == "\n" else "tab", ""))
+            continue
+        u = 2 if ord(ch) > 0xFFFF else 1
+        if units + u > limit and buf:
+            plan.append(("text", buf))
+            buf, units = "", 0
+        buf, units = buf + ch, units + u
+    if buf:
+        plan.append(("text", buf))
+    return plan
 
 # ---- accessibility ----
 ROLE_MAP = {
@@ -64,6 +124,7 @@ ROLE_MAP = {
 SUBROLE_MAP = {"AXSecureTextField": "password text", "AXTabButton": "page tab", "AXOutlineRow": "tree item",
                "AXSwitch": "check box", "AXToggle": "toggle button", "AXSearchField": "entry"}
 TEXT_ROLES = {"entry", "password text", "text"}
+PASSWORD_MSG = "это поле пароля: его заполняет человек"  # a11y_act; a11y_set_text uses the contract's "password"
 CHILD_NAMED = {"push button", "link", "list item", "table cell", "tree item", "menu item", "page tab", "check box",
                "radio button"}
 ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXFocused",
@@ -98,10 +159,19 @@ class MacBackend(Backend):
             raise BackendError(f"нет pyobjc ({e}): pip install pyobjc-framework-Quartz "
                                "pyobjc-framework-ApplicationServices pyobjc-framework-Cocoa") from e
         import mss
-        import mss.darwin as mss_darwin
-        # Capture at the native (Retina) resolution, not mss' nominal-resolution default.
-        if hasattr(mss_darwin, "IMAGE_OPTIONS"):
-            mss_darwin.IMAGE_OPTIONS = 1 | 2  # BoundsIgnoreFraming | ShouldBeOpaque
+        # Capture at the native (Retina) resolution. mss.darwin.IMAGE_OPTIONS is private: mss passes it
+        # to CGWindowListCreateImage, and its default includes kCGWindowImageNominalResolution (half-size
+        # shots on Retina). Dropping that flag gives native pixels. If a future mss renames or removes it,
+        # nothing breaks: grab() resizes whatever mss returns to the expected pixel size (blurrier on
+        # Retina, but coordinates stay right).
+        self.native_capture = False
+        try:
+            import mss.darwin as mss_darwin
+            if hasattr(mss_darwin, "IMAGE_OPTIONS"):
+                mss_darwin.IMAGE_OPTIONS = 1 | 2  # BoundsIgnoreFraming | ShouldBeOpaque
+                self.native_capture = True
+        except Exception:
+            pass
         self.AS, self.AppKit, self.CF, self.Q = AS, AppKit, CF, Q
         self._mss = getattr(mss, "MSS", None) or mss.mss
         self._scale_cache = (0.0, 1.0)
@@ -242,8 +312,11 @@ class MacBackend(Backend):
     def button(self, button: str, down: bool) -> None:
         down_t, up_t, _, b = self._mouse_types(button)
         p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
+        if not down:  # forget the held button even if posting the release fails
+            self._held = None
         self._post(self.Q.CGEventCreateMouseEvent(None, down_t if down else up_t, (p.x, p.y), b), 0)
-        self._held = button if down else None
+        if down:  # only after the press really went out
+            self._held = button
         time.sleep(0.03)
 
     def scroll(self, x, y, direction, amount) -> None:
@@ -251,6 +324,11 @@ class MacBackend(Backend):
         dy, dx = {"up": (1, 0), "down": (-1, 0), "left": (0, 1), "right": (0, -1)}.get(direction, (None, None))
         if dy is None:
             raise BackendError("direction: up, down, left или right")
+        # Same semantics as the other backends: "up" scrolls toward the top (content moves down), as a
+        # physical wheel rotated away from the user without natural scrolling. The "natural scrolling"
+        # setting inverts the device's deltas in the HID layer, before the event is created; synthetic
+        # CGEvent scroll deltas are delivered as given on the macOS versions we know, so no correction
+        # for that setting is applied here. If a future macOS starts inverting them, flip dy/dx here.
         self.move(x, y)
         make = getattr(Q, "CGEventCreateScrollWheelEvent2", None)  # 10.13+, not variadic
         for _ in range(max(1, min(int(amount), 50))):  # one notch ~ 3 lines, like an X11 wheel click
@@ -261,19 +339,9 @@ class MacBackend(Backend):
             self._post(ev)
             time.sleep(0.02)
 
-    def _keycode(self, name: str) -> tuple[int, int]:
-        if name in NAMED:
-            return NAMED[name]
-        if name in MOD_KEY:
-            return MOD_KEY[name], MOD_FLAG[name]
-        if len(name) == 1:
-            if name in ANSI:
-                return ANSI[name], 0
-            if name.lower() in ANSI:
-                return ANSI[name.lower()], MOD_FLAG["shift"]
-            if name in SHIFTED:
-                return ANSI[SHIFTED[name]], MOD_FLAG["shift"]
-        raise BackendError(f"неизвестная клавиша «{name}» для macOS (для текста используй type_text)")
+    @staticmethod
+    def _keycode(name: str) -> tuple[int, int]:
+        return keycode_for(name)
 
     def keys(self, combos: list[str]) -> None:
         plan = []
@@ -305,7 +373,8 @@ class MacBackend(Backend):
             time.sleep(0.06)
 
     def type_text(self, text: str) -> None:
-        """Unicode keyboard events, at most 20 UTF-16 units each: no clipboard, any script or emoji."""
+        """Unicode keyboard events, at most 20 UTF-16 units each: no clipboard, any script or emoji.
+        "\n" is Shift+Enter (new line without submitting), "\t" is Tab."""
         Q = self.Q
 
         def send(chunk: str) -> None:
@@ -326,21 +395,20 @@ class MacBackend(Backend):
                 Q.CGEventPost(Q.kCGHIDEventTap, ev)
             time.sleep(0.012)
 
-        buf, units = "", 0
-        for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
-            if ch in "\n\t":
-                send(buf)
-                buf, units = "", 0
-                code = NAMED["Return" if ch == "\n" else "Tab"][0]
-                self._key_event(code, True, 0)
-                self._key_event(code, False, 0)
-                continue
-            u = 2 if ord(ch) > 0xFFFF else 1
-            if units + u > 20:
-                send(buf)
-                buf, units = "", 0
-            buf, units = buf + ch, units + u
-        send(buf)
+        shift = MOD_FLAG["shift"]
+        for kind, chunk in text_plan(text):
+            if kind == "text":
+                send(chunk)
+            elif kind == "tab":
+                self._key_event(NAMED["Tab"][0], True, 0)
+                self._key_event(NAMED["Tab"][0], False, 0)
+            else:  # Shift+Enter; shift is always released
+                self._key_event(MOD_KEY["shift"], True, shift)
+                try:
+                    self._key_event(NAMED["Return"][0], True, shift)
+                    self._key_event(NAMED["Return"][0], False, shift)
+                finally:
+                    self._key_event(MOD_KEY["shift"], False, 0)
 
     # ================= AX primitives =================
     def _get(self, el, attr):
@@ -355,6 +423,13 @@ class MacBackend(Backend):
             return self.AS.AXUIElementSetAttributeValue(el, attr, value)
         except Exception:
             return -1
+
+    def _settable(self, el, attr) -> bool:
+        try:
+            err, ok = self.AS.AXUIElementIsAttributeSettable(el, attr, None)
+            return err == 0 and bool(ok)
+        except Exception:
+            return False
 
     def _is_err_value(self, v) -> bool:
         try:
@@ -409,9 +484,10 @@ class MacBackend(Backend):
             return
         self._web_enabled.add(pid)
         bid, path = self._bundle(pid)
-        chromium = bid.startswith(CHROMIUM_IDS)
+        chromium = bid.startswith(CHROMIUM_IDS)  # browsers: AXEnhancedUserInterface fallback is safe there
         electron = bool(path) and Path(path, "Contents/Frameworks/Electron Framework.framework").exists()
-        if not (chromium or electron):
+        named = is_chromium_like(bid) or (bool(path) and is_chromium_like(os.path.basename(path)))
+        if not (chromium or electron or named):
             return
         if self._set(app, "AXManualAccessibility", True) != 0 and chromium:
             self._set(app, "AXEnhancedUserInterface", True)
@@ -617,7 +693,8 @@ class MacBackend(Backend):
     def _open_app(self, args: list[str], ident: str, accessibility: bool) -> str:
         low = ident.lower()
         words = set(re.split(r"[\s.\-_]+", os.path.basename(low).removesuffix(".app")))
-        web = bool(words & set(CHROMIUM_NAMES)) or low.startswith(tuple(i.lower() for i in CHROMIUM_IDS))
+        web = (bool(words & set(CHROMIUM_NAMES)) or low.startswith(tuple(i.lower() for i in CHROMIUM_IDS))
+               or is_chromium_like(os.path.basename(ident)))
         if not web and low.endswith(".app"):
             web = Path(ident, "Contents/Frameworks/Electron Framework.framework").exists()
         extra = ["--args", "--force-renderer-accessibility"] if accessibility and web else []
@@ -679,7 +756,7 @@ class MacBackend(Backend):
             item["states"].append("expanded")
         if a.get("AXEnabled") is not None and not a.get("AXEnabled"):
             item["states"].append("disabled")
-        elif role == "entry":
+        elif role == "entry" and self._settable(el, "AXValue"):  # read-only fields are entries too
             item["states"].append("editable")
         if role in ("entry", "combo box") and isinstance(value, str):
             item["value"] = value[:80]
@@ -719,28 +796,12 @@ class MacBackend(Backend):
         for i, ch in enumerate(list(a.get("AXChildren") or [])[:500]):
             self._walk(ch, path + [i], role, clip, out, count, match, deadline)
 
-    @staticmethod
-    def _matcher(query: str, role: str):
-        q, r = query.casefold(), role.casefold()
-
-        def rank(item):
-            if r and r not in item["role"]:
-                return None
-            if not q:
-                return 0
-            name, value = item["name"].casefold(), item.get("value", "").casefold()
-            for score, ok in enumerate((name == q, name.startswith(q), q in name, q in value)):
-                if ok:
-                    return score
-            return None
-        return rank
-
     def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
         app, win = self._ax_window(window)
         wr = self._rect({"AXPosition": self._get(win, "AXPosition"), "AXSize": self._get(win, "AXSize")})
         search = bool(query or role)
         out, count = [], [0, SEARCH_BUDGET if search else BUDGET]
-        match = self._matcher(query, role) if search else None
+        match = matcher(query, role) if search else None
         deadline = time.monotonic() + WALK_SECONDS
         for prefix, root, rrole in self._roots(app, win, search):
             start = [prefix] if prefix else []
@@ -788,12 +849,17 @@ class MacBackend(Backend):
         x, y, w, h = self._px(*r)
         return {"x": x, "y": y, "w": w, "h": h}
 
+    def _secure(self, node) -> bool:
+        return "AXSecureTextField" in (_s(self._get(node, "AXRole")), _s(self._get(node, "AXSubrole")))
+
     def a11y_act(self, window: dict, item: dict) -> dict:
+        if item.get("role") == "password text":  # refused here too, not only in the server
+            return {"error": PASSWORD_MSG}
         node = self._resolve_safe(window, item)
         if node is None:
             return {"error": "stale"}
-        if item.get("role") == "password text":
-            return {"error": "password"}
+        if self._secure(node):
+            return {"error": PASSWORD_MSG}
         if item.get("role") not in TEXT_ROLES:  # AXConfirm on a field would submit it; a click only focuses
             try:
                 err, names = self.AS.AXUIElementCopyActionNames(node, None)
@@ -811,11 +877,12 @@ class MacBackend(Backend):
         return {"ok": False, **self._bounds(node)}
 
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
+        if item.get("role") == "password text":  # refused before touching the element
+            return {"error": "password"}
         node = self._resolve_safe(window, item)
         if node is None:
             return {"error": "stale"}
-        if item.get("role") == "password text" or "AXSecureTextField" in (
-                _s(self._get(node, "AXRole")), _s(self._get(node, "AXSubrole"))):
+        if self._secure(node):
             return {"error": "password"}
         self._set(node, "AXFocused", True)
         err = self._set(node, "AXValue", text)
