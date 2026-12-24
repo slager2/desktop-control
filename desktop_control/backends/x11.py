@@ -356,9 +356,13 @@ class X11Backend(Backend):
         if p.returncode != 0:
             if "Cannot get client list" in err:  # no EWMH window manager (yet): no managed windows
                 return []
-            raise BackendError(f"оконный менеджер не отвечает (wmctrl): {err[:300] or p.returncode}")
-        rows = [parts for parts in (line.split(None, 9) for line in p.stdout.decode(errors="replace").splitlines())
-                if len(parts) >= 9]
+            if p.returncode < 0:  # wmctrl crashes (SIGSEGV) on some windows, e.g. Tk ones: ask X directly
+                rows = self._rows_via_xprop()
+            else:
+                raise BackendError(f"оконный менеджер не отвечает (wmctrl): {err[:300] or p.returncode}")
+        else:
+            rows = [parts for parts in (line.split(None, 9) for line in p.stdout.decode(errors="replace").splitlines())
+                    if len(parts) >= 9]
         if not rows:
             return []
         try:
@@ -379,6 +383,36 @@ class X11Backend(Backend):
                         "hidden": "HIDDEN" in pr.get("_NET_WM_STATE", ""), "desk": int(desk)})
         return res
 
+    @staticmethod
+    def _rows_via_xprop() -> list[list[str]]:
+        """wmctrl -lpGx rows built from _NET_CLIENT_LIST with xprop (geometry is filled in later)."""
+        out = run("xprop", "-root", "_NET_CLIENT_LIST", timeout=5)
+        ids = [t.strip(", ") for t in out.split("#", 1)[-1].split()] if "#" in out else []
+        rows = []
+        for wid in ids:
+            if not wid.startswith("0x"):
+                continue
+            wid = f"0x{int(wid, 16):08x}"
+            info = run("xprop", "-id", wid, "_NET_WM_DESKTOP", "_NET_WM_PID", "WM_CLASS", "_NET_WM_NAME", "WM_NAME",
+                       timeout=3, check=False)
+            vals: dict[str, str] = {}
+            for line in info.splitlines():
+                name, sep, val = line.partition("=")
+                if sep:
+                    vals[name.split("(")[0].strip()] = val.strip()
+            def num(key: str, default: str, vals: dict = vals) -> str:
+                v = vals.get(key, "")
+                return v if v.lstrip("-").isdigit() else default
+            classes = [c.strip().strip('"') for c in vals.get("WM_CLASS", "").split(",") if c.strip()]
+            cls = ".".join(classes) if classes else "N/A"
+            title = vals.get("_NET_WM_NAME") or vals.get("WM_NAME") or ""
+            if title.startswith('"') and title.endswith('"'):
+                title = title[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape", "replace")
+            desk = vals.get("_NET_WM_DESKTOP", "0")
+            desk = str(int(desk) - 2**32) if desk.isdigit() and int(desk) >= 2**31 else num("_NET_WM_DESKTOP", "0")
+            rows.append([wid, desk, num("_NET_WM_PID", "0"), "0", "0", "0", "0", cls, "-", title])
+        return rows
+
     def _active_class(self) -> str:
         try:
             wid = run("xdotool", "getactivewindow").strip()
@@ -393,7 +427,10 @@ class X11Backend(Backend):
         return "ctrl+shift+v" if any(t in cls for t in TERMINALS) else None
 
     def focus(self, window: dict) -> None:
-        run("wmctrl", "-ia", window["id"])
+        try:
+            run("wmctrl", "-ia", window["id"])
+        except BackendError:  # wmctrl can crash on odd windows; xdotool sends the same EWMH request
+            xdo("windowactivate", "--sync", str(int(window["id"], 16)))
 
     @staticmethod
     def _desktop_ids(q: str) -> list[str]:

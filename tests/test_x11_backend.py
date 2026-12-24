@@ -298,3 +298,36 @@ def test_a11y_refuses_password_fields_before_the_helper(monkeypatch):
     item = {"path": "0.1", "role": "password text", "name": "Пароль"}
     assert b.a11y_act({}, item) == {"error": "password"}
     assert b.a11y_set_text({}, item, "secret") == {"error": "password"}
+
+
+def test_windows_fall_back_to_xprop_when_wmctrl_crashes(monkeypatch):
+    """wmctrl segfaults on some Tk windows; windows() must still list them via _NET_CLIENT_LIST."""
+    import subprocess as sp
+
+    from desktop_control.backends import x11
+
+    def fake_run(*cmd, **kw):
+        if cmd[:2] == ("xdotool", "getactivewindow"):
+            return "16777222\n"
+        if cmd[:3] == ("xprop", "-root", "_NET_CLIENT_LIST"):
+            return "_NET_CLIENT_LIST(WINDOW): window id # 0x1000006\n"
+        if cmd[:3] == ("xprop", "-id", "0x01000006"):
+            return ('_NET_WM_DESKTOP(CARDINAL) = 0\n_NET_WM_PID(CARDINAL) = 4242\n'
+                    'WM_CLASS(STRING) = "tk_entry", "Tk"\n_NET_WM_NAME(UTF8_STRING) = "dc-test-entry"\n')
+        if cmd[:2] == ("xwininfo", "-root"):
+            return ""
+        if cmd[0] == "xwininfo":
+            return "  Absolute upper-left X:  10\n  Absolute upper-left Y:  20\n  Width: 300\n  Height: 80\n"
+        return ""
+
+    class Crash:
+        returncode, stdout, stderr = -11, b"", b""
+
+    monkeypatch.setattr(x11, "run", fake_run)
+    monkeypatch.setattr(sp, "run", lambda *a, **k: Crash())
+    b = x11.X11Backend.__new__(x11.X11Backend)
+    monkeypatch.setattr(b, "_props_all", lambda ids: {}, raising=False)
+    ws = b.windows()
+    assert [(w["id"], w["title"], w["app"], w["pid"], w["active"]) for w in ws] == [
+        ("0x01000006", "dc-test-entry", "tk_entry.Tk", 4242, True)]
+    assert (ws[0]["x"], ws[0]["y"], ws[0]["w"], ws[0]["h"]) == (10, 20, 300, 80)
