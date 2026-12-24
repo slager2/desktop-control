@@ -32,6 +32,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.12"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,12 +40,14 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[all]" pytest ruff
-      # No display here: importing the server must not touch the screen.
-      - run: pytest -v -m "not live and not ocr"
+      - run: pip install -e ".[all]" pytest pytest-timeout ruff
+      # No display here: importing the server must not touch the screen, and conftest refuses
+      # to auto-detect a real backend in unit tests. --timeout dumps stacks instead of hanging.
+      - run: pytest -v -m "not live and not ocr" --timeout=120
 
   live-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       DESKTOP_LIVE: "1"
       DESKTOP_OCR: "1"
@@ -62,7 +65,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends \
             xvfb openbox dbus-x11 at-spi2-core libatk-adaptor python3-pyatspi python3-tk \
             xdotool xclip wmctrl x11-utils libgtk-3-bin libxss1 zenity fonts-dejavu-core
-      - run: pip install -e ".[all]" pytest ruff
+      - run: pip install -e ".[all]" pytest pytest-timeout ruff
       # rapidocr keeps its downloaded models inside its own package directory.
       - name: Locate OCR model dir
         id: ocr
@@ -81,14 +84,18 @@ jobs:
       - name: Live tests under Xvfb + openbox + AT-SPI
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1920x1080x24" bash -euc '
-            openbox & sleep 1
+            openbox &
+            # wmctrl fails (empty stderr) until the WM has set up EWMH: wait for it
+            for i in $(seq 1 50); do wmctrl -m >/dev/null 2>&1 && break; sleep 0.2; done
+            wmctrl -m
             /usr/libexec/at-spi-bus-launcher --launch-immediately & sleep 1
-            pytest -v -m "live or ocr" -rs
+            pytest -v -m "live or ocr" -rs --timeout=120
           '
 
   live-windows:
     # GitHub Windows runners run as an interactive session: screenshots and SendInput work.
     runs-on: windows-latest
+    timeout-minutes: 15
     env:
       DESKTOP_LIVE: "1"
     steps:
@@ -98,14 +105,15 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[all]" pytest ruff
-      - run: pytest -v -m live -rs
+      - run: pip install -e ".[all]" pytest pytest-timeout ruff
+      - run: pytest -v -m live -rs --timeout=120
 
   live-macos:
     # Expected to fail: GitHub macOS runners have no Screen Recording / Accessibility grant
     # for the Python process, and TCC cannot be changed without SIP off. Kept to catch
     # import errors and crashes; failures here do not fail the workflow.
     runs-on: macos-latest
+    timeout-minutes: 15
     continue-on-error: true
     env:
       DESKTOP_LIVE: "1"
@@ -116,5 +124,5 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[all]" pytest ruff
-      - run: pytest -v -m live -rs
+      - run: pip install -e ".[all]" pytest pytest-timeout ruff
+      - run: pytest -v -m live -rs --timeout=120

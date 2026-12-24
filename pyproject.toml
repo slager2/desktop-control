@@ -23,11 +23,10 @@ dependencies = [
     "mcp>=1.9,<2",
     "mss>=9",
     "pillow>=9",
-    "numpy",
 ]
 
 [project.optional-dependencies]
-ocr = ["rapidocr>=3", "onnxruntime"]
+ocr = ["rapidocr>=3", "onnxruntime", "numpy"]
 windows = ["comtypes; sys_platform == 'win32'"]
 macos = [
     "pyobjc-framework-Quartz; sys_platform == 'darwin'",
@@ -35,7 +34,7 @@ macos = [
     "pyobjc-framework-Cocoa; sys_platform == 'darwin'",
 ]
 all = ["desktop-control[ocr,windows,macos]"]
-dev = ["pytest>=7", "ruff"]
+dev = ["pytest>=7", "pytest-timeout", "ruff"]
 
 [project.scripts]
 desktop-control = "desktop_control.server:main"

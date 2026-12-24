@@ -131,7 +131,7 @@ def test_type_text_enter(fake):
 
 def test_key_canonicalises(fake):
     server.key("ctrl+L Down enter")
-    assert calls(fake, "keys")[-1] == ("keys", ["ctrl+L", "Down", "Return"])
+    assert calls(fake, "keys")[-1] == ("keys", ["ctrl+l", "Down", "Return"])  # letters lowercased
 
 
 def test_key_repeat(fake):

@@ -42,6 +42,8 @@ class FakeBackend(Backend):
     def __init__(self):
         self.calls: list[tuple] = []
         self.pos = (100, 200)
+        self.idle: int | None = None  # what idle_ms() returns
+        self.mons: list[dict] | None = None  # monitors() override: [virtual desktop, monitor 1, ...]
         self.wins = [
             {"id": "0x1", "title": "Mozilla Firefox", "app": "firefox", "pid": 11, "x": 0, "y": 0,
              "w": 1366, "h": 768, "active": True, "hidden": False, "desk": 0},
@@ -57,8 +59,13 @@ class FakeBackend(Backend):
 
     # screen
     def monitors(self):
+        if self.mons:
+            return [dict(m) for m in self.mons]
         m = {"left": 0, "top": 0, "width": FAKE_W, "height": FAKE_H}
         return [dict(m), dict(m)]
+
+    def idle_ms(self):
+        return self.idle
 
     def grab(self, left, top, width, height):
         self.calls.append(("grab", left, top, width, height))
@@ -126,6 +133,22 @@ class FakeBackend(Backend):
 class NoA11yBackend(FakeBackend):
     def a11y_tree(self, window, query="", role=""):
         raise BackendError("fake: дерево доступности не поддерживается")
+
+
+@pytest.fixture(autouse=True)
+def no_real_backend(request, monkeypatch):
+    """Unit tests must never auto-detect a real backend: on a CI runner without a display (or on
+    macOS without TCC grants) that can hang or touch the screen. Live tests are exempt."""
+    if "live" in request.keywords:
+        yield
+        return
+    import desktop_control.server as server
+
+    def refuse():
+        raise RuntimeError("unit test tried to use the real desktop backend: use the `fake` fixture")
+
+    monkeypatch.setattr(server, "detect", refuse)
+    yield
 
 
 @pytest.fixture

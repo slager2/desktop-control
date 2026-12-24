@@ -44,7 +44,7 @@ Typical latencies on a laptop (X11, 1920×1080): screenshot 0.2 s, `ui_find` 0.2
 
 - **The human can take over.** If you touch the mouse or keyboard while the agent is working,
   it pauses until you allow it to go on. On X11, Windows and macOS this uses the OS idle timer,
-  so keyboard input counts too.
+  so keyboard input counts too (Wayland: Hyprland mouse only).
 - `ui_click` and `ui_set_text` refuse password fields. The skill tells the agent not to type
   passwords, card numbers or codes, not to solve captchas, and to ask before sending or
   deleting anything.
@@ -88,8 +88,8 @@ to force a backend.
 
 - Chrome and Electron apps that are **already running** don't expose their pages to the
   accessibility tree. Restart them through `launch`, or use `find_text`.
-- Wayland has no portable way to read the cursor or the idle time, so the takeover check
-  there only notices pointer movement.
+- Wayland has no portable way to read the cursor or the idle time: the takeover check works
+  only on Hyprland and only for the mouse. Elsewhere the agent is told it is off.
 - macOS needs permissions the agent can't grant itself. Windows can't drive elevated apps
   from a non-elevated server.
 - Games with exclusive fullscreen or anti-cheat may ignore synthetic input.

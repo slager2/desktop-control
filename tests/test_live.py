@@ -47,15 +47,19 @@ def _tk_python() -> str | None:
 
 
 def _wait_window(title: str, timeout: float = 10) -> None:
-    from desktop_control.backends import detect
+    from desktop_control.backends import BackendError, detect
 
     b = detect()
     end = time.monotonic() + timeout
+    err = None
     while time.monotonic() < end:
-        if any(title in w["title"] for w in b.windows()):
-            return
+        try:  # wmctrl & co. fail while the window manager is still starting
+            if any(title in w["title"] for w in b.windows()):
+                return
+        except BackendError as e:
+            err = e
         time.sleep(0.3)
-    pytest.fail(f"window {title!r} did not appear")
+    pytest.fail(f"window {title!r} did not appear" + (f" (last error: {err})" if err else ""))
 
 
 def test_doctor_runs():
