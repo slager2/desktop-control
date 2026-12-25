@@ -398,3 +398,22 @@ def test_clip_get_prefers_plain_text_over_html(monkeypatch, targets, want):
     monkeypatch.setattr(x11.subprocess, "run", fake_run)
     assert X11Backend._clip_get() == (want, b"data")
     assert asked == [want]
+
+
+def test_type_text_waits_through_paste_settle_hook_before_restoring(monkeypatch):
+    b, f = bare_backend(), FakeClip('"gedit", "Gedit"')
+    f.install(monkeypatch, b)
+    monkeypatch.setattr(x11.time, "sleep", lambda s: pytest.fail("no blind sleep: use wait_after_paste"))
+    seen = []
+    b.paste_settle = lambda cap: seen.append((cap, f.keys[:], f.sel["clipboard"]))
+    b.type_text("hello")
+    assert seen == [(0.6, ["ctrl+v"], b"hello")]  # after the paste, before the restore
+    assert f.sel["clipboard"] == b"old clipboard"
+
+
+def test_type_text_keeps_clipboard_the_user_changed_meanwhile(monkeypatch):
+    b, f = bare_backend(), FakeClip('"gedit", "Gedit"')
+    f.install(monkeypatch, b)
+    b.paste_settle = lambda cap: f.sel.__setitem__("clipboard", b"user copied this")
+    b.type_text("hello")
+    assert f.sel["clipboard"] == b"user copied this"

@@ -530,7 +530,8 @@ class X11Backend(Backend):
             self._combo("ctrl+shift+v" if any(t in cls for t in TERMINALS) else "ctrl+v")
         # Electron/Chromium fetch the selection asynchronously: restore only after they had time,
         # and only if the selection still holds our text (the user may have copied something since).
-        time.sleep(0.6)
+        # The server's paste_settle hook ends the wait early once the screen reacted (cap 0.6 s).
+        self.wait_after_paste(0.6)
         try:
             now = subprocess.run(["xclip", "-selection", sel, "-o"], capture_output=True,
                                  stdin=subprocess.DEVNULL, timeout=2).stdout
