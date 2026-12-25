@@ -244,6 +244,9 @@ def _idle_reader():
 class X11Backend(Backend):
     name = "x11"
     doctor_covers_screenshot = True
+    doctor_covers_takeover = True  # doctor() reports the libXss idle detector
+    cursor_is_real = True  # xdotool getmouselocation reads the real pointer
+    active_is_known = True  # _NET_ACTIVE_WINDOW via xdotool getactivewindow
 
     def __init__(self) -> None:
         x11_env()
@@ -586,6 +589,14 @@ class X11Backend(Backend):
         return r.get("text", "")
 
     # ---------------- misc ----------------
+    def release_all(self) -> None:
+        """Release mouse buttons 1-3 and every modifier; each step on its own, errors ignored."""
+        for cmd in [("mouseup", b) for b in "123"] + [("keyup", k) for k in ("ctrl", "alt", "shift", "super")]:
+            try:
+                subprocess.run(["xdotool", *cmd], capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         return self._idle() if self._idle else None
 
