@@ -26,9 +26,13 @@ with a human, so be precise and brief, and stop when they take over.
    | Type into a window | `type_text(text, enter=..., window="Telegram")` (it brings that window forward first and types nothing if it can't; always pass `window` when a permission prompt or another window may have taken focus) |
    | Shortcuts | `key("ctrl+l", window="Firefox")`, `key("Down Down Return")`, `key("ctrl++")` |
    | Switch or start apps | `list_windows`, `focus_window`, `launch` |
+   | Wait for something to load or appear | `wait_for("Готово", timeout=10)` → `ui_click(n)` (instead of `wait` + `screenshot`) |
    | Read a window without a screenshot | `read_text(window)`, and `read_text(window, offset=N)` for the rest |
-3. **Verify.** `look=True` returns a screenshot after the action. If a reply says
-   "screen did not change", the action probably missed. Look again instead of repeating it blindly.
+3. **Verify.** `look=True` returns a screenshot after the action; add `marks=True` to get it numbered
+   for the next `ui_click` in the same call. If a reply says "screen did not change", the action
+   probably missed: look again instead of repeating it blindly. "changed area (x0,y0)-(x1,y1)" tells
+   where to look, "still changing" means loading or animation, and "screen change not checked" means
+   you must look yourself.
 4. **Chain** steps you are sure of with `batch([...])`. Element numbers inside a batch refer to
    the list you had *before* the batch, and the batch stops at the first error.
 

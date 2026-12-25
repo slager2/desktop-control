@@ -17,7 +17,7 @@ Each row says only what has actually been checked.
 
 | Platform | Backend | Checked |
 |---|---|---|
-| Linux X11 | xdotool, xclip, wmctrl/xprop, AT-SPI | **live**: 22 live tests in a nested X server (clicks, typing, accessibility actions, GTK 3/4 coordinates, password fields, OCR), plus CI under Xvfb |
+| Linux X11 | XTest and Xlib in-process (xdotool, wmctrl/xprop as fallback), xclip, AT-SPI | **live**: 30 live tests in a nested X server (clicks, typing, accessibility actions, GTK 3/4 coordinates, password fields, OCR), plus CI under Xvfb |
 | Linux Wayland, KDE Plasma 6 | dotool (mouse), kdotool (cursor, windows), ydotool (keys), spectacle, AT-SPI | **unit tests only** for the dotool/kdotool mouse path. A field test on KDE showed the old ydotool path always landed at (0, 0), and a manual dotool click hit the target exactly. Acceptance on real KDE is pending |
 | Linux Wayland, sway | wtype, grim, swaymsg, AT-SPI | unit tests. A headless sway job exists in CI but is not yet passing |
 | Linux Wayland, Hyprland, GNOME | hyprctl / portal, dotool or ydotool | not checked |
@@ -39,11 +39,31 @@ are welcome.
 | `key(combo, repeat, window)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text` |
 | `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus |
 | `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
+| `wait_for(text, role, window, timeout, region)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click` |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; the batch stops at the first error and can be cancelled from the client |
 | `doctor` | Checks what works on this machine |
 
-Every action can return a screenshot right away (`look=True`). If the screen didn't change,
-the reply says so, which makes misses easy to catch.
+Every action can return a screenshot right away (`look=True`); clicks, typing, keys, scrolling and
+window switches can also number its elements for the next `ui_click` (`marks=True`). If the screen
+didn't change, the reply says so, which makes misses easy to catch; if it did, the reply names the
+changed area. Where a capture is slow or may show a dialog (GNOME portal, spectacle), this check is
+skipped and the reply says that too.
+
+## Speed
+
+Actions wait for the screen to react and go quiet instead of sleeping a fixed time. Median ms on X11
+(nested 1920x1080 Xephyr, small GTK window, `scripts/bench.py`), before and after the change:
+
+| Tool | Before | After |
+|---|---|---|
+| `click`, screen changes | 519 | 163 |
+| `click`, nothing changes | 517 | 229 |
+| `type_text`, 5 characters | 836 | 258 |
+| `key` | 511 | 149 |
+| `screenshot` | 82 | 37 |
+| `ui_find` | 112 | 6 |
+
+OCR (`find_text`) is not faster: about 0.7-0.8 s for a small region.
 
 ## Safety: what is protected and what is not
 
