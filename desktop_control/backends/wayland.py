@@ -13,11 +13,13 @@ Coordinates are compositor LOGICAL pixels (what window rects and cursor commands
 output scaling the captured image is resized to logical size, so pixels stay 1:1 with clicks.
 
 Known limits:
-- cursor(): only Hyprland can report the pointer (cursor_is_real = True). Elsewhere it is the last
-  position WE moved to and cursor_is_real = False.
+- cursor(): Hyprland (hyprctl cursorpos) and KDE with a working kdotool (getmouselocation) report
+  the real pointer (cursor_is_real = True). Elsewhere it is the last position WE moved to and
+  cursor_is_real = False. Where the pointer is real, every move() reads it back (POINTER_TOLERANCE
+  px, up to POINTER_WAIT s) and raises BackendError on a miss, so no click follows a wrong move.
 - idle_ms(): no portable idle query on Wayland, returns None. Human-takeover detection therefore
-  works only on Hyprland, and only for the mouse (the server compares hyprctl cursorpos with where
-  we left the pointer); keyboard use is never noticed. On other compositors there is none.
+  works only where the pointer is real (Hyprland, KDE+kdotool), and only for the mouse (the server
+  compares the pointer with where we left it); keyboard use is never noticed.
 - Key codes for ydotool assume a US layout (wtype is layout-aware).
 - ydotool moves through a virtual relative mouse: pointer acceleration distorts it, and
   `ydotool mousemove --absolute` on KWin always lands at 0,0 with exit code 0 (the ydotoold device
@@ -74,6 +76,8 @@ INSTALL = {  # package names: apt / dnf / pacman
                "sudo modprobe uinput (навсегда: echo uinput | sudo tee /etc/modules-load.d/uinput.conf), "
                "перезайди в сеанс. Для скорости: systemctl --user enable --now dotoold"),
 }
+POINTER_TOLERANCE = 2   # px: a move counts as done when the real pointer is this close
+POINTER_WAIT = 0.2      # s: how long move() waits for the real pointer to arrive
 # Seconds a fresh dotool needs before the compositor sees its virtual devices (events sent earlier
 # are lost). Paid once per backend: the dotool process is kept alive afterwards.
 DOTOOL_INIT_DELAY = float(os.environ.get("DESKTOP_DOTOOL_DELAY", "0.5"))
@@ -193,6 +197,14 @@ def dotool_mouseto(x: int, y: int, root: dict) -> str:
 
 
 # ---- pure parsers (unit-testable on fabricated JSON) ----
+
+def parse_kdotool_mouse(text: str) -> tuple[int, int]:
+    """`kdotool getmouselocation --shell` ("X=..", "Y=..", ...) -> (x, y); ValueError if absent."""
+    vals = dict(ln.strip().partition("=")[::2] for ln in text.splitlines() if "=" in ln)
+    if "X" not in vals or "Y" not in vals:
+        raise ValueError(f"kdotool getmouselocation: {text.strip()[:80]!r}")
+    return int(float(vals["X"])), int(float(vals["Y"]))
+
 
 def bbox(mons: list[dict]) -> list[dict]:
     if not mons:
@@ -412,8 +424,9 @@ class WaylandBackend(Backend):
         self._last = (0, 0)
         self._moved = False  # has move() run yet? until then _last means nothing
         # True only where cursor() asks the compositor; elsewhere it echoes our own last move, so the
-        # server's "pointer moved away" takeover check must not trust it.
-        self.cursor_is_real = self.compositor == "hyprland"
+        # server's "pointer moved away" takeover check must not trust it. KDE: probed lazily.
+        self._cursor_real: bool | None = True if self.compositor == "hyprland" else (
+            None if self.compositor == "kde" else False)
         self._ydo_legacy: bool | None = None
         self._dotool_proc: subprocess.Popen | None = None
         self._dotool_err: list[str] = []
@@ -567,12 +580,52 @@ class WaylandBackend(Backend):
         x0, y0 = left - root["left"], top - root["top"]
         return full.crop((x0, y0, x0 + width, y0 + height))
 
+    @property
+    def cursor_is_real(self) -> bool:
+        """Does cursor() read the real pointer? KDE: only if `kdotool getmouselocation` answers."""
+        if self._cursor_real is None:
+            self._cursor_real = False
+            if self._has("kdotool"):
+                try:
+                    self._real_cursor()
+                    self._cursor_real = True
+                except (BackendError, ValueError):
+                    pass
+        return self._cursor_real
+
+    @cursor_is_real.setter
+    def cursor_is_real(self, value: bool) -> None:
+        self._cursor_real = bool(value)
+
+    def _real_cursor(self) -> tuple[int, int]:
+        if self.compositor == "kde":
+            return parse_kdotool_mouse(self._run("kdotool", "getmouselocation", "--shell", timeout=3).decode())
+        x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
+        return int(float(x)), int(float(y))
+
+    def _verify_pointer(self, x: int, y: int) -> None:
+        """Read the real pointer back after a move; raise (before any click) if it is not there."""
+        deadline = time.monotonic() + POINTER_WAIT
+        got, err = None, ""
+        while True:
+            try:
+                got = self._real_cursor()
+                if abs(got[0] - x) <= POINTER_TOLERANCE and abs(got[1] - y) <= POINTER_TOLERANCE:
+                    return
+            except (BackendError, ValueError) as e:
+                got, err = None, str(e)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        where = f"он в ({got[0]}, {got[1]})" if got else f"позиция не читается ({err[:150]})"
+        raise BackendError(f"курсор не дошёл до ({x}, {y}): {where}; действие отменено, ничего не нажато. "
+                           "Запусти doctor (DESKTOP_DOCTOR_PROBE=1 проверит мышь)")
+
     def cursor(self) -> tuple[int, int]:
-        """Real pointer position on Hyprland; elsewhere the last position we moved to (see cursor_is_real)."""
+        """Real pointer position on Hyprland/KDE+kdotool; elsewhere the last position we moved to."""
         if self.cursor_is_real:
             try:
-                x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
-                return int(float(x)), int(float(y))
+                return self._real_cursor()
             except (BackendError, ValueError):
                 pass
         if not self._moved:  # nothing known yet: report the centre of the first monitor
@@ -696,6 +749,8 @@ class WaylandBackend(Backend):
                 self._ydo_checked("mousemove", "-x", str(x), "-y", str(y))
         self._last = (x, y)
         self._moved = True
+        if self.cursor_is_real:
+            self._verify_pointer(x, y)
 
     def _hold(self, mods: list[str], down: bool) -> None:
         codes = [EVDEV[m] for m in mods if m in EVDEV]
