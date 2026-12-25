@@ -106,6 +106,9 @@ for _shifted, _base in zip('!@#$%^&*()_+{}:"~<>?|', "1234567890-=[];'`,./\\"):
     CHARS[_shifted] = (CHARS[_base][0], True)
 CHARS[" "] = (57, False)
 WTYPE_MODS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "logo"}
+# GTK3 ignores a lone Return/BackSpace/ctrl+a from wtype (the virtual keyboard goes away before the
+# key is processed); one more no-op key at the end makes it stick. Verified on headless sway 1.9.
+WTYPE_FLUSH = ["-k", "VoidSymbol"]
 
 
 def _split(combo: str) -> tuple[list[str], str]:
@@ -871,7 +874,7 @@ class WaylandBackend(Backend):
             if i:
                 time.sleep(0.06)
             if wtype:
-                self._run("wtype", *wtype_args(combo), timeout=10)
+                self._run("wtype", *wtype_args(combo), *WTYPE_FLUSH, timeout=10)
             elif self._ydo_is_legacy():
                 raise BackendError("ydotool 0.1.x не принимает коды клавиш: поставь ydotool >= 1.0 или wtype")
             else:
@@ -886,7 +889,8 @@ class WaylandBackend(Backend):
             return
         if self._use_wtype():
             for args in wtype_text_calls(text):
-                self._run("wtype", *args, timeout=max(10, len(text) / 20))
+                tail = [] if "--" in args else WTYPE_FLUSH  # a call that ends with a key press
+                self._run("wtype", *args, *tail, timeout=max(10, len(text) / 20))
             return
         if not (self._has("wl-copy") and self._has("wl-paste")):
             raise BackendError(f"для ввода текста нужен wl-clipboard ({INSTALL['wl-clipboard']}) или wtype")
