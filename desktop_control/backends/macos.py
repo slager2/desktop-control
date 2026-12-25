@@ -141,6 +141,16 @@ def _s(v) -> str:
 class MacBackend(Backend):
     name = "macos"
     doctor_covers_screenshot = True  # doctor() checks Screen Recording and grabs 32x32
+    doctor_covers_takeover = True  # doctor() reports "детектор человека" (CGEventSource idle time)
+    cursor_is_real = True  # CGEventGetLocation
+
+    @property
+    def active_is_known(self) -> bool:
+        """With Accessibility the active window is the app's AXFocusedWindow; without it, a guess."""
+        try:
+            return bool(self.AS.AXIsProcessTrusted())
+        except Exception:
+            return False
 
     def __init__(self) -> None:
         try:
@@ -984,24 +994,26 @@ class MacBackend(Backend):
         pid = self._front_pid()
         return "super+v" if pid and self._bundle(pid)[0] in TERMINAL_IDS else None
 
-    def doctor(self) -> list[tuple[str, bool, str]]:
+    def doctor(self) -> list[tuple[str, bool | None, str]]:
+        """ok is True (works), False (broken) or None (could not be checked)."""
         import platform
         term = os.environ.get("TERM_PROGRAM", "") or "терминал"
         where = f"(включи {term}, в котором запущен Claude Code, затем перезапусти его)"
         rows = [("macOS", True, platform.mac_ver()[0] or "?")]
         try:
             ok = bool(self.AS.AXIsProcessTrusted())
-        except Exception:
-            ok = False
-        rows.append(("Accessibility", ok, "разрешено" if ok else
-                     f"System Settings → Privacy & Security → Accessibility {where}"))
+            rows.append(("Accessibility", ok, "разрешено" if ok else
+                         f"System Settings → Privacy & Security → Accessibility {where}"))
+        except Exception as e:
+            rows.append(("Accessibility", None, f"не проверено ({e}); если клики не работают: "
+                         f"System Settings → Privacy & Security → Accessibility {where}"))
         try:
             rec = bool(self.Q.CGPreflightScreenCaptureAccess())
-        except Exception:
-            rec = False
-        rows.append(("Screen Recording", rec, "разрешено" if rec else
-                     f"System Settings → Privacy & Security → Screen Recording {where}; "
-                     "без него снимки показывают только обои, а у окон нет заголовков"))
+            rows.append(("Screen Recording", rec, "разрешено" if rec else
+                         f"System Settings → Privacy & Security → Screen Recording {where}; "
+                         "без него снимки показывают только обои, а у окон нет заголовков"))
+        except Exception as e:
+            rows.append(("Screen Recording", None, f"не проверено ({e}); смотри строку «снимок экрана»"))
         try:
             infos = [i for i in self._cg_windows(self.Q.kCGWindowListOptionOnScreenOnly)
                      if int(i.get("kCGWindowLayer", 1)) == 0 and int(i.get("kCGWindowOwnerPID", 0)) != os.getpid()]
@@ -1010,7 +1022,7 @@ class MacBackend(Backend):
                          f"{named} из {len(infos)} с заголовком" + ("" if named or not infos else
                          " — нужен Screen Recording (заголовки возьмутся из AX, если есть Accessibility)")))
         except Exception as e:
-            rows.append(("заголовки окон", False, str(e)))
+            rows.append(("заголовки окон", None, f"не проверено: {e}"))
         try:
             mons = self.monitors()
             img = self.grab(mons[0]["left"], mons[0]["top"], 32, 32)  # a real grab, not just the display list

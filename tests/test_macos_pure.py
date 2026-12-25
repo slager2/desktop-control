@@ -295,3 +295,43 @@ def test_mac_release_all_never_raises():
     b = object.__new__(m.MacBackend)
     b._held = None
     b.release_all()  # no Quartz at all: still silent
+
+
+# ---------- flags and doctor ----------
+
+def _mac_flags_backend(trusted):
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    b.AS = SimpleNamespace(AXIsProcessTrusted=trusted)
+    return b
+
+
+def test_mac_capability_flags():
+    assert m.MacBackend.doctor_covers_takeover is True
+    assert m.MacBackend.cursor_is_real is True  # CGEventGetLocation
+    # without Accessibility the active window is a guess (frontmost app's first on-screen window)
+    assert _mac_flags_backend(lambda: True).active_is_known is True
+    assert _mac_flags_backend(lambda: False).active_is_known is False
+    assert _mac_flags_backend(lambda: 1 / 0).active_is_known is False
+
+
+def test_mac_doctor_unverifiable_rows_are_none(monkeypatch):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    def boom(*a):
+        raise AttributeError("missing on this macOS")
+    b = object.__new__(m.MacBackend)
+    b.AS = SimpleNamespace(AXIsProcessTrusted=boom)
+    b.Q = SimpleNamespace(CGPreflightScreenCaptureAccess=boom, kCGWindowListOptionOnScreenOnly=1)
+    b._cg_windows = boom
+    b.monitors = lambda: [{"left": 0, "top": 0, "width": 10, "height": 10}] * 2
+    b.grab = lambda *a: Image.new("RGB", (32, 32))
+    b._scale = lambda: 1.0
+    b.idle_ms = lambda: 5
+    rows = {n: ok for n, ok, _ in b.doctor()}
+    assert rows["Accessibility"] is None
+    assert rows["Screen Recording"] is None
+    assert rows["заголовки окон"] is None
+    assert rows["снимок экрана"] is True and rows["детектор человека"] is True
