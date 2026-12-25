@@ -67,6 +67,7 @@ testpaths = ["tests"]
 markers = [
     "live: drives the real desktop; runs only with DESKTOP_LIVE=1",
     "ocr: needs the OCR model; runs only with DESKTOP_OCR=1",
+    "wayland: live test for a Wayland session (headless sway in CI); used together with live",
 ]
 
 [tool.ruff]

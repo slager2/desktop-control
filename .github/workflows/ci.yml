@@ -89,8 +89,61 @@ jobs:
             for i in $(seq 1 50); do wmctrl -m >/dev/null 2>&1 && break; sleep 0.2; done
             wmctrl -m
             /usr/libexec/at-spi-bus-launcher --launch-immediately & sleep 1
-            pytest -v -m "live or ocr" -rs --timeout=120
+            # Every tests/test_*live*.py marked live runs here (test_live.py, test_x11_live_clicks.py:
+            # 3 clicks at one point = 3 presses, each under 2 s), plus the OCR tests. The Wayland
+            # smoke tests belong to live-sway.
+            pytest -v -m "(live or ocr) and not wayland" -rs --timeout=120
           '
+
+  live-sway:
+    # Wayland smoke tests (tests/test_wayland_live.py) under a headless sway: grim screenshot, a
+    # click on a GTK3 button, Cyrillic typing into a GTK entry through wtype, and scroll.
+    # continue-on-error for now: headless sway with no input devices is new here and its seat
+    # cursor/virtual keyboard behaviour on GitHub runners is not proven yet. Make it blocking once
+    # it has been green for a while.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    env:
+      DESKTOP_LIVE: "1"
+      XDG_SESSION_TYPE: wayland
+      WLR_BACKENDS: headless
+      WLR_LIBINPUT_NO_DEVICES: "1"
+      WLR_RENDERER: pixman  # no GPU on the runner: software rendering, no Mesa needed
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: System packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            sway wtype grim wl-clipboard foot python3-gi gir1.2-gtk-3.0 dbus fonts-dejavu-core
+      - run: pip install -e ".[all]" pytest pytest-timeout ruff
+      - name: Wayland live tests under headless sway
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
+          unset DISPLAY
+          cfg="$RUNNER_TEMP/sway.conf"
+          # no borders or title bars: the tiled test window fills the output exactly
+          printf '%s\n' 'default_border none' 'default_floating_border none' 'focus_follows_mouse no' \
+            'output * bg #303030 solid_color' > "$cfg"
+          dbus-run-session -- bash -euc '
+            sway -c "$0" > "$RUNNER_TEMP/sway.log" 2>&1 &
+            for i in $(seq 1 50); do
+              sock=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock 2>/dev/null | head -1 || true)
+              wl=$(cd "$XDG_RUNTIME_DIR" && ls wayland-* 2>/dev/null | grep -v lock | head -1 || true)
+              [ -n "$sock" ] && [ -n "$wl" ] && break
+              sleep 0.2
+            done
+            [ -n "$sock" ] && [ -n "$wl" ] || { echo "sway did not start"; cat "$RUNNER_TEMP/sway.log"; exit 1; }
+            export SWAYSOCK="$sock" WAYLAND_DISPLAY="$wl"
+            swaymsg -t get_outputs
+            pytest -v -m "live and wayland" -rs --timeout=120 || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
+          ' "$cfg"
 
   live-windows:
     # GitHub Windows runners run as an interactive session: screenshots and SendInput work.
@@ -106,7 +159,7 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[all]" pytest pytest-timeout ruff
-      - run: pytest -v -m live -rs --timeout=120
+      - run: pytest -v -m "live and not wayland" -rs --timeout=120
 
   live-macos:
     # Expected to fail: GitHub macOS runners have no Screen Recording / Accessibility grant
@@ -125,4 +178,4 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[all]" pytest pytest-timeout ruff
-      - run: pytest -v -m live -rs --timeout=120
+      - run: pytest -v -m "live and not wayland" -rs --timeout=120
