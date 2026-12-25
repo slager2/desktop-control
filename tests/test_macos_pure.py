@@ -373,3 +373,72 @@ def test_mac_monitors_accepts_any_mss_monitor_type():
         b._mss = Ctx
         b._scale = lambda: 2.0
         assert b.monitors() == [{"left": -3840, "top": 0, "width": 7680, "height": 2160}]
+
+
+# ---------- persistent mss ----------
+
+def _mac_shot_backend(fail=0, scale=1.0):
+    from types import SimpleNamespace
+    log = {"made": 0, "closed": 0, "grabs": 0, "fail": fail}
+
+    class Shot:
+        size = (2, 1)
+        bgra = bytes([1, 2, 3, 0, 4, 5, 6, 0])
+
+    class Inst:
+        def __init__(self):
+            log["made"] += 1
+            self.monitors = [dict(MON)]
+
+        def grab(self, region):
+            log["grabs"] += 1
+            if log["fail"]:
+                log["fail"] -= 1
+                raise RuntimeError("display asleep")
+            return Shot()
+
+        def close(self):
+            log["closed"] += 1
+    b = object.__new__(m.MacBackend)
+    b._mss = Inst
+    b._scale = lambda: scale
+    box = {"ids": (1,), "bounds": {1: ((0, 0), (2, 1))}}
+    b.Q = SimpleNamespace(CGGetActiveDisplayList=lambda n, a, c: (0, box["ids"], len(box["ids"])),
+                          CGDisplayBounds=lambda d: box["bounds"][d])
+    return b, log, box
+
+
+def test_mac_grab_reuses_one_mss():
+    b, log, _ = _mac_shot_backend()
+    for _ in range(4):
+        img = b.grab(0, 0, 2, 1)
+    b.monitors()
+    assert img.getpixel((0, 0)) == (3, 2, 1)
+    assert log["made"] == 1 and log["grabs"] == 4
+
+
+def test_mac_mss_recreated_after_error_and_on_display_change():
+    b, log, box = _mac_shot_backend(fail=1)
+    b.grab(0, 0, 2, 1)
+    assert log["made"] == 2 and log["closed"] == 1
+    box["ids"] = (1, 2)
+    box["bounds"][2] = ((2, 0), (2, 1))
+    b.grab(0, 0, 2, 1)
+    assert log["made"] == 3 and log["closed"] == 2
+
+
+def test_mac_native_capture_flag_survives_persistent_mss(monkeypatch):
+    """IMAGE_OPTIONS is a module global mss reads at grab time, so the patch applies to a kept instance."""
+    import sys
+    import types
+    darwin = types.ModuleType("mss.darwin")
+    darwin.IMAGE_OPTIONS = 1 | 2 | 16
+    mod = types.ModuleType("mss")
+    mod.MSS = object
+    mod.darwin = darwin
+    monkeypatch.setitem(sys.modules, "mss", mod)
+    monkeypatch.setitem(sys.modules, "mss.darwin", darwin)
+    assert m.patch_native_capture() is True
+    assert darwin.IMAGE_OPTIONS == 1 | 2
+    del darwin.IMAGE_OPTIONS
+    assert m.patch_native_capture() is False

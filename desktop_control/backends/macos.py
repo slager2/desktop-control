@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -147,9 +148,70 @@ def monitor_dict(m) -> dict:
         return {k: int(getattr(m, k)) for k in ("left", "top", "width", "height")}
 
 
+
+def patch_native_capture() -> bool:
+    """Capture at the native (Retina) resolution. mss.darwin.IMAGE_OPTIONS is private: mss passes it
+    to CGWindowListCreateImage at every grab (a module global read at call time, so a kept mss
+    instance sees the patch too), and its default includes kCGWindowImageNominalResolution
+    (half-size shots on Retina). Dropping that flag gives native pixels. If a future mss renames or
+    removes it, nothing breaks: grab() resizes whatever mss returns to the expected pixel size
+    (blurrier on Retina, but coordinates stay right). Returns whether the patch applied."""
+    try:
+        import mss.darwin as mss_darwin
+        if hasattr(mss_darwin, "IMAGE_OPTIONS"):
+            mss_darwin.IMAGE_OPTIONS = 1 | 2  # BoundsIgnoreFraming | ShouldBeOpaque
+            return True
+    except Exception:
+        pass
+    return False
+
+
+class MssCache:
+    """One mss instance per thread, kept between grabs (opening mss costs DCs and a monitor scan
+    every time). It is recreated when the monitor layout signature changes or a call raised; a
+    failed call is retried once on a fresh instance. The server runs every tool call on one
+    worker thread, so in practice there is one instance; another thread simply gets its own."""
+
+    def __init__(self, factory, signature):
+        self._factory, self._signature = factory, signature
+        self._tls = threading.local()
+
+    def _get(self):
+        sig = self._signature()
+        inst = getattr(self._tls, "inst", None)
+        if inst is not None and self._tls.sig != sig:
+            self.drop()
+            inst = None
+        if inst is None:
+            inst = self._tls.inst = self._factory()
+            self._tls.sig = sig
+        return inst
+
+    def drop(self) -> None:
+        inst, self._tls.inst = getattr(self._tls, "inst", None), None
+        close = getattr(inst, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+
+    def call(self, fn):
+        try:
+            return fn(self._get())
+        except Exception:
+            self.drop()
+        try:
+            return fn(self._get())
+        except Exception:
+            self.drop()
+            raise
+
+
 class MacBackend(Backend):
     name = "macos"
     doctor_covers_screenshot = True  # doctor() checks Screen Recording and grabs 32x32
+    cheap_frames = True  # a grab is a fast, silent mss call: the server may poll frames to settle
     doctor_covers_takeover = True  # doctor() reports "human detector" (CGEventSource idle time)
     cursor_is_real = True  # CGEventGetLocation
 
@@ -171,19 +233,7 @@ class MacBackend(Backend):
             raise BackendError(f"pyobjc is not installed ({e}): pip install pyobjc-framework-Quartz "
                                "pyobjc-framework-ApplicationServices pyobjc-framework-Cocoa") from e
         import mss
-        # Capture at the native (Retina) resolution. mss.darwin.IMAGE_OPTIONS is private: mss passes it
-        # to CGWindowListCreateImage, and its default includes kCGWindowImageNominalResolution (half-size
-        # shots on Retina). Dropping that flag gives native pixels. If a future mss renames or removes it,
-        # nothing breaks: grab() resizes whatever mss returns to the expected pixel size (blurrier on
-        # Retina, but coordinates stay right).
-        self.native_capture = False
-        try:
-            import mss.darwin as mss_darwin
-            if hasattr(mss_darwin, "IMAGE_OPTIONS"):
-                mss_darwin.IMAGE_OPTIONS = 1 | 2  # BoundsIgnoreFraming | ShouldBeOpaque
-                self.native_capture = True
-        except Exception:
-            pass
+        self.native_capture = patch_native_capture()
         self.AS, self.AppKit, self.CF, self.Q = AS, AppKit, CF, Q
         self._mss = getattr(mss, "MSS", None) or mss.mss
         self._scale_cache = (0.0, 1.0)
@@ -225,9 +275,25 @@ class MacBackend(Backend):
         s = self._scale()
         return [round(a * s) for a in v]
 
+    def _screens(self) -> MssCache:
+        cache = self.__dict__.get("_mss_cache")
+        if cache is None:
+            cache = self.__dict__.setdefault("_mss_cache", MssCache(lambda: self._mss(), self._screen_sig))
+        return cache
+
+    def _screen_sig(self):
+        """Active display ids and their bounds: a change means mss's cached monitors are stale."""
+        Q = getattr(self, "Q", None)
+        if Q is None:
+            return None
+        try:
+            err, ids, n = Q.CGGetActiveDisplayList(32, None, None)
+            return tuple((d, str(Q.CGDisplayBounds(d))) for d in (ids or [])[:n])
+        except Exception:
+            return None
+
     def monitors(self) -> list[dict]:
-        with self._mss() as m:
-            mons = [monitor_dict(x) for x in m.monitors]
+        mons = self._screens().call(lambda m: [monitor_dict(x) for x in m.monitors])
         out = []
         for mon in mons:
             l, t, w, h = self._px(mon["left"], mon["top"], mon["width"], mon["height"])
@@ -238,9 +304,10 @@ class MacBackend(Backend):
         s = self._scale()
         pl, pt = math.floor(left / s), math.floor(top / s)
         pr, pb = math.ceil((left + width) / s), math.ceil((top + height) / s)
-        with self._mss() as m:
+        def shot(m):
             raw = m.grab({"left": pl, "top": pt, "width": max(1, pr - pl), "height": max(1, pb - pt)})
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        img = self._screens().call(shot)
         full = (round((pr - pl) * s), round((pb - pt) * s))
         if img.size != full:
             img = img.resize(full, Image.LANCZOS)

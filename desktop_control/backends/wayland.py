@@ -605,7 +605,10 @@ class WaylandBackend(Backend):
         raise BackendError("screenshot failed: " + "; ".join(errors) + ". Run doctor")
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
-        if self._shot_method in (None, "grim") and "grim" in self._shot_methods():
+        # grim captures just the requested region (`-g "x,y wxh"`): on 4K a small region is far
+        # cheaper than a full shot plus crop. Tried first only where grim leads the method order
+        # (wlroots); on GNOME/KDE it is a long shot, used once it has actually worked.
+        if self._shot_method == "grim" or (self._shot_method is None and self._shot_methods()[:1] == ["grim"]):
             try:
                 raw = self._run("grim", "-t", "png", "-g", f"{left},{top} {width}x{height}", "-", timeout=10)
                 img = Image.open(io.BytesIO(raw)).convert("RGB")
@@ -620,6 +623,15 @@ class WaylandBackend(Backend):
             full = full.resize((root["width"], root["height"]), Image.LANCZOS)
         x0, y0 = left - root["left"], top - root["top"]
         return full.crop((x0, y0, x0 + width, y0 + height))
+
+    @property
+    def cheap_frames(self) -> bool:
+        """Is grabbing a frame fast and silent? Only grim (wlr-screencopy) is. The portal may show
+        a permission dialog, and spectacle / gnome-shell / gnome-screenshot spawn a process and
+        write a PNG file per frame, so the server skips settle polling (repeated grabs) and uses a
+        short fixed sleep instead. Follows the method in use, or the one that would be tried first."""
+        method = self._shot_method or (self._shot_methods()[:1] or [None])[0]
+        return method == "grim"
 
     @property
     def cursor_is_real(self) -> bool:
@@ -832,7 +844,8 @@ class WaylandBackend(Backend):
         if bad:
             raise BackendError(f"unknown modifiers: {bad}")
         self.move(x, y)
-        time.sleep(0.03)
+        if not self.cursor_is_real:  # a verified move already saw the pointer arrive: no blind wait
+            time.sleep(0.03)
         held = holder = None
         try:
             if mods and self._use_wtype_holder():
@@ -978,7 +991,9 @@ class WaylandBackend(Backend):
                     self._clip_set(data, sel)
                     time.sleep(0.05)
                     self.keys([combo])
-                    time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
+                    # Electron/Chromium read the clipboard asynchronously: wait until the screen
+                    # reacted (server hook) or 0.6 s passed, before the clipboard changes again
+                    self.wait_after_paste(0.6)
                 else:
                     self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
         finally:
