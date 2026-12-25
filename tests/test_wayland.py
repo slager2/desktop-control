@@ -452,7 +452,7 @@ def test_doctor_hyprland_grim_1x1_and_takeover_row(monkeypatch):
     assert ("grim", "-t", "png", "-g", "0,0 1x1", "-") in calls
     assert rows["скриншот"][0] is True and "1x1" in rows["скриншот"][1]
     assert rows["мониторы"] == (True, "1 шт., рабочий стол 1920x1080")
-    assert rows["движение мыши"][0] is True
+    assert rows["движение мыши"][0] is None  # 4.1: not probed, so not a tick
     assert rows["клики, прокрутка, drag"][0] is False  # no ydotool: clicks can't work, say so
     ok, note = rows["детектор человека"]
     assert ok is True and "мышь" in note and "клавиатур" in note

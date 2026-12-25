@@ -441,6 +441,7 @@ def _atspi_path() -> Path:
 class WaylandBackend(Backend):
     name = "wayland"
     doctor_covers_screenshot = True  # the "скриншот" row; never triggers the portal
+    doctor_covers_takeover = True  # the "детектор человека" row
 
     def __init__(self) -> None:
         env = os.environ
@@ -1339,9 +1340,90 @@ class WaylandBackend(Backend):
                 return True, f"{m} (установлен, не проверялся, чтобы не делать снимок){rest}"
         return False, "; ".join(failed) or "нет ни одного способа"
 
-    def doctor(self) -> list[tuple[str, bool, str]]:
+    def _doctor_probe(self) -> tuple[bool | None, str]:
+        """DESKTOP_DOCTOR_PROBE=1: move the pointer 10 px and back, reading it back where possible.
+        Moves only, never clicks."""
+        try:
+            root = self.monitors()[0]
+            x0, y0 = self._real_cursor() if self.cursor_is_real else self.cursor()
+            x1 = x0 + 10 if x0 + 10 < root["left"] + root["width"] else x0 - 10
+            try:
+                self.move(x1, y0)
+            finally:
+                try:
+                    self.move(x0, y0)
+                except BackendError:
+                    pass
+        except (BackendError, ValueError) as e:
+            return False, str(e)
+        if self.cursor_is_real:
+            return True, f"курсор сдвинут на 10 px и возвращён, позиция подтверждена ({x0}, {y0})"
+        return None, "команды прошли, но позицию прочитать нечем: попадание не проверено"
+
+    def _doctor_mouse(self, ydo_ok: bool, ydo_full: bool, ydo_note: str, uinput: bool) -> list:
+        """Mouse rows. The mouse itself is never ✓ without DESKTOP_DOCTOR_PROBE=1: until then it is
+        None (not verified) when the tools exist and False when they don't."""
+        rows: list[tuple[str, bool | None, str]] = []
+        dotool = self._has("dotool")
+        unprobed = " (не проверялась: DESKTOP_DOCTOR_PROBE=1 подвигает курсор на 10 px и вернёт)"
+        name = "мышь"
+        if self.compositor == "kde":
+            mouse = ((None, "dotool: mouseto, клики, прокрутка, drag, модификаторы" + unprobed) if dotool else
+                     (False, f"нужен dotool (ydotool --absolute на KWin уводит курсор в 0,0): {INSTALL['dotool']}"))
+        elif self.compositor == "sway":
+            mouse = (None, "swaymsg seat cursor: движение; " + (
+                "dotool: клики, прокрутка, drag, модификаторы" if dotool else "клики, прокрутка, drag через swaymsg")
+                + unprobed)
+        elif self.compositor == "hyprland":
+            name, mouse = "движение мыши", (None, "hyprctl movecursor" + unprobed)
+            rows.append(("клики, прокрутка, drag", None if (dotool or ydo_full) else False,
+                         "через dotool" if dotool else f"через {ydo_note}"))
+        elif dotool:
+            mouse = (None, f"dotool (на {self.compositor} вживую не проверялся)" + unprobed)
+        else:
+            mouse = ((None, ydo_note + unprobed) if ydo_ok else (False, ydo_note))
+        if os.environ.get("DESKTOP_DOCTOR_PROBE") == "1" and mouse[0] is not False:
+            probe = self._doctor_probe()
+            rows.append(("проба мыши", *probe))
+            mouse = (probe[0], mouse[1].replace(unprobed, ""))
+        rows.insert(0, (name, *mouse))
+        if dotool:
+            rows.append(("dotool", True, "установлен; команды идут строками через stdin"))
+        else:
+            rows.append(("dotool", False if self.compositor == "kde" else None,
+                         f"не установлен{'' if self.compositor == 'kde' else ' (необязателен: чинит drag и прокрутку)'}: "
+                         f"{INSTALL['dotool']}"))
+        pipe = self._dotoold_pipe() if dotool else None
+        if pipe and self._has("pgrep"):
+            try:
+                if not self._run("pgrep", "-x", "dotoold", timeout=3, check=False).strip():
+                    pipe = None
+            except BackendError:
+                pass
+        if not dotool:
+            rows.append(("dotoold", None, "без dotool не нужен"))
+        elif pipe:
+            rows.append(("dotoold", True, f"запущен, FIFO {pipe}: команды идут через dotoolc"))
+        else:
+            rows.append(("dotoold", None, f"не запущен: используется свой процесс dotool, первая команда ждёт "
+                         f"{DOTOOL_INIT_DELAY:g} с. Быстрее: systemctl --user enable --now dotoold"))
+        if self.compositor == "kde":
+            if not self._has("kdotool"):
+                rows.append(("kdotool", False, f"нет: окна, активное окно и позиция курсора недоступны ({INSTALL['kdotool']})"))
+            elif self.cursor_is_real:
+                rows.append(("kdotool", True, "окна, активное окно, позиция курсора (каждое движение проверяется)"))
+            else:
+                rows.append(("kdotool", False, "установлен, но getmouselocation не ответил (старая версия или "
+                             "KWin-скрипт не отработал): движения мыши не проверяются"))
+        rows.append(("/dev/uinput", uinput, "доступен на запись" if uinput else
+                     "нет доступа на запись (нужен dotool/ydotool): sudo usermod -aG input $USER, sudo modprobe uinput, "
+                     "перезайди в сеанс"))
+        return rows
+
+    def doctor(self) -> list[tuple[str, bool | None, str]]:
+        """Rows (name, ok, detail); ok None means "not verified" (e.g. the mouse without a probe)."""
         env = os.environ
-        rows: list[tuple[str, bool, str]] = []
+        rows: list[tuple[str, bool | None, str]] = []
         rows.append(("сеанс Wayland", bool(env.get("WAYLAND_DISPLAY")),
                      f'WAYLAND_DISPLAY={env.get("WAYLAND_DISPLAY")}, композитор: {self.compositor}'))
         mons = self._probe_monitors()  # no screenshot fallback here
@@ -1367,19 +1449,16 @@ class WaylandBackend(Backend):
                     if ydo else f"ydotool не установлен: {INSTALL['ydotool']}")
         ydo_ok = ydo and (bool(sock) if not legacy else uinput)
         ydo_full = ydo_ok and not legacy  # keys, held buttons/modifiers and wheel need ydotool 1.x
-        if self.compositor == "sway":
-            rows.append(("мышь", True, "swaymsg seat cursor: движение, клики, прокрутка, drag"))
-        elif self.compositor == "hyprland":
-            rows.append(("движение мыши", True, "hyprctl movecursor"))
-            rows.append(("клики, прокрутка, drag", ydo_full, f"через {ydo_note}"))
-        else:
-            rows.append(("мышь", ydo_ok, ydo_note))
+        rows += self._doctor_mouse(ydo_ok, ydo_full, ydo_note, uinput)
         if ydo:
             rows.append(("ydotool", ydo_ok, ydo_note + "; запусти ydotoold (systemctl --user enable --now ydotool или "
                          "sudo ydotoold) и дай доступ к /dev/uinput (группа input или udev-правило). "
                          "Ускорение указателя искажает движения: поставь flat-профиль"))
         if self._use_wtype():
-            rows.append(("клавиатура и текст", True, "wtype (Unicode, учитывает раскладку)"))
+            clip = self._has("wl-copy") and self._has("wl-paste")
+            rows.append(("клавиатура и текст", True, "wtype (учитывает раскладку); не-ASCII текст " + (
+                "вставляется через wl-copy, буфер восстанавливается" if clip else
+                f"тоже через wtype: в Chromium искажается, поставь wl-clipboard ({INSTALL['wl-clipboard']})")))
         else:
             clip = self._has("wl-copy") and self._has("wl-paste")
             rows.append(("клавиатура", ydo_full, "ydotool (коды US-раскладки)" if ydo_full else
@@ -1393,8 +1472,9 @@ class WaylandBackend(Backend):
             rows.append(("ввод текста", clip and ydo_full, text_note))
             if self.wlroots:
                 rows.append(("wtype", False, f"лучше для wlroots: {INSTALL['wtype']}"))
+        src = "kdotool getmouselocation" if self.compositor == "kde" else "hyprctl cursorpos"
         rows.append(("позиция курсора", self.cursor_is_real,
-                     "hyprctl cursorpos" if self.cursor_is_real else "не читается: запоминается последняя позиция, куда двигали мы"))
+                     src if self.cursor_is_real else "не читается: запоминается последняя позиция, куда двигали мы"))
         win = {"sway": "swaymsg get_tree", "hyprland": "hyprctl clients"}.get(self.compositor)
         if self.compositor == "kde":
             win = "kdotool" if self._has("kdotool") else None
@@ -1419,7 +1499,8 @@ class WaylandBackend(Backend):
                          "агент; клавиатура человека не замечается (на Wayland нет общего счётчика простоя)"))
         else:
             rows.append(("детектор человека", False, f"не работает на {self.compositor}: нет ни счётчика простоя, ни "
-                         "позиции курсора (работает только на Hyprland и только для мыши)"))
+                         "позиции курсора (работает только на Hyprland и KDE с kdotool, и только для мыши; "
+                         "клавиатура не замечается нигде)"))
         rows.append(("запуск приложений", self._has("gtk-launch") and self._has("xdg-open"),
                      "gtk-launch + xdg-open" if self._has("gtk-launch") else "нет gtk-launch (пакет libgtk-3-bin / gtk3)"))
         return rows
