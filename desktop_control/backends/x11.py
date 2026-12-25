@@ -188,7 +188,7 @@ class X11Backend(Backend):
 
     # ---------------- input ----------------
     def move(self, x: int, y: int) -> None:
-        xdo("mousemove", "--sync", str(x), str(y))
+        xdo("mousemove", str(x), str(y))
 
     def click(self, x, y, button="left", clicks=1, modifiers=None) -> None:
         b = {"left": "1", "middle": "2", "right": "3"}.get(button)
@@ -199,7 +199,7 @@ class X11Backend(Backend):
             for m in modifiers or []:
                 xdo("keydown", X_KEYS.get(m, m))
                 pressed.append(X_KEYS.get(m, m))
-            xdo("mousemove", "--sync", str(x), str(y), "click", "--repeat", str(max(1, min(clicks, 3))),
+            xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(clicks, 3))),
                 "--delay", "80", b)
         finally:
             for m in reversed(pressed):
@@ -213,7 +213,7 @@ class X11Backend(Backend):
         b = {"up": "4", "down": "5", "left": "6", "right": "7"}.get(direction)
         if b is None:
             raise BackendError("direction: up, down, left или right")
-        xdo("mousemove", "--sync", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
+        xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
 
     def keys(self, combos: list[str]) -> None:
         for c in combos:  # validate first so nothing half-happens

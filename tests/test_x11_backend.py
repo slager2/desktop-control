@@ -364,3 +364,17 @@ def test_doctor_reports_screenshot_at_root_origin(monkeypatch):
     rows = {n: (ok, note) for n, ok, note in b.doctor()}
     assert grabs == [(-1920, 0, 32, 32)]
     assert rows["снимок экрана"][0] is True
+
+
+# ---------------- pointer: no `mousemove --sync` (hangs ~15 s when the pointer is already there) ----------------
+
+def test_pointer_moves_never_use_sync(monkeypatch):
+    sent = []
+    monkeypatch.setattr(x11, "xdo", lambda *a: sent.append(a))
+    b = bare_backend()
+    b.move(10, 20)
+    b.click(10, 20)
+    b.scroll(10, 20, "down", 3)
+    assert sent == [("mousemove", "10", "20"),
+                    ("mousemove", "10", "20", "click", "--repeat", "1", "--delay", "80", "1"),
+                    ("mousemove", "10", "20", "click", "--repeat", "3", "--delay", "30", "5")]
