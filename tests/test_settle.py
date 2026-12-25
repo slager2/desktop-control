@@ -167,4 +167,26 @@ def test_profiles_table():
 
 def test_small_frame_is_grayscale_and_tiny():
     s = S.small(Image.new("RGB", (2732, 1536)))
-    assert s.mode == "L" and s.width <= 140 and s.height <= 80
+    assert s.mode == "L" and s.width <= 560 and s.height <= 310
+
+
+def test_a_digit_of_a_label_changing_is_noticed():
+    """Measured on Xephyr: a GTK label "count 1" -> "count 2" changes ~55 pixels in an 8x11 box on a
+    1920x1080 screen. A 120x68 frame averages that below any threshold; ours must not."""
+    import os
+
+    from PIL import ImageFont
+    path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    f = ImageFont.truetype(path, 13) if os.path.exists(path) else ImageFont.load_default()
+
+    def label(t):
+        img = Image.new("RGB", (1920, 1080), (246, 245, 244))
+        ImageDraw.Draw(img).text((420, 228), t, fill=(46, 52, 54), font=f)
+        return img
+    a, b = label("count 1"), label("count 2")
+    clock = Clock()
+    src = Script(clock, [(0, a), (30, b)])
+    r = S.wait_for_settle(src, a, P, clock=clock.now, sleep=clock.sleep)
+    assert r.changed and r.bbox is not None
+    x0, y0, x1, y1 = r.bbox
+    assert x1 - x0 <= 128 and y1 - y0 <= 96  # a few 32 px cells around the digit
