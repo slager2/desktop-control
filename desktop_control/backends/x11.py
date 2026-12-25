@@ -521,6 +521,11 @@ class X11Backend(Backend):
             return {"error": "password"}
         return self._atspi(window, "set", req=self._item_req(item, text=text))
 
+    def a11y_focus(self, window, item):
+        if item.get("role") == "password text":
+            return {"error": "password"}
+        return self._atspi(window, "focus", req=self._item_req(item))
+
     def a11y_text(self, window):
         r = self._atspi(window, "text")
         if r.get("error"):

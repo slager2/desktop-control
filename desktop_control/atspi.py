@@ -3,6 +3,7 @@
 #   python3 -I atspi.py text PID TITLE [PATH]
 #   python3 -I atspi.py act  PID TITLE   < {"path", "role", "name", "ref"}
 #   python3 -I atspi.py set  PID TITLE   < {"path", "role", "name", "ref", "text"}
+#   python3 -I atspi.py focus PID TITLE  < {"path", "role", "name", "ref"}  (ok only when focus is confirmed)
 # "ref" (from tree items) is the element's D-Bus object path: a mismatch gives {"error": "stale"}.
 # act/set take the element (and the text) as JSON on stdin, so typed text never shows in `ps`;
 # the old argv form (act PID TITLE PATH ROLE NAME) still works for manual runs.
@@ -11,6 +12,7 @@
 import json
 import os
 import sys
+import time
 
 import pyatspi
 
@@ -204,6 +206,24 @@ def target(w, req):
     return node
 
 
+def focus(node, wait=0.3):
+    """grabFocus, then confirm STATE_FOCUSED (polled up to `wait` s): never report an unconfirmed focus."""
+    try:
+        node.queryComponent().grabFocus()
+    except Exception as e:
+        return {"ok": False, "error": f"элемент не умеет принимать фокус через AT-SPI: {e}"}
+    end = time.monotonic() + wait
+    while True:
+        try:
+            if node.getState().contains(pyatspi.STATE_FOCUSED):
+                return {"ok": True}
+        except Exception:
+            pass
+        if time.monotonic() >= end:
+            return {"ok": False, "error": "фокус не подтвердился: элемент не стал focused"}
+        time.sleep(0.03)
+
+
 def request():
     """The element (and text) to act on: JSON on stdin, or the old argv form PATH ROLE NAME [TEXT]."""
     if len(sys.argv) > 4:
@@ -252,6 +272,9 @@ def main():
         return
     if role == "password text":  # the server refuses too; never touch a password field from here
         print(json.dumps({"error": "password"}))
+        return
+    if mode == "focus":
+        print(json.dumps(focus(node), ensure_ascii=False))
         return
     if mode == "set":
         want = req.get("text") or ""

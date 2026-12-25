@@ -106,3 +106,31 @@ def test_inserted_row_makes_old_item_stale(win, gtk):
         assert log[1:] == ["deleted строка 1"]
     else:
         assert r == {"error": "stale"} and log[1:] == []
+
+
+# ---------------- 1.1 focus ----------------
+
+def test_focus_moves_from_button_to_entry(win):
+    w = win("3", "focus", "dc-focus-3")
+    items = w.tree()
+    button = next(i for i in items if i["name"] == "Удалить всё")
+    entry = next(i for i in items if i["role"] in ("entry", "text"))
+    assert "focused" in button["states"] and "focused" not in entry["states"]
+    assert w.helper("focus", req=req(entry)) == {"ok": True}
+    items = w.tree()
+    assert "focused" in next(i for i in items if i["role"] in ("entry", "text"))["states"]
+    assert "focused" not in next(i for i in items if i["name"] == "Удалить всё")["states"]
+    assert w.close() == []  # focusing pressed nothing
+
+
+def test_focus_gtk4_reports_failure_not_success(win):
+    """GTK 4.14 implements no Component.GrabFocus: the helper must say so, not claim focus."""
+    w = win("4", "focus", "dc-focus-4")
+    entry = next(i for i in w.tree() if i["role"] in ("entry", "text"))
+    r = w.helper("focus", req=req(entry))
+    if r.get("ok"):  # a newer GTK 4 may implement it: then the entry must really be focused
+        assert "focused" in next(i for i in w.tree() if i["role"] in ("entry", "text"))["states"]
+    else:
+        assert r["ok"] is False and r["error"]
+        assert "focused" not in next(i for i in w.tree() if i["role"] in ("entry", "text"))["states"]
+    assert w.close() == []

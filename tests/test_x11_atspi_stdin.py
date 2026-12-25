@@ -44,3 +44,16 @@ def test_helper_always_gets_stdin(monkeypatch):
     b.a11y_act(WIN, ITEM)
     helper = [kw for cmd, kw in calls if "atspi.py" in " ".join(map(str, cmd))]
     assert len(helper) == 3 and all(kw.get("input") is not None for kw in helper)
+
+
+def test_a11y_focus_goes_to_helper_focus_mode(monkeypatch):
+    b, calls = capture(monkeypatch, reply=b'{"ok": true}')
+    assert b.a11y_focus(WIN, ITEM) == {"ok": True}
+    cmd, kw = [c for c in calls if "atspi.py" in " ".join(map(str, c[0]))][0]
+    assert cmd[3] == "focus" and json.loads(kw["input"])["ref"] == ITEM["ref"]
+
+
+def test_a11y_focus_refuses_password_field(monkeypatch):
+    b, calls = capture(monkeypatch)
+    assert b.a11y_focus(WIN, {**ITEM, "role": "password text"}) == {"error": "password"}
+    assert calls == []

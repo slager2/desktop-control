@@ -272,3 +272,44 @@ def test_set_with_wrong_ref_is_stale(atspi, monkeypatch, capsys):
     r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[f]),
                 {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/8", "text": "x"}, mode="set")
     assert r == {"error": "stale"}
+
+
+# ---------------- focus ----------------
+
+class Focusable(RefNode):
+    def __init__(self, *a, takes_focus=True, **kw):
+        super().__init__(*a, **kw)
+        self.takes_focus, self.grabbed = takes_focus, 0
+
+    def queryComponent(self):
+        node = self
+
+        def grab():
+            node.grabbed += 1
+            if node.takes_focus:
+                node._state.states.add("STATE_FOCUSED")
+            return True
+        base = super().queryComponent()
+        return types.SimpleNamespace(getExtents=base.getExtents, grabFocus=grab)
+
+
+def test_focus_confirms_focused_state(atspi, monkeypatch, capsys):
+    e = Focusable("Поле", role="entry", path="/a/1")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[e]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/1"}, mode="focus")
+    assert r == {"ok": True} and e.grabbed == 1
+
+
+def test_focus_not_confirmed_is_an_error(atspi, monkeypatch, capsys):
+    e = Focusable("Поле", role="entry", path="/a/1", takes_focus=False)
+    monkeypatch.setattr(atspi.time, "sleep", lambda s: None)
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[e]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/1"}, mode="focus")
+    assert r["ok"] is False and r["error"]
+
+
+def test_focus_stale_ref_does_not_grab(atspi, monkeypatch, capsys):
+    e = Focusable("Поле", role="entry", path="/a/2")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[e]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/1"}, mode="focus")
+    assert r == {"error": "stale"} and e.grabbed == 0
