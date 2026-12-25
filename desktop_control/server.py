@@ -760,12 +760,15 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
     if it["role"] == "password text":
         raise BackendError("это поле пароля: его заполняет человек")
     how = "" if (button, clicks) == ("left", 1) else f" {button}×{clicks}"
-    if it.get("ocr") or how:
+    if it.get("ocr"):  # OCR boxes are screen pixels read just now: no window to bring forward
         if it.get("w", 0) <= 0:
             raise BackendError("у элемента нет видимой области для клика мышью")
         backend().click(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2, button=button, clicks=clicks)
-        what = f'по тексту «{it["name"]}»' if it.get("ocr") else f'по «{it["name"]}»'
-        return after(look, f"клик{how} {what}")
+        return after(look, f'клик{how} по тексту «{it["name"]}»')
+    if how:
+        box = mouse_box(w, it)
+        backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2, button=button, clicks=clicks)
+        return after(look, f'клик{how} по «{it["name"]}»')
     r = backend().a11y_act(w, it)
     if r.get("error") == "stale":
         raise BackendError("интерфейс изменился: вызови ui_find заново")
@@ -773,11 +776,40 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
         raise BackendError(r["error"])
     if r.get("ok"):
         return after(look, f'«{it["name"]}»: выполнено {r.get("action", "действие")}')
-    box = r if r.get("w", 0) > 0 else it
-    if box.get("w", 0) <= 0:
-        raise BackendError("у элемента нет ни действия, ни видимой области")
+    box = mouse_box(w, it, r if r.get("w", 0) > 0 else None)
     backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
     return after(look, f'«{it["name"]}»: клик мышью')
+
+
+def same_element(a: dict, b: dict) -> bool:
+    """The same accessible element in two tree reads: by stable ref when both have one, else by
+    path + role + name."""
+    if a.get("ref") and b.get("ref"):
+        return a["ref"] == b["ref"]
+    return (a.get("path"), a.get("role"), a.get("name")) == (b.get("path"), b.get("role"), b.get("name"))
+
+
+def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
+    """Real-pixel bounds of tree element `it` for a mouse click, valid NOW: the window is brought
+    forward first (a click into a covered window lands on whatever covers it) and the bounds are
+    read again afterwards. `fresh`: bounds the backend reported just now; used only when the window
+    was already active, since activation can move or re-layout it."""
+    was_active = False
+    try:
+        was_active = is_active(w)
+    except Exception:
+        pass
+    if not was_active and not ensure_active(w):
+        raise BackendError(f"окно «{w['title']}» не стало активным: клик не сделан (focus_window, потом ui_find)")
+    if fresh is not None and was_active:
+        return fresh
+    r = backend().a11y_tree(w, it.get("name", ""), it.get("role", ""))
+    box = next((x for x in r.get("items", []) if same_element(it, x)), None)
+    if box is None:
+        raise BackendError(f'элемент «{it["name"]}» не найден после активации окна: вызови ui_find заново')
+    if box.get("w", 0) <= 0:
+        raise BackendError("у элемента нет видимой области для клика мышью")
+    return box
 
 
 @mcp.tool(annotations=ACT)

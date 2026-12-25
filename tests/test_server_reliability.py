@@ -2,6 +2,7 @@
 Fake backend only, no display."""
 from __future__ import annotations
 
+import pytest
 from test_server_fake import calls, text_of  # noqa: F401
 
 import desktop_control.server as server
@@ -34,3 +35,84 @@ def test_ui_set_text_enter_after_confirmed_focus(fake):
     names = [c[0] for c in fake.calls]
     assert names.index("a11y_set_text") < names.index("a11y_focus") < names.index("keys")
     assert calls(fake, "keys")[-1] == ("keys", ["Return"]) and "+ Enter" in out
+
+
+# ---------- 1.3 ui_click by mouse: activate the window, then fresh coordinates ----------
+
+def moved(fake, path, **geo):
+    for it in fake.items:
+        if it["path"] == path:
+            it.update(geo)
+
+
+def test_ui_click_right_button_activates_window_and_refetches(fake):
+    server.ui_find("Сохранить", window="Терминал")
+    moved(fake, "0/1", x=600, y=300)  # the element moved since ui_find
+    server.ui_click(1, button="right")
+    names = [c[0] for c in fake.calls]
+    assert ("focus", "0x2") in fake.calls and names.index("focus") < names.index("click")
+    assert calls(fake, "click")[-1][1:4] == (640, 315, "right")
+
+
+def test_ui_click_mouse_refuses_when_window_wont_activate(fake):
+    fake.focus_sticks = False
+    server.ui_find("Сохранить", window="Терминал")
+    with pytest.raises(server.BackendError, match="Терминал"):
+        server.ui_click(1, clicks=2)
+    assert not calls(fake, "click")
+
+
+def test_ui_click_fallback_in_background_window_refetches_after_activation(fake):
+    fake.fresh_bounds = {"ok": False, "x": 1000, "y": 500, "w": 100, "h": 40}  # before activation
+    server.ui_find("Сохранить", window="Терминал")
+    moved(fake, "0/1", x=700, y=350)  # where it is after the window came forward
+    server.ui_click(1)
+    names = [c[0] for c in fake.calls]
+    assert names.index("focus") < names.index("click")
+    assert calls(fake, "click")[-1][1:3] == (740, 365)
+
+
+def test_ui_click_fallback_refuses_when_window_wont_activate(fake):
+    fake.focus_sticks = False
+    fake.fresh_bounds = {"ok": False, "x": 1000, "y": 500, "w": 100, "h": 40}
+    server.ui_find("Сохранить", window="Терминал")
+    with pytest.raises(server.BackendError):
+        server.ui_click(1)
+    assert not calls(fake, "click")
+
+
+def test_ui_click_refetch_matches_by_ref(fake):
+    server.ui_find("Сохранить", window="Терминал")
+    # a row was inserted above: same element, new path; a different element took the old path
+    fake.items[0].update(path="0/5", x=900, y=400)
+    fake.items.append({"path": "0/1", "role": "push button", "name": "Сохранить", "states": [],
+                       "x": 10, "y": 10, "w": 80, "h": 30, "ref": "/org/a11y/99"})
+    server.ui_click(1, button="right")
+    assert calls(fake, "click")[-1][1:3] == (940, 415)
+
+
+def test_ui_click_refetch_without_ref_uses_path_role_name(fake):
+    for it in fake.items:
+        it.pop("ref")
+    server.ui_find("Сохранить", window="Терминал")
+    fake.items.insert(0, {"path": "0/9", "role": "push button", "name": "Сохранить", "states": [],
+                          "x": 10, "y": 10, "w": 80, "h": 30})
+    moved(fake, "0/1", x=600, y=300)
+    server.ui_click(1, button="right")
+    assert calls(fake, "click")[-1][1:3] == (640, 315)
+
+
+def test_ui_click_refetch_element_gone(fake):
+    server.ui_find("Сохранить", window="Терминал")
+    fake.items = fake.items[1:]
+    with pytest.raises(server.BackendError, match="ui_find"):
+        server.ui_click(1, button="right")
+    assert not calls(fake, "click")
+
+
+def test_ui_click_ocr_item_does_not_activate(fake, monkeypatch):
+    monkeypatch.setattr(server.OCR, "available", lambda: True)
+    monkeypatch.setattr(server.OCR, "read", lambda img: [{"text": "Файл", "score": 0.9, "x": 10, "y": 10, "w": 40, "h": 20}])
+    server.find_text("Файл")
+    server.ui_click(1)
+    assert not calls(fake, "focus") and calls(fake, "click")[-1][1:3] == (30, 20)

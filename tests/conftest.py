@@ -122,7 +122,7 @@ class FakeBackend(Backend):
     # accessibility
     def a11y_tree(self, window, query="", role=""):
         self.calls.append(("a11y_tree", window["id"], query, role))
-        items = [i for i in self.items if (not query or query.casefold() in i["name"].casefold())
+        items = [dict(i) for i in self.items if (not query or query.casefold() in i["name"].casefold())
                  and (not role or role in i["role"])]
         return {"window": window["title"], "items": items, "total": len(self.items)}
 
