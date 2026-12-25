@@ -116,3 +116,46 @@ def test_ui_click_ocr_item_does_not_activate(fake, monkeypatch):
     server.find_text("Файл")
     server.ui_click(1)
     assert not calls(fake, "focus") and calls(fake, "click")[-1][1:3] == (30, 20)
+
+
+# ---------- 1.4 focus_window confirms activation ----------
+
+def test_focus_window_raises_when_window_never_activates(fake):
+    fake.focus_sticks = False
+    with pytest.raises(server.BackendError, match="Терминал"):
+        server.focus_window("Терминал")
+    assert calls(fake, "focus")
+
+
+def test_focus_window_polls_until_active(fake, monkeypatch):
+    fake.focus_sticks = False
+    polls = {"n": 0}
+    real_windows = fake.windows
+
+    def windows():
+        if calls(fake, "focus"):
+            polls["n"] += 1
+            if polls["n"] == 4:  # the WM takes a moment
+                for w in fake.wins:
+                    w["active"] = w["id"] == "0x2"
+        return real_windows()
+
+    monkeypatch.setattr(fake, "windows", windows)
+    out = server.focus_window("Терминал")
+    assert "активировано" in out and polls["n"] >= 4
+
+
+def test_focus_window_unverifiable_says_so(fake):
+    fake.focus_sticks = False
+    fake.active_is_known = False
+    out = server.focus_window("Терминал")
+    assert "активацию проверить нельзя" in out and calls(fake, "focus")
+
+
+def test_ensure_active_false_when_activation_cannot_be_verified(fake):
+    fake.active_is_known = False
+    assert not server.ensure_active(fake.windows()[0])  # even "active": the flag may be stale
+    server.ui_find("Сохранить")
+    with pytest.raises(server.BackendError, match="подтвердить"):
+        server.ui_click(1, button="right")
+    assert not calls(fake, "click")

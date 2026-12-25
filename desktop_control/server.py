@@ -695,8 +695,15 @@ def focus_window(window: str, look: bool = False):
     """Bring a window to the front (also un-minimizes). window: id or part of title/app name."""
     before()
     w = find_window(window)
-    backend().focus(w)
-    msg = f"активировано «{w['title']}»"
+    be = backend()
+    be.focus(w)
+    if wait_active(w):
+        msg = f"активировано «{w['title']}»"
+    elif not getattr(be, "active_is_known", True):
+        msg = f"фокус отправлен окну «{w['title']}», но активацию проверить нельзя на этой системе: посмотри screenshot"
+    else:
+        raise BackendError(f"окно «{w['title']}» не стало активным (оконный менеджер не дал фокус): "
+                           "кликни по окну или попробуй ещё раз")
     mon = follow_window(w)
     if mon is not None:
         msg += f", снимки теперь с монитора {mon}"
@@ -796,11 +803,12 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
     was already active, since activation can move or re-layout it."""
     was_active = False
     try:
-        was_active = is_active(w)
+        was_active = getattr(backend(), "active_is_known", True) and is_active(w)
     except Exception:
         pass
     if not was_active and not ensure_active(w):
-        raise BackendError(f"окно «{w['title']}» не стало активным: клик не сделан (focus_window, потом ui_find)")
+        raise BackendError(f"не удалось подтвердить, что окно «{w['title']}» активно: клик не сделан "
+                           "(focus_window, потом ui_find)")
     if fresh is not None and was_active:
         return fresh
     r = backend().a11y_tree(w, it.get("name", ""), it.get("role", ""))
@@ -860,14 +868,25 @@ def is_active(w: dict) -> bool:
     return any(x["id"] == w["id"] and x["active"] for x in backend().windows())
 
 
-def ensure_active(w: dict) -> bool:
-    """Focus window w if it isn't active; True if it is active afterwards."""
-    try:
+def wait_active(w: dict, timeout: float = 1.0) -> bool:
+    """Poll until window w is reported active, up to `timeout` seconds. False if it never was, or
+    if the backend cannot tell which window is active (Backend.active_is_known)."""
+    if not getattr(backend(), "active_is_known", True):
+        return False
+    for _ in range(max(1, round(timeout / 0.1))):
         if is_active(w):
             return True
+        time.sleep(0.1)
+    return is_active(w)
+
+
+def ensure_active(w: dict) -> bool:
+    """Focus window w if it isn't active; True only if it is confirmed active afterwards."""
+    try:
+        if getattr(backend(), "active_is_known", True) and is_active(w):
+            return True
         backend().focus(w)
-        time.sleep(0.3)
-        return is_active(w)
+        return wait_active(w)
     except Exception:
         return False
 
