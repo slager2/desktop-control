@@ -49,3 +49,43 @@ def test_wtype_in_terminal_refuses_multiline_before_typing(monkeypatch):
     with pytest.raises(BackendError, match="перевод строки"):
         b.type_text("ls\nrm -rf x")
     assert runs == []
+
+
+# ---------------- non-ASCII: wtype mangles it in Chrome, paste it instead ----------------
+
+def paste_spy(monkeypatch, b):
+    pasted = []
+    monkeypatch.setattr(b, "_paste_plan", lambda plan, combo: pasted.append((plan, combo)))
+    return pasted
+
+
+def test_non_ascii_text_pasted_through_clipboard(monkeypatch):
+    b, runs = sway(monkeypatch, tools=("wtype", "wl-copy", "wl-paste"))
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)
+    pasted = paste_spy(monkeypatch, b)
+    b.type_text("Привет 👋\nмир")
+    assert pasted == [([("text", "Привет 👋"), ("newline", ""), ("text", "мир")], "ctrl+v")]
+    assert not any(c[0] == "wtype" and "--" in c for c in runs)
+
+
+def test_non_ascii_in_terminal_pasted_with_terminal_combo(monkeypatch):
+    b, runs = sway(monkeypatch, tools=("wtype", "wl-copy", "wl-paste"))
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: "ctrl+shift+v")
+    pasted = paste_spy(monkeypatch, b)
+    b.type_text("echo привет\n")
+    assert pasted == [([("text", "echo привет"), ("return", "")], "ctrl+shift+v")]
+
+
+def test_ascii_stays_on_wtype(monkeypatch):
+    b, runs = sway(monkeypatch, tools=("wtype", "wl-copy", "wl-paste"))
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)
+    monkeypatch.setattr(b, "_paste_plan", lambda *a: pytest.fail("ASCII pasted"))
+    b.type_text("hello")
+    assert runs == [("wtype", "--", "hello")]
+
+
+def test_non_ascii_without_wl_clipboard_falls_back_to_wtype(monkeypatch):
+    b, runs = sway(monkeypatch, tools=("wtype",))
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)
+    b.type_text("ж")
+    assert runs == [("wtype", "--", "ж")]

@@ -6,7 +6,8 @@ a tool per compositor (detected from the environment) and doctor() reports each 
   screenshots  grim (wlroots) > spectacle (KDE) > org.gnome.Shell.Screenshot > XDG portal > gnome-screenshot
   mouse        hyprctl movecursor / swaymsg seat cursor (exact) > dotool (uinput, absolute device) >
                ydotool (uinput, needs ydotoold; NOT on KDE, see below)
-  keys, text   wtype (wlroots virtual keyboard, layout-aware, Unicode) > ydotool + wl-copy paste
+  keys, text   wtype (wlroots virtual keyboard, layout-aware; ASCII text) > ydotool + wl-copy paste
+               (non-ASCII text is pasted through wl-copy even with wtype: wtype mangles it in Chromium)
   windows      swaymsg / hyprctl / kdotool / GNOME "Window Calls" extension > AT-SPI frames
 
 Coordinates are compositor LOGICAL pixels (what window rects and cursor commands use). With
@@ -896,6 +897,9 @@ class WaylandBackend(Backend):
             plan = ([("text", line)] if line else []) + ([("return", "")] if enter else [])
         else:
             plan = text_plan(text)
+        clip = self._has("wl-copy") and self._has("wl-paste")
+        if wtype and clip and any(k == "text" and not c.isascii() for k, c in plan):
+            wtype = False  # wtype 0.4 mangles non-ASCII in Chromium ("Привет" -> "ривет"): paste instead
         if wtype:
             calls = wtype_text_calls(text) if not terminal else (
                 ([["--", plan[0][1]]] if plan[0][0] == "text" else []) + ([["-k", "Return"]] if enter else []))
