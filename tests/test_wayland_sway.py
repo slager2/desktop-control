@@ -89,3 +89,17 @@ def test_non_ascii_without_wl_clipboard_falls_back_to_wtype(monkeypatch):
     monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)
     b.type_text("ж")
     assert runs == [("wtype", "--", "ж")]
+
+
+# ---------------- monitors left of / above 0,0 ----------------
+
+def test_sway_cursor_set_is_relative_to_the_layout_origin(monkeypatch):
+    b, runs = sway(monkeypatch)
+    b._mon_cache = (float("inf"), wl.bbox([{"left": -1920, "top": -200, "width": 1920, "height": 1080},
+                                           {"left": 0, "top": 0, "width": 2560, "height": 1440}]))
+    b.move(0, 0)
+    b.move(-1900, -150)
+    assert runs == [("swaymsg", "seat", "-", "cursor", "set", "1920", "200"),
+                    ("swaymsg", "seat", "-", "cursor", "set", "20", "50")]
+    assert not any(a.startswith("-") and a != "-" for c in runs for a in c)  # swaymsg reads "-5" as an option
+    assert b.cursor() == (-1900, -150)  # the backend still speaks absolute layout coordinates

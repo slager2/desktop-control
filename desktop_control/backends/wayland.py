@@ -760,7 +760,11 @@ class WaylandBackend(Backend):
             if out and out != "ok":
                 raise BackendError(f"hyprctl movecursor: {out[:200]}")
         elif self.compositor == "sway":
-            self._run("swaymsg", "seat", "-", "cursor", "set", str(x), str(y), timeout=5)
+            # `seat cursor set` counts from the layout's top-left corner (verified on sway 1.9), and a
+            # negative number would be read as an option anyway: send positions relative to it.
+            root = self.monitors()[0]
+            self._run("swaymsg", "seat", "-", "cursor", "set", str(max(0, x - root["left"])),
+                      str(max(0, y - root["top"])), timeout=5)
         elif self._mouse_via_dotool():
             self._dotool(dotool_mouseto(x, y, self.monitors()[0]))
         elif self.compositor == "kde":
