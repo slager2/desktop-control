@@ -321,14 +321,22 @@ def test_batch_indexes_refer_to_list_before_batch(fake):
         server.ui_click(1)  # numbers expire when the batch ends
 
 
-def test_batch_takes_no_screenshots_per_step(fake):
+def test_batch_takes_no_screenshots_per_step(fake, monkeypatch):
+    """Steps render no picture; they only grab the small settle frames, bounded by the batch
+    profile (250 ms at 20 ms polls), and one picture comes at the end with look=True."""
+    rendered = []
+    real_render = server.render
+    monkeypatch.setattr(server, "render", lambda *a, **kw: rendered.append(1) or real_render(*a, **kw))
     server.screenshot()
     fake.calls.clear()
-    server.batch([{"tool": "click", "x": 1, "y": 1}, {"tool": "key", "combo": "Tab"},
-                  {"tool": "type_text", "text": "x"}], look=False)
-    assert not calls(fake, "grab")
+    rendered.clear()
+    out = server.batch([{"tool": "click", "x": 1, "y": 1}, {"tool": "key", "combo": "Tab"},
+                        {"tool": "type_text", "text": "x"}], look=False)
+    assert isinstance(out, str) and not rendered
+    assert len(calls(fake, "grab")) <= 3 * 14
+    fake.calls.clear()
     out = server.batch([{"tool": "click", "x": 1, "y": 1}, {"tool": "click", "x": 2, "y": 2}], look=True)
-    assert len(calls(fake, "grab")) == 1 and len(images(out)) == 1
+    assert len(rendered) == 1 and len(images(out)) == 1
 
 
 def test_batch_without_tree_reports_expired_numbers(fake):

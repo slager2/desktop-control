@@ -10,8 +10,8 @@ from __future__ import annotations
 import asyncio
 import atexit
 import concurrent.futures
+import dataclasses
 import functools
-import hashlib
 import importlib.util
 import inspect
 import io
@@ -32,6 +32,7 @@ from PIL import ImageDraw, ImageFont
 
 from . import keys as K
 from . import ocr as OCR
+from . import settle as S
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
 
@@ -48,7 +49,8 @@ WATCH_SECONDS = 20  # a tool call this soon after the previous one continues the
 RESUME_IDLE_MS = 3000  # resume refuses while the human's last input is more recent than this
 TEXT_ROLES = {"entry", "text", "password text"}
 BUTTONS = ("left", "right", "middle")
-BATCH_SETTLE = 0.15  # settle time between steps inside batch
+BATCH_LOOK = S.Profile(0, 70, 400, skip_first=True)  # quiet wait before batch's final picture
+NOISE_GAP = 0.025  # seconds between the two before-frames (background-noise mask)
 MAX_BATCH = 50  # actions in one batch
 MAX_REPEAT = 50  # key(repeat=...)
 MAX_WAIT = 30.0  # wait(seconds=...)
@@ -75,7 +77,8 @@ mcp = FastMCP(
 _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
-_FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "thumb": None, "last_pos": None,
+_FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "last_pos": None,
+          "kind": None, "before": None, "noise": None, "frame": None,
           "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None,
           "released": False}
 _state: dict = dict(_FRESH)
@@ -160,6 +163,7 @@ def backend() -> Backend:
     global _backend
     if _backend is None:
         _backend = detect()
+        _backend.paste_settle = paste_settle
     return _backend
 
 
@@ -167,6 +171,8 @@ def set_backend(b: Backend | None) -> None:
     """Inject a backend (tests) and reset all cached state."""
     global _backend
     _backend = b
+    if b is not None:
+        b.paste_settle = paste_settle
     _state.clear()
     _state.update(_FRESH)
 
@@ -259,12 +265,7 @@ def grab_view() -> PILImage.Image:
     return grab(v["left"], v["top"], v["w"], v["h"])
 
 
-def thumb() -> bytes:
-    """Tiny fingerprint of the screen, to notice actions that changed nothing."""
-    img = grab_view().resize((96, 54)).convert("L")
-    return hashlib.md5(bytes(p // 8 for p in img.tobytes())).digest()
-
-
+@functools.lru_cache(maxsize=16)
 def font(size: int):
     for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
               "C:/Windows/Fonts/arialbd.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
@@ -352,7 +353,11 @@ def render(grid: bool = False, marks: list[dict] | None = None, img: PILImage.Im
     v = view()
     img = img or grab_view()
     if v["k"] < 1:
-        img = img.resize((round(img.width * v["k"]), round(img.height * v["k"])), PILImage.LANCZOS)
+        # BICUBIC: ~37% faster than LANCZOS on a 2732 px desktop, text stays sharp (mean |d| 2.4
+        # of 255 vs LANCZOS; BILINEAR is faster still but visibly blurs small text, 7.3)
+        img = img.resize((round(img.width * v["k"]), round(img.height * v["k"])), PILImage.BICUBIC)
+    else:
+        img = img.copy()  # never draw on a frame the settle logic may still compare with
     if marks:
         draw_marks(img, marks)
     draw_cursor(img)
@@ -429,34 +434,100 @@ def guard_blind() -> bool:
         return False
 
 
-def before() -> None:
+# The settle loop's clock and sleep (tests swap in a fake clock).
+_settle_clock = time.monotonic
+_settle_sleep = time.sleep
+
+
+def settle_profile(kind: str) -> S.Profile:
+    """The settle profile of an action; inside batch shorter, except a window switch (the next
+    step must land in the new window)."""
+    p = S.PROFILES.get(kind, S.PROFILES["click"])
+    if _state["batch"] and kind != "focus_window":
+        p = S.in_batch(p, kind)
+    return p
+
+
+def before(kind: str = "click") -> None:
+    """Start of an action: check for a human takeover and take the before-frame(s) the settle
+    wait compares with. Outside batch two frames NOISE_GAP apart: cells that already change
+    between them (video, spinner, clock) are ignored afterwards. A batch click takes none (it
+    only waits for quiet afterwards)."""
     guard()
-    _state["thumb"] = None
-    if _state["batch"]:  # batch: no per-step fingerprint, one render at the end
+    _state["kind"], _state["before"], _state["noise"] = kind, None, None
+    if settle_profile(kind).skip_first:
         return
     try:
-        _state["thumb"] = thumb()
+        t0 = _settle_clock()
+        first = grab_view()
+        if not _state["batch"]:
+            _settle_sleep(max(0.0, NOISE_GAP - (_settle_clock() - t0)))
+            _state["noise"] = first
+            first = grab_view()
+        _state["before"] = _state["frame"] = first
     except Exception:
-        _state["thumb"] = None
+        _state["before"] = _state["noise"] = None
 
 
-def after(look: bool, msg: str, settle: float = 0.35, full_settle: bool = False):
-    """Finish an action: forget stale element numbers, note no-op actions, optionally show the screen.
-    Inside batch the settle is shortened to BATCH_SETTLE unless full_settle (e.g. a window switch,
-    where the next step must land in the new window)."""
+def settle(profile: S.Profile) -> S.Result | None:
+    """Wait for the screen to react and settle (see settle.py); None if no frame could be
+    grabbed (then a plain sleep of first_ms stood in)."""
+    try:
+        b = _state["before"]
+        if b is None:
+            if not profile.skip_first:
+                raise BackendError("no before-frame")
+            b = grab_view()
+        r = S.wait_for_settle(grab_view, b, profile, noise_frame=_state["noise"],
+                              clock=_settle_clock, sleep=_settle_sleep)
+    except Exception:
+        time.sleep(profile.first_ms / 1000)
+        return None
+    if r.frame is not None:
+        _state["frame"] = r.frame
+    return r
+
+
+def paste_settle(cap_s: float) -> None:
+    """Backend hook (Backend.paste_settle): return once the screen reacted to a paste and went
+    quiet, at most cap_s. Compares with the latest frame seen (the action's before-frame)."""
+    p = dataclasses.replace(S.PROFILES["type_text"], max_ms=max(1, round(cap_s * 1000)))
+    b = _state.get("frame")
+    if b is None:
+        b = grab_view()
+    r = S.wait_for_settle(grab_view, b, p, clock=_settle_clock, sleep=_settle_sleep)
+    if r.frame is not None:
+        _state["frame"] = r.frame
+
+
+def change_note(r: S.Result | None) -> str:
+    if r is None:
+        return ""
+    if not r.changed:
+        return " (screen did not change: check whether it worked)"
+    note = "" if r.settled else " (screen still changing: animation or loading)"
+    if r.bbox:
+        v = view()
+        bx0, by0, bx1, by1 = r.bbox
+        x0, y0 = to_shot(v, v["left"] + bx0, v["top"] + by0)
+        x1, y1 = to_shot(v, v["left"] + bx1, v["top"] + by1)
+        note += f", changed area ({x0},{y0})-({x1},{y1})"
+    return note
+
+
+def after(look: bool, msg: str, marks: bool = False):
+    """Finish an action: forget stale element numbers, wait for the screen to settle (see
+    settle.py, profile by the action kind given to before()), note no-op actions, optionally
+    show the screen from the last settle frame (no extra screenshot). marks=True with look:
+    the picture carries fresh numbered marks and the reply their list, valid for ui_click."""
     _state["tree"] = None
-    img = None
+    r = settle(settle_profile(_state["kind"] or "click"))
+    img = r.frame if r is not None else None
     if _state["batch"]:
-        time.sleep(settle if full_settle else min(settle, BATCH_SETTLE))
         look = False
     else:
-        time.sleep(settle)
-        try:
-            img = grab_view()
-            if _state["thumb"] is not None and hashlib.md5(bytes(p // 8 for p in img.resize((96, 54)).convert("L").tobytes())).digest() == _state["thumb"]:
-                msg += " (screen did not change: check whether it worked)"
-        except Exception:
-            pass
+        msg += change_note(r)
+    _state["before"] = _state["noise"] = None
     if not _state["guard_noted"]:
         _state["guard_noted"] = True
         if guard_blind():
@@ -468,6 +539,9 @@ def after(look: bool, msg: str, settle: float = 0.35, full_settle: bool = False)
         _state["last_pos"] = None
     if not look:
         return msg
+    if marks:
+        t, note, _ = load_marks(view())
+        return [msg + note, render(marks=t["items"] if t else None, img=img)]
     return [msg, render(img=img)]
 
 
@@ -587,6 +661,46 @@ def tree_item(index: int) -> tuple[dict, dict]:
     return t["items"][index - 1], t["win"]
 
 
+def load_marks(v: dict) -> tuple[dict | None, str, dict | None]:
+    """The numbered element list of screenshot(marks=True) for view v: the active window's
+    accessibility tree, OCR text boxes when there is no tree, plus OCR of the page of a
+    Chromium/Electron window without page accessibility. Sets _state["tree"] (valid for
+    ui_click). Returns (list or None, text to add to the reply, the active window if it was
+    looked up)."""
+    info = ""
+    t = active = None
+    try:
+        t = load_tree("")
+        active = t["win"]
+    except BackendError as e:
+        info += f"\naccessibility tree: {e}"
+    if (t is None or not t["items"]) and OCR.available():
+        t = load_ocr()
+        info += "\nno accessibility tree, marks come from recognized text (OCR)"
+    elif t is not None and OCR.available():
+        region = chromium_content_region(t)
+        if region:
+            try:
+                vr = (v["left"], v["top"], v["w"], v["h"])
+                rx0, ry0 = max(region[0], vr[0]), max(region[1], vr[1])
+                rx1 = min(region[0] + region[2], vr[0] + vr[2])
+                ry1 = min(region[1] + region[3], vr[1] + vr[3])
+                room = MAX_MARKS - len(t["items"])
+                extra = []
+                if rx1 > rx0 and ry1 > ry0 and room > 0:
+                    extra, _ = ocr_items(region=(rx0, ry0, rx1 - rx0, ry1 - ry0), limit=room)
+            except BackendError:
+                extra = []
+            if extra:
+                t["items"] = t["items"] + extra
+                t["total"] += len(extra)
+                info += ("\nChromium/Electron without page accessibility: the tree has only the window frame, "
+                         "the page content is marked by OCR (green marks)")
+    if t:
+        info += "\n" + format_tree(t)
+    return t, info, active
+
+
 # ================= tools: looking =================
 
 @tool(READ)
@@ -615,40 +729,15 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         crop = crop_box(x0, y0, x1, y1, full)
         info += f"\ncrop ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), coordinates as on the full screenshot"
     img = grab_view()
-    items = None
+    items = active = None
     if marks:
-        t = None
-        try:
-            t = load_tree("")
-        except BackendError as e:
-            info += f"\naccessibility tree: {e}"
-        if (t is None or not t["items"]) and OCR.available():
-            t = load_ocr()
-            info += "\nno accessibility tree, marks come from recognized text (OCR)"
-        elif t is not None and OCR.available():
-            region = chromium_content_region(t)
-            if region:
-                try:
-                    vr = (v["left"], v["top"], v["w"], v["h"])
-                    rx0, ry0 = max(region[0], vr[0]), max(region[1], vr[1])
-                    rx1 = min(region[0] + region[2], vr[0] + vr[2])
-                    ry1 = min(region[1] + region[3], vr[1] + vr[3])
-                    room = MAX_MARKS - len(t["items"])
-                    extra = []
-                    if rx1 > rx0 and ry1 > ry0 and room > 0:
-                        extra, _ = ocr_items(region=(rx0, ry0, rx1 - rx0, ry1 - ry0), limit=room)
-                except BackendError:
-                    extra = []
-                if extra:
-                    t["items"] = t["items"] + extra
-                    t["total"] += len(extra)
-                    info += ("\nChromium/Electron without page accessibility: the tree has only the window frame, "
-                             "the page content is marked by OCR (green marks)")
+        t, note, active = load_marks(v)
+        info += note
         if t:
             items = t["items"]
-            info += "\n" + format_tree(t)
     try:
-        info += f"\nactive window: \"{find_window('')['title']}\""
+        active = active or find_window("")  # marks already looked it up: no second window list
+        info += f"\nactive window: \"{active['title']}\""
     except BackendError:
         pass
     return [info, render(grid, items, img, crop)]
@@ -698,9 +787,11 @@ def cursor_position() -> str:
 # ================= tools: mouse =================
 
 @tool(ACT)
-def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False):
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False,
+          marks: bool = False):
     """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
-    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click."""
+    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click; with
+    marks=True too it is numbered like screenshot(marks=True), ready for ui_click."""
     check_xy((x, y))
     before()
     mods = [K.canon_key(m) for m in modifiers.replace("+", " ").split()]
@@ -709,7 +800,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
         raise BackendError(f"modifiers: ctrl, alt, shift, super (not {bad})")
     clicks = max(1, min(clicks, 3))
     backend().click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
-    return after(look, f"clicked {button}×{clicks} at {x},{y}")
+    return after(look, f"clicked {button}×{clicks} at {x},{y}", marks)
 
 
 @tool(ACT)
@@ -725,7 +816,7 @@ def move_mouse(x: int, y: int, look: bool = False):
 def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     """Drag with the left button held from (x0, y0) to (x1, y1)."""
     check_xy((x0, y0), (x1, y1))
-    before()
+    before("drag")
     a, b = real(x0, y0), real(x1, y1)
     be = backend()
     be.move(*a)
@@ -740,53 +831,55 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
 
 
 @tool(ACT)
-def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False):
-    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches."""
+def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False, marks: bool = False):
+    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches.
+    look=True returns a screenshot after; marks=True numbers it for ui_click."""
     check_xy((x, y))
-    before()
+    before("scroll")
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
     amount = max(1, min(amount, 30))
     backend().scroll(*real(x, y), direction, amount)
-    return after(look, f"scrolled {direction}×{amount} at {x},{y}")
+    return after(look, f"scrolled {direction}×{amount} at {x},{y}", marks)
 
 
 # ================= tools: keyboard =================
 
 @tool(ACT)
-def type_text(text: str, enter: bool = False, look: bool = False, window: str = ""):
+def type_text(text: str, enter: bool = False, look: bool = False, window: str = "", marks: bool = False):
     """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
     clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
     enter=True presses Enter after. window: id or part of title/app name; when given, that window
     is brought forward first and nothing is typed if it does not become active (empty = type into
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
-    it reads the value back."""
-    before()
+    it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click."""
+    before("type_text")
     input_target(window)
     backend().type_text(text)
     if enter:
         time.sleep(0.15)
         backend().keys(["Return"])
-    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""), settle=0.1)
+    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""), marks)
 
 
 @tool(ACT)
-def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
+def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks: bool = False):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
     pgdn, cmd, win work. repeat (1-50) repeats the whole sequence. Unknown names raise an error.
     window: id or part of title/app name; when given, that window is brought forward first and no
-    key is pressed if it does not become active (empty = the focused window)."""
+    key is pressed if it does not become active (empty = the focused window). look=True returns a
+    screenshot after; marks=True numbers it for ui_click."""
     if not 1 <= repeat <= MAX_REPEAT:
         raise BackendError(f"repeat must be 1 to {MAX_REPEAT}, not {repeat}: nothing pressed")
-    before()
+    before("key")
     try:
         combos = K.parse(combo)
     except ValueError as e:
         raise BackendError(str(e))
     input_target(window)
     backend().keys(combos * repeat)
-    return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""))
+    return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""), marks)
 
 
 def input_target(window: str) -> None:
@@ -843,9 +936,10 @@ def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
 
 
 @tool(ACT)
-def focus_window(window: str, look: bool = False):
-    """Bring a window to the front (also un-minimizes). window: id or part of title/app name."""
-    before()
+def focus_window(window: str, look: bool = False, marks: bool = False):
+    """Bring a window to the front (also un-minimizes). window: id or part of title/app name.
+    look=True returns a screenshot after; marks=True numbers it for ui_click."""
+    before("focus_window")
     w = find_window(window)
     be = backend()
     be.focus(w)
@@ -859,7 +953,7 @@ def focus_window(window: str, look: bool = False):
     mon = follow_window(w)
     if mon is not None:
         msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
-    return after(look, msg, settle=0.4, full_settle=True)
+    return after(look, msg, marks)
 
 
 def follow_window(w: dict) -> int | None:
@@ -907,15 +1001,16 @@ def ui_find(query: str = "", role: str = "", window: str = "") -> str:
 
 
 @tool(ACT)
-def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = False):
+def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = False, marks: bool = False):
     """Activate element number `index` from the last ui_find / find_text / screenshot(marks=True):
     the element's own accessible action, or a mouse click at its center (always for OCR text).
     button: left|right|middle, clicks: 1-3. Anything but a single left click (e.g. a context menu
-    with button="right", or clicks=2 to open) is done with the mouse at the element's center."""
+    with button="right", or clicks=2 to open) is done with the mouse at the element's center.
+    look=True returns a screenshot after; marks=True numbers it for the next ui_click."""
     if button not in BUTTONS:
         raise BackendError("button: left, right or middle")
     clicks = max(1, min(clicks, 3))
-    before()
+    before("ui_click")
     it, w = tree_item(index)
     if it["role"] == "password text":
         raise BackendError("password field: the human must fill it")
@@ -924,21 +1019,21 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
         if it.get("w", 0) <= 0:
             raise BackendError("the element has no visible area to click with the mouse")
         backend().click(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2, button=button, clicks=clicks)
-        return after(look, f'clicked{how} on text "{it["name"]}"')
+        return after(look, f'clicked{how} on text "{it["name"]}"', marks)
     if how:
         box = mouse_box(w, it)
         backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2, button=button, clicks=clicks)
-        return after(look, f'clicked{how} on "{it["name"]}"')
+        return after(look, f'clicked{how} on "{it["name"]}"', marks)
     r = backend().a11y_act(w, it)
     if r.get("error") == "stale":
         raise BackendError("stale: the UI changed, call ui_find again")
     if r.get("error"):
         raise BackendError(r["error"])
     if r.get("ok"):
-        return after(look, f'"{it["name"]}": performed {r.get("action", "action")}')
+        return after(look, f'"{it["name"]}": performed {r.get("action", "action")}', marks)
     box = mouse_box(w, it, r if r.get("w", 0) > 0 else None)
     backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
-    return after(look, f'"{it["name"]}": mouse click')
+    return after(look, f'"{it["name"]}": mouse click', marks)
 
 
 def same_element(a: dict, b: dict) -> bool:
@@ -1175,10 +1270,72 @@ def batch(actions: list[dict], look: bool = True):
         # every action step already cleared _state["tree"], so the numbers expire here
         _state["batch"], _state["batch_tree"] = False, None
     text = "\n".join(log)
-    if look:
-        time.sleep(0.2)
-        return [text, render()]
+    if look:  # one picture once the screen is quiet (the last step waited at most 250 ms)
+        _state["before"] = _state["noise"] = None
+        r = settle(BATCH_LOOK)
+        return [text, render(img=r.frame if r is not None else None)]
     return text
+
+
+WAIT_FOR_POLL = 0.3  # how often wait_for looks again
+
+
+def in_region(it: dict, region: tuple[int, int, int, int] | None) -> bool:
+    """Whether the center of element `it` (real pixels) lies in region (left, top, w, h)."""
+    if region is None:
+        return True
+    if it.get("w", 0) <= 0:
+        return False
+    cx, cy = it["x"] + it["w"] / 2, it["y"] + it["h"] / 2
+    return region[0] <= cx < region[0] + region[2] and region[1] <= cy < region[1] + region[3]
+
+
+@tool(READ)
+def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
+             x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None) -> str:
+    """Wait until an element appears, instead of guessing with wait + screenshot. Looks in the
+    accessibility tree like ui_find (text: part of the name, role: e.g. "push button"); when text
+    is given and the tree has no match, also reads the screen (or the region x0,y0,x1,y1) with OCR.
+    window: id or title/app part, empty = active window. timeout: 0-30 s. Returns the numbered
+    matches, ready for ui_click, or "not found". Stops if the human takes over."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_WAIT:
+        raise BackendError(f"wait_for: timeout must be 0 to {MAX_WAIT:g} s, not {timeout!r}")
+    if not text and not role:
+        raise BackendError("wait_for: give text or role (or both)")
+    region = None
+    if None not in (x0, y0, x1, y1):
+        (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
+        region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    t0, napped, tree_error = time.monotonic(), 0.0, ""
+    use_ocr = bool(text) and OCR.available()
+    while True:
+        check_cancel()
+        guard()
+        elapsed = max(time.monotonic() - t0, napped)
+        try:
+            t = load_tree(window, text, role)
+            items = [i for i in t["items"] if in_region(i, region)]
+            if items:
+                if region is not None:
+                    t["items"], t["total"] = items, len(items)
+                return f"found after {elapsed:.1f} s\n" + format_tree(t)
+        except BackendError as e:
+            tree_error = str(e)
+        if use_ocr:
+            t = load_ocr(text, region)
+            if t["items"]:
+                return f"found after {elapsed:.1f} s\n" + format_tree(t)
+        _state["tree"] = None
+        elapsed = max(time.monotonic() - t0, napped)
+        if elapsed >= timeout:
+            break
+        step = min(WAIT_FOR_POLL, timeout - elapsed)
+        nap(step)
+        napped += step
+    what = " ".join(x for x in (f'"{text}"' if text else "", role) if x)
+    note = f" (accessibility tree: {tree_error})" if tree_error else ""
+    how = "accessibility tree or OCR" if use_ocr else "accessibility tree"
+    return f"{what} not found within {timeout:g} s ({how}){note}: take a screenshot to see what is there"
 
 
 @tool(READ)

@@ -16,7 +16,7 @@ import desktop_control.server as server
 
 TOOLS = ["screenshot", "zoom", "find_text", "cursor_position", "click", "move_mouse", "drag", "scroll",
          "type_text", "key", "list_windows", "focus_window", "launch", "ui_find", "ui_click", "ui_set_text",
-         "read_text", "batch", "wait", "resume", "doctor"]
+         "read_text", "batch", "wait", "wait_for", "resume", "doctor"]
 
 
 @pytest.fixture

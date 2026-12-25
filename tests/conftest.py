@@ -50,6 +50,7 @@ class FakeBackend(Backend):
         self.focus_ok = True  # a11y_focus() confirms the element got keyboard focus
         self.fresh_bounds: dict | None = None  # a11y_act() answer {"ok": False, x, y, w, h} instead of acting
         self.launch_error: str | None = None  # launch() raises BackendError with this text
+        self._frames: dict = {}
         self.wins = [
             {"id": "0x1", "title": "Mozilla Firefox", "app": "firefox", "pid": 11, "x": 0, "y": 0,
              "w": 1366, "h": 768, "active": True, "hidden": False, "desk": 0},
@@ -75,7 +76,11 @@ class FakeBackend(Backend):
 
     def grab(self, left, top, width, height):
         self.calls.append(("grab", left, top, width, height))
-        return Image.new("RGB", (width, height), (40, 40, 40))
+        # one shared image per size (the server never draws on a grabbed frame): settle polls stay fast
+        img = self._frames.get((width, height))
+        if img is None:
+            img = self._frames[(width, height)] = Image.new("RGB", (width, height), (40, 40, 40))
+        return img
 
     def cursor(self):
         return self.pos
@@ -171,13 +176,31 @@ def no_real_backend(request, monkeypatch):
     yield
 
 
+class FakeClock:
+    """Monotonic clock that only moves when slept on (settle polling runs instantly)."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += max(0.0, s)
+
+
 @pytest.fixture
 def fake(monkeypatch):
-    """A FakeBackend injected into the server; sleeps are skipped to keep tests fast."""
+    """A FakeBackend injected into the server; sleeps are skipped to keep tests fast. The settle
+    loop runs on a fake clock (fake.clock) that advances only when it sleeps."""
     import desktop_control.server as server
 
     monkeypatch.setattr(time, "sleep", lambda s: None)
+    clock = FakeClock()
+    monkeypatch.setattr(server, "_settle_clock", clock.now)
+    monkeypatch.setattr(server, "_settle_sleep", clock.sleep)
     b = FakeBackend()
+    b.clock = clock
     server.set_backend(b)
     yield b
     server.set_backend(None)

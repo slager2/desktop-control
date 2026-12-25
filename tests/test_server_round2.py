@@ -104,10 +104,12 @@ def test_chromium_merged_marks_capped(fake, monkeypatch):
 # ---------- batch settle ----------
 
 def test_batch_keeps_full_settle_for_focus_window(fake, monkeypatch):
-    slept = []
-    monkeypatch.setattr(time, "sleep", slept.append)
+    used = []
+    real = server.S.wait_for_settle
+    monkeypatch.setattr(server.S, "wait_for_settle", lambda g, b, p, **kw: used.append(p) or real(g, b, p, **kw))
     server.batch([{"tool": "focus_window", "window": "Терминал"}, {"tool": "click", "x": 1, "y": 1}], look=False)
-    assert slept[0] == 0.4 and slept[1] == server.BATCH_SETTLE
+    assert used[0] == server.S.PROFILES["focus_window"]
+    assert used[1].max_ms == server.S.BATCH_MAX_MS < used[0].max_ms
 
 
 # ---------- read_text paging ----------
