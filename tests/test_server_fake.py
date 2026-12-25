@@ -234,9 +234,10 @@ def test_batch_runs_in_order_and_stops_on_error(fake):
 
 
 def test_batch_rejects_non_batchable_tool(fake):
-    out = server.batch([{"tool": "launch", "app": "rm"}], look=False)
+    # the whole batch is validated before any step runs, so this is an error, not a log line
+    with pytest.raises(Exception, match="launch"):
+        server.batch([{"tool": "launch", "app": "rm"}], look=False)
     assert not calls(fake, "launch")
-    assert "launch" in text_of(out)
 
 
 def test_look_returns_screenshot(fake):

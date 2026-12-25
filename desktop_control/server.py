@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import io
 import math
 import os
 import re
 import time
+import types
+import typing
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -979,6 +982,67 @@ BATCHABLE = {"click": click, "move_mouse": move_mouse, "drag": drag, "scroll": s
              "key": key, "focus_window": focus_window, "ui_click": ui_click, "ui_set_text": ui_set_text}
 
 
+def type_ok(v, hint) -> bool:
+    """Does JSON value v fit a tool parameter annotation? Strict: a bool is not an int, "false"
+    is not a bool, 10.5 is not an int (FastMCP would coerce or reject these; batch must too)."""
+    if hint is inspect.Parameter.empty or hint is typing.Any:
+        return True
+    if isinstance(hint, types.UnionType) or typing.get_origin(hint) is typing.Union:
+        return any(type_ok(v, h) for h in typing.get_args(hint))
+    if hint is type(None):
+        return v is None
+    if hint is bool:
+        return type(v) is bool
+    if hint is int:
+        return type(v) is int
+    if hint is float:
+        return type(v) in (int, float)
+    origin = typing.get_origin(hint) or hint
+    if origin in (list, dict, str):
+        return isinstance(v, origin)
+    return True
+
+
+def check_batch(actions) -> None:
+    """Validate every batch step against the tool's signature before anything runs, so a typo in
+    step 5 cannot leave steps 1-4 done and the rest silently skipped."""
+    if not isinstance(actions, list):
+        raise BackendError("actions: список шагов")
+    if len(actions) > MAX_BATCH:
+        raise BackendError(f"в batch не больше {MAX_BATCH} действий, а их {len(actions)}: ничего не выполнено")
+    for n, a in enumerate(actions, 1):
+        where = f"batch, шаг {n}"
+        if not isinstance(a, dict) or not isinstance(a.get("tool"), str):
+            raise BackendError(f'{where}: нужен объект с "tool": ничего не выполнено')
+        name = a["tool"]
+        args = {k: v for k, v in a.items() if k not in ("tool", "look")}
+        if name == "wait":
+            extra = set(args) - {"seconds"}
+            if extra:
+                raise BackendError(f"{where} (wait): лишние параметры {sorted(extra)}: ничего не выполнено")
+            check_wait(args.get("seconds", 1), MAX_BATCH_WAIT, f"{where}: ")
+            continue
+        fn = BATCHABLE.get(name)
+        if fn is None:
+            raise BackendError(f"{where}: нельзя в batch: {name} (можно: {', '.join(sorted(BATCHABLE))}, wait): "
+                               "ничего не выполнено")
+        params = inspect.signature(fn).parameters
+        hints = typing.get_type_hints(fn)
+        for k, v in args.items():
+            if k not in params:
+                raise BackendError(f"{where} ({name}): нет параметра {k}: ничего не выполнено")
+            hint = hints.get(k, inspect.Parameter.empty)
+            if not type_ok(v, hint):
+                want = getattr(hint, "__name__", None) or str(hint)
+                raise BackendError(f"{where} ({name}): {k} должен быть {want}, а не {type(v).__name__} {v!r}: "
+                                   "ничего не выполнено")
+        missing = [k for k, p in params.items() if p.default is inspect.Parameter.empty and k not in args]
+        if missing:
+            raise BackendError(f"{where} ({name}): не хватает {', '.join(missing)}: ничего не выполнено")
+        if name == "key" and not 1 <= args.get("repeat", 1) <= MAX_REPEAT:
+            raise BackendError(f"{where} (key): repeat от 1 до {MAX_REPEAT}: ничего не выполнено")
+
+
 @mcp.tool(annotations=ACT)
 def batch(actions: list[dict], look: bool = True):
     """Run several actions in one call, stopping at the first error or human takeover.
@@ -989,11 +1053,7 @@ def batch(actions: list[dict], look: bool = True):
     ui_find / find_text / screenshot(marks=True)), even after earlier steps; the list expires when
     the batch ends. Use only for steps whose outcome you are sure of; returns one screenshot at the
     end when look=True."""
-    if len(actions) > MAX_BATCH:
-        raise BackendError(f"в batch не больше {MAX_BATCH} действий, а их {len(actions)}: ничего не выполнено")
-    for n, a in enumerate(actions, 1):
-        if isinstance(a, dict) and a.get("tool") == "wait":
-            check_wait(a.get("seconds", 1), MAX_BATCH_WAIT, f"шаг {n}: ")
+    check_batch(actions)
     log = []
     _state["batch"], _state["batch_tree"] = True, _state["tree"]
     try:

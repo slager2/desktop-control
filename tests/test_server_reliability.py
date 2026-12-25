@@ -393,6 +393,25 @@ def test_batch_wait_over_10_raises_before_running(fake):
     assert not calls(fake, "click")
 
 
+@pytest.mark.parametrize("bad", [
+    {"tool": "type_text", "text": "x", "enter": "false"},  # a string is not a bool
+    {"tool": "click", "x": "10", "y": 10},
+    {"tool": "click", "x": 10.5, "y": 10},
+    {"tool": "click", "x": True, "y": 10},  # bool is not an int here
+    {"tool": "key", "combo": "Tab", "repeat": "3"},
+    {"tool": "type_text", "text": 5},
+    {"tool": "click", "x": 10},  # y missing
+    {"tool": "click", "x": 10, "y": 10, "dx": 3},  # unknown argument
+    {"tool": "wait", "seconds": "2"},
+    {"tool": "launch", "app": "rm"},  # not allowed in batch
+    {"x": 1, "y": 1},  # no tool
+])
+def test_batch_validates_every_step_before_running(fake, bad):
+    with pytest.raises(server.BackendError):
+        server.batch([{"tool": "key", "combo": "Tab"}, bad], look=False)
+    assert not calls(fake, "keys")
+
+
 def test_batch_accepts_well_typed_steps(fake):
     out = server.batch([{"tool": "type_text", "text": "x", "enter": False, "look": True},
                         {"tool": "wait", "seconds": 0}, {"tool": "wait", "seconds": 0.01},
