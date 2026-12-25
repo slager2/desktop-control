@@ -272,7 +272,7 @@ def test_launch_adds_accessibility_flag_for_chromium_like(monkeypatch, tmp_path,
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     b.launch(app)
     assert spawned and spawned[0][-1] == "--force-renderer-accessibility"
     assert spawned[0][:-1] == tuple(desktop_entry.parse_exec(exec_line))
@@ -288,7 +288,7 @@ def test_launch_classifies_by_program_not_raw_exec_line(monkeypatch, tmp_path, e
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
     b.launch("tool")
     assert spawned == [("gtk-launch", "tool")]
@@ -299,7 +299,7 @@ def test_launch_plain_app_uses_gtk_launch(monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
     b.launch("gedit")
     assert spawned == [("gtk-launch", "org.gnome.gedit")]
@@ -312,7 +312,7 @@ def test_launch_skips_hidden_and_nodisplay_fuzzy_matches(monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
     b.launch("t")
     assert spawned == [("gtk-launch", "org.telegram.desktop")]

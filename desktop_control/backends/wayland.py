@@ -481,10 +481,10 @@ class WaylandBackend(Backend):
             raise BackendError("системный python вернул не JSON (нет pyatspi/gi?)")
 
     @staticmethod
-    def _spawn(*cmd: str) -> None:
+    def _spawn(*cmd: str, env: dict | None = None) -> None:
         """Fully detached: inherited pipes make the MCP stdio transport hang on exit."""
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+                         start_new_session=True, env=env)
 
     @staticmethod
     def _has(tool: str) -> bool:
@@ -1089,8 +1089,16 @@ class WaylandBackend(Backend):
 
     # ---------------- launch ----------------
     def launch(self, app: str, accessibility: bool = True) -> str:
+        """accessibility=True also sets ACCESSIBILITY_ENABLED=1 and GNOME_ACCESSIBILITY=1 for the new
+        process (Firefox/Zen, GTK and Qt read them to expose AT-SPI), through gtk-launch and Exec alike.
+        An app that is ALREADY running (e.g. the browser) keeps its old environment: gtk-launch only
+        signals the existing instance, so it must be closed and started again. D-Bus-activated apps
+        are started by the session bus and do not get the variables either."""
+        env = dict(os.environ, ACCESSIBILITY_ENABLED="1", GNOME_ACCESSIBILITY="1") if accessibility else None
+        restart = (" (если оно уже было запущено, закрой и перезапусти его: иначе доступность не включится)"
+                   if accessibility else "")
         if "://" in app or app.startswith(("/", "~")):
-            self._spawn("xdg-open", os.path.expanduser(app))
+            self._spawn("xdg-open", os.path.expanduser(app), env=env)
             return f"открыто {app}"
         ids = desktop_entry.find_ids(app)
         a = app.lower()
@@ -1102,19 +1110,19 @@ class WaylandBackend(Backend):
             # classify by the real program (past env/flatpak run/sh -c) and the id, never the raw line
             if accessibility and argv and (is_chromium_like(target)
                                            or is_chromium_like(desktop_entry.desktop_program(argv))):
-                self._spawn(*argv, "--force-renderer-accessibility")
-                return f"запущено {target}.desktop с --force-renderer-accessibility{more}"
+                self._spawn(*argv, "--force-renderer-accessibility", env=env)
+                return f"запущено {target}.desktop с --force-renderer-accessibility{more}{restart}"
             if self._has("gtk-launch"):
-                self._spawn("gtk-launch", target)
+                self._spawn("gtk-launch", target, env=env)
             elif argv:
-                self._spawn(*argv)
+                self._spawn(*argv, env=env)
             else:
                 raise BackendError(f"в {target}.desktop нет строки Exec, а gtk-launch не установлен")
-            return f"запущено {target}.desktop{more}"
+            return f"запущено {target}.desktop{more}{restart}"
         if shutil.which(app):
             extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
-            self._spawn(app, *extra)
-            return f"запущена программа {app}"
+            self._spawn(app, *extra, env=env)
+            return f"запущена программа {app}{restart}"
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
 
     # ---------------- accessibility ----------------
