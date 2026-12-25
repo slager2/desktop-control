@@ -784,7 +784,8 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
 def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False):
     """Replace the text of field number `index` (from ui_find) through the accessibility API and
     read it back. Works with any language and never touches the clipboard. Refuses password fields.
-    enter=True presses Enter afterwards (submit a search, send a form) if the value was set."""
+    enter=True presses Enter afterwards (submit a search, send a form) only if the value was set and
+    the field confirmed it has keyboard focus; otherwise the reply says Enter was NOT pressed."""
     before()
     it, w = tree_item(index)
     if it.get("ocr"):
@@ -802,12 +803,22 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False):
     if enter and r.get("match"):
         # the value is set through the API even in a background window, but Return goes to
         # whatever has keyboard focus: bring the field's window forward first
-        if ensure_active(w):
-            time.sleep(0.1)
-            backend().keys(["Return"])
-            note += " + Enter"
-        else:
+        if not ensure_active(w):
             note += f"; Enter НЕ нажат: окно «{w['title']}» не стало активным (focus_window, потом key Return)"
+        else:
+            # Return goes to the focused control, which may be another field of the same window:
+            # press it only when the element itself confirms it has keyboard focus
+            try:
+                f = backend().a11y_focus(w, it)
+            except BackendError as e:
+                f = {"ok": False, "error": str(e)}
+            if f.get("ok") is True:
+                time.sleep(0.1)
+                backend().keys(["Return"])
+                note += " + Enter"
+            else:
+                why = f.get("error") or "поле не подтвердило фокус"
+                note += f"; Enter НЕ нажат: {why} (кликни по полю, потом key Return)"
     elif enter:
         note += "; Enter НЕ нажат, раз значение не совпало"
     return after(look, f'поле «{it["name"]}» заполнено, {note}')
