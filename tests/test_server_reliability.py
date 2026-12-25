@@ -295,3 +295,61 @@ def test_doctor_takeover_row_not_decided_by_backend_name(fake, monkeypatch):
     fake.cursor_is_real = False
     monkeypatch.setattr(fake, "doctor", lambda: [])
     assert "✗ пауза при вмешательстве" in server.doctor()
+
+
+def ocr_dir(tmp_path, *names):
+    for n in names:
+        (tmp_path / n).write_bytes(b"onnx")
+    return tmp_path
+
+
+def test_doctor_ocr_package_and_model_reported_separately(fake, monkeypatch, tmp_path):
+    monkeypatch.setattr(server.OCR, "available", lambda: True)
+    monkeypatch.delenv("DESKTOP_OCR_LANG", raising=False)
+    d = ocr_dir(tmp_path, "ch_PP-OCRv5_det_mobile.onnx", "eslav_PP-OCRv5_rec_mobile.onnx")
+    monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
+    out = server.doctor()
+    assert "✓ OCR пакет" in out and "✓ OCR модель" in out
+
+
+def test_doctor_ocr_model_not_downloaded(fake, monkeypatch, tmp_path):
+    monkeypatch.setattr(server.OCR, "available", lambda: True)
+    monkeypatch.delenv("DESKTOP_OCR_LANG", raising=False)
+    d = ocr_dir(tmp_path, "ch_PP-OCRv5_det_mobile.onnx", "cyrillic_PP-OCRv5_rec_mobile.onnx")  # no ESLAV rec
+    monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
+    out = server.doctor()
+    assert "✓ OCR пакет" in out
+    line = next(ln for ln in out.splitlines() if "OCR модель" in ln)
+    assert not line.startswith("✓") and "eslav" in line.lower()
+
+
+def test_doctor_ocr_det_model_missing(fake, monkeypatch, tmp_path):
+    monkeypatch.setattr(server.OCR, "available", lambda: True)
+    monkeypatch.delenv("DESKTOP_OCR_LANG", raising=False)
+    d = ocr_dir(tmp_path, "eslav_PP-OCRv5_rec_mobile.onnx")
+    monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
+    line = next(ln for ln in server.doctor().splitlines() if "OCR модель" in ln)
+    assert not line.startswith("✓") and "det" in line
+
+
+def test_doctor_ocr_not_installed(fake, monkeypatch):
+    monkeypatch.setattr(server.OCR, "available", lambda: False)
+    out = server.doctor()
+    assert "✗ OCR пакет" in out and "OCR модель" not in out
+
+
+def test_ocr_models_dir_does_not_import_rapidocr(monkeypatch):
+    import sys
+    monkeypatch.delitem(sys.modules, "rapidocr", raising=False)
+    d = server.ocr_models_dir()
+    assert "rapidocr" not in sys.modules
+    assert d is None or d.name == "models"
+
+
+def test_doctor_ocr_det_of_another_generation_does_not_count(fake, monkeypatch, tmp_path):
+    monkeypatch.setattr(server.OCR, "available", lambda: True)
+    monkeypatch.delenv("DESKTOP_OCR_LANG", raising=False)
+    d = ocr_dir(tmp_path, "eslav_PP-OCRv5_rec_mobile.onnx", "PP-OCRv6_det_small.onnx")
+    monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
+    line = next(ln for ln in server.doctor().splitlines() if "OCR модель" in ln)
+    assert not line.startswith("✓")

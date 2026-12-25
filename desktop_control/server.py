@@ -8,10 +8,13 @@ actions pause until `resume`.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import math
 import os
+import re
 import time
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
@@ -1052,10 +1055,42 @@ def doctor() -> str:
     takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("пауза при вмешательстве", False, "бэкенд не видит ни простоя, ни реального курсора"))
-    rows.append(("OCR (find_text)", OCR.available(),
-                 "rapidocr, модель " + os.environ.get("DESKTOP_OCR_LANG", "ESLAV") if OCR.available()
-                 else 'не установлен: pip install "desktop-control[ocr]"'))
+    rows += ocr_rows()
     return "\n".join(f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows)
+
+
+def ocr_models_dir() -> Path | None:
+    """rapidocr's bundled/downloaded model folder (<package>/models), found without importing
+    rapidocr (and so without loading any model). None if the package is not there."""
+    try:
+        spec = importlib.util.find_spec("rapidocr")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    return Path(next(iter(spec.submodule_search_locations))) / "models"
+
+
+def ocr_rows() -> list[tuple[str, bool | None, str]]:
+    """Doctor rows for OCR: the package and the model files, separately. Models are only looked
+    for on disk, never loaded: rapidocr downloads a missing one on first use."""
+    if not OCR.available():
+        return [("OCR пакет", False, 'не установлен: pip install "desktop-control[ocr]"')]
+    lang = os.environ.get("DESKTOP_OCR_LANG", "ESLAV").lower()
+    rows: list[tuple[str, bool | None, str]] = [("OCR пакет", True, "rapidocr и onnxruntime установлены")]
+    d = ocr_models_dir()
+    rec = sorted(d.glob(f"{lang}_*rec*.onnx")) if d and d.is_dir() else []
+    det = sorted(d.glob("*det*.onnx")) if d and d.is_dir() else []
+    ver = re.search(r"PP-OCRv\d+", rec[0].name) if rec else None
+    if ver:  # the detector of the same PP-OCR generation as the recognizer
+        det = [f for f in det if ver.group(0) in f.name]
+    if rec and det:
+        rows.append(("OCR модель", True, f"{rec[0].name}, {det[0].name}"))
+    else:
+        missing = [n for n, have in ((f"распознавание {lang}", rec), ("поиск текста (det)", det)) if not have]
+        rows.append(("OCR модель", None, f"не скачана ({', '.join(missing)}) в {d}: скачается при первом "
+                     "find_text, нужен интернет"))
+    return rows
 
 
 def doctor_mark(ok: bool | None) -> str:
