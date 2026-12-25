@@ -21,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=1.9,<2",
-    "mss>=9",
+    "mss>=9,<11",  # backends read monitors as dicts; check a new major before allowing it
     "pillow>=9",
 ]
 

@@ -138,6 +138,15 @@ def _s(v) -> str:
     return str(v) if isinstance(v, str) else ""
 
 
+def monitor_dict(m) -> dict:
+    """One mss monitor -> {"left","top","width","height"}. mss 9/10 give dicts; a mapping without
+    keys() or an object with attributes is accepted too, so dict(m) cannot break on a new mss."""
+    try:
+        return {k: int(m[k]) for k in ("left", "top", "width", "height")}
+    except (TypeError, KeyError):
+        return {k: int(getattr(m, k)) for k in ("left", "top", "width", "height")}
+
+
 class MacBackend(Backend):
     name = "macos"
     doctor_covers_screenshot = True  # doctor() checks Screen Recording and grabs 32x32
@@ -218,7 +227,7 @@ class MacBackend(Backend):
 
     def monitors(self) -> list[dict]:
         with self._mss() as m:
-            mons = [dict(x) for x in m.monitors]
+            mons = [monitor_dict(x) for x in m.monitors]
         out = []
         for mon in mons:
             l, t, w, h = self._px(mon["left"], mon["top"], mon["width"], mon["height"])

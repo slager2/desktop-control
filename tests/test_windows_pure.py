@@ -504,3 +504,57 @@ def test_doctor_unverified_rows_are_none(monkeypatch):
 def test_doctor_takeover_row(monkeypatch):
     assert _doctor_rows(monkeypatch)["детектор человека"][0] is True
     assert _doctor_rows(monkeypatch, idle=None)["детектор человека"][0] is False
+
+
+# ---------- mss compatibility ----------
+
+class _GetItemOnly:
+    """A monitor that supports m["left"] but not dict(m) (no keys()), like a future mss type."""
+
+    def __init__(self, **kw):
+        self._kw = kw
+
+    def __getitem__(self, k):
+        return self._kw[k]
+
+
+class _AttrOnly:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def fake_mss(monkeypatch, monitors):
+    import sys
+    import types
+
+    class Ctx:
+        def __init__(self, *a, **k):
+            self.monitors = monitors
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    mod = types.ModuleType("mss")
+    mod.MSS = Ctx
+    monkeypatch.setitem(sys.modules, "mss", mod)
+
+
+MON = dict(left=-1920, top=0, width=3840, height=1080)
+
+
+@pytest.mark.parametrize("kind", [dict, _GetItemOnly, _AttrOnly])
+def test_windows_monitors_accepts_any_mss_monitor_type(monkeypatch, kind):
+    fake_mss(monkeypatch, [kind(**MON), kind(**{**MON, "left": 0, "width": 1920})])
+    b = object.__new__(w.WindowsBackend)
+    mons = b.monitors()
+    assert mons[0] == MON and mons[1]["width"] == 1920
+    assert all(set(m) == {"left", "top", "width", "height"} for m in mons)
+
+
+def test_mss_major_version_is_pinned():
+    import pathlib
+    import re
+    text = (pathlib.Path(__file__).parent.parent / "pyproject.toml").read_text()
+    assert re.search(r'"mss>=9,\s*<11"', text)

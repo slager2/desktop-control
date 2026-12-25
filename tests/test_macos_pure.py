@@ -335,3 +335,41 @@ def test_mac_doctor_unverifiable_rows_are_none(monkeypatch):
     assert rows["Screen Recording"] is None
     assert rows["заголовки окон"] is None
     assert rows["снимок экрана"] is True and rows["детектор человека"] is True
+
+
+# ---------- mss compatibility ----------
+
+class _GetItemOnly:
+    """A monitor that supports m["left"] but not dict(m) (no keys()), like a future mss type."""
+
+    def __init__(self, **kw):
+        self._kw = kw
+
+    def __getitem__(self, k):
+        return self._kw[k]
+
+
+class _AttrOnly:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+MON = dict(left=-1920, top=0, width=3840, height=1080)
+
+
+def test_mac_monitors_accepts_any_mss_monitor_type():
+    for kind in (dict, _GetItemOnly, _AttrOnly):
+        b = object.__new__(m.MacBackend)
+        mons_in = [kind(**MON)]
+
+        class Ctx:
+            monitors = mons_in
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        b._mss = Ctx
+        b._scale = lambda: 2.0
+        assert b.monitors() == [{"left": -3840, "top": 0, "width": 7680, "height": 2160}]

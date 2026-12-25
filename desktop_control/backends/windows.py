@@ -204,6 +204,15 @@ TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "cmd.exe", "powershell.ex
                  "mintty.exe", "alacritty.exe", "wezterm-gui.exe"}
 
 
+def monitor_dict(m) -> dict:
+    """One mss monitor -> {"left","top","width","height"}. mss 9/10 give dicts; a mapping without
+    keys() or an object with attributes is accepted too, so dict(m) cannot break on a new mss."""
+    try:
+        return {k: int(m[k]) for k in ("left", "top", "width", "height")}
+    except (TypeError, KeyError):
+        return {k: int(getattr(m, k)) for k in ("left", "top", "width", "height")}
+
+
 def is_terminal_exe(path: str) -> bool:
     """Full or bare executable path of the foreground window -> is it a terminal."""
     return path.replace("/", "\\").rsplit("\\", 1)[-1].casefold() in TERMINAL_EXES
@@ -304,7 +313,7 @@ class WindowsBackend(Backend):
     def monitors(self) -> list[dict]:
         import mss
         with (getattr(mss, "MSS", None) or mss.mss)() as s:
-            return [dict(m) for m in s.monitors]
+            return [monitor_dict(m) for m in s.monitors]
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
         import mss
