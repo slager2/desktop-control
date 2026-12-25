@@ -1,5 +1,11 @@
-"""X11 backend: xdotool (input), xclip (clipboard), wmctrl/xprop/xwininfo (windows),
-AT-SPI (accessibility, through atspi.py under the system python), libXss (idle time).
+"""X11 backend: XTest through ctypes (input, xlib.py; xdotool when libXtst is missing or the display
+cannot be opened), xclip (clipboard), wmctrl/xprop/xwininfo (windows), AT-SPI (accessibility, through
+atspi.py under the system python), libXss (idle time).
+
+Held modifiers (the xdotool --clearmodifiers equivalent): before a key combo, modifiers that are down
+(the human holding Ctrl, or one left stuck) are released and NOT pressed again afterwards. Re-pressing
+a synthetic modifier the human may have let go of meanwhile would leave it stuck, which is worse than
+the human having to press it again. Modifiers and buttons we press ourselves are always released.
 
 type_text pastes through the clipboard (PRIMARY in xterm/urxvt), so newlines arrive as pasted
 text: most apps insert a line break. In a terminal (TERMINALS/LEGACY_TERMINALS) a pasted "\n" would
@@ -15,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -24,12 +31,16 @@ from .. import desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..keys import NAMED, PUNCT_NAMES, split
+from . import xlib
 from .base import Backend, BackendError, terminal_line
 
 TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
              "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
 LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")  # no ctrl+shift+v: paste PRIMARY with shift+Insert
 X_KEYS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "super"}
+BUTTONS = {"left": 1, "middle": 2, "right": 3}
+SCROLL = {"up": 4, "down": 5, "left": 6, "right": 7}
+CLICK_DELAY, SCROLL_DELAY, KEY_GAP = 0.08, 0.03, 0.012  # s between repeats / combos (xdotool: 80, 30 ms)
 
 
 def atspi_path() -> Path:
@@ -214,6 +225,17 @@ def class_and_title(props: dict[str, str]) -> tuple[str | None, str | None]:
     return (".".join(classes) if classes else None), (names[0] if names else None)
 
 
+_MON_KEYS = ("left", "top", "width", "height")
+
+
+def mon_dict(m) -> dict:
+    """One mss monitor as a plain dict: a dict in mss 10, possibly an object in mss 11 (never dict(m))."""
+    try:
+        return {k: int(m[k]) for k in _MON_KEYS}
+    except (TypeError, KeyError):
+        return {k: int(getattr(m, k)) for k in _MON_KEYS}
+
+
 class _XSSInfo(ctypes.Structure):
     _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
                 ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
@@ -246,7 +268,8 @@ class X11Backend(Backend):
     doctor_covers_screenshot = True
     doctor_covers_takeover = True  # doctor() reports the libXss idle detector
     cursor_is_real = True  # xdotool getmouselocation reads the real pointer
-    active_is_known = True  # _NET_ACTIVE_WINDOW via xdotool getactivewindow
+    active_is_known = True  # _NET_ACTIVE_WINDOW (Xlib, or xdotool getactivewindow)
+    _xl: xlib.XDisplay | None = None  # in-process Xlib/XTest; None: the xdotool/xprop path
 
     def __init__(self) -> None:
         x11_env()
@@ -254,30 +277,119 @@ class X11Backend(Backend):
         self._mss_cls = getattr(mss, "MSS", None) or mss.mss
         self._idle = _idle_reader()
         self._sys_py = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")
+        if os.environ.get("DESKTOP_X11_XDOTOOL") != "1":  # escape hatch: force the subprocess path
+            self._xl = xlib.open_display()
+
+    def _x(self) -> xlib.XDisplay | None:
+        """The Xlib connection while it works; None means use xdotool/xprop."""
+        xl = self._xl
+        return xl if xl is not None and xl.alive else None
+
+    def input_path(self) -> str:
+        return "XTest (libXtst, in process)" if self._x() else "xdotool (subprocess)"
 
     # ---------------- screen ----------------
+    # One mss instance per thread (mss is not thread-safe; opening one costs ~5 ms), recreated after
+    # an error or when the root window size (the monitor layout) changes.
+    def _local(self) -> threading.local:
+        tl = self.__dict__.get("_tls")
+        if tl is None:
+            tl = self.__dict__.setdefault("_tls", threading.local())
+        return tl
+
+    def _layout(self):
+        xl = self._x()
+        try:
+            return xl.root_size() if xl else None
+        except Exception:
+            return None
+
+    def _mss(self, renew: bool = False):
+        tl, key = self._local(), self._layout()
+        s = getattr(tl, "mss", None)
+        if s is not None and (renew or getattr(tl, "key", None) != key):
+            try:
+                s.close()
+            except Exception:
+                pass
+            s = None
+        if s is None:
+            s = tl.mss = self._mss_cls()
+            tl.key = key
+        return s
+
     def monitors(self) -> list[dict]:
-        with self._mss_cls() as s:
-            return [{k: m[k] for k in ("left", "top", "width", "height")} for m in s.monitors]
+        if self._layout() is None:  # no cheap way to see a layout change: read it fresh
+            with self._mss_cls() as s:
+                return [mon_dict(m) for m in s.monitors]
+        try:
+            return [mon_dict(m) for m in self._mss().monitors]
+        except Exception:
+            return [mon_dict(m) for m in self._mss(renew=True).monitors]
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
-        with self._mss_cls() as s:
-            raw = s.grab({"left": left, "top": top, "width": width, "height": height})
-            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        box = {"left": left, "top": top, "width": width, "height": height}
+        try:
+            raw = self._mss().grab(box)
+        except Exception:
+            raw = self._mss(renew=True).grab(box)
+        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
     def cursor(self) -> tuple[int, int]:
+        xl = self._x()
+        if xl:
+            pos = xl.pointer()
+            if pos:
+                return pos
         out = run("xdotool", "getmouselocation", "--shell")
         vals = dict(line.split("=", 1) for line in out.split() if "=" in line)
         return int(vals["X"]), int(vals["Y"])
 
     # ---------------- input ----------------
     def move(self, x: int, y: int) -> None:
+        xl = self._x()
+        if xl:
+            xl.motion(x, y)
+            return
         xdo("mousemove", str(x), str(y))
 
+    def _mod_keycodes(self, xl: xlib.XDisplay, mods) -> list[int] | None:
+        """Keycodes of our modifier names, None if the layout lacks one."""
+        out = []
+        for m in mods or []:
+            kc = xl.keycode(xlib.MOD_KEYSYMS.get(m, m))
+            if kc is None:
+                return None
+            out.append(kc[0])
+        return out
+
+    @staticmethod
+    def _repeat(xl: xlib.XDisplay, b: int, n: int, delay: float) -> None:
+        for i in range(n):
+            if i:
+                time.sleep(delay)
+            xl.button(b, True)
+            xl.button(b, False)
+
     def click(self, x, y, button="left", clicks=1, modifiers=None) -> None:
-        b = {"left": "1", "middle": "2", "right": "3"}.get(button)
-        if b is None:
+        if button not in BUTTONS:
             raise BackendError("button: left, right or middle")
+        xl = self._x()
+        mods = self._mod_keycodes(xl, modifiers) if xl else None
+        if xl and mods is not None:
+            pressed: list[int] = []
+            try:
+                for kc in mods:
+                    pressed.append(kc)
+                    xl.key(kc, True)
+                xl.motion(x, y)
+                self._repeat(xl, BUTTONS[button], max(1, min(clicks, 3)), CLICK_DELAY)
+            finally:
+                for kc in reversed(pressed):
+                    xl.key(kc, False)
+                xl.sync()
+            return
+        b = str(BUTTONS[button])
         pressed = []
         try:
             for m in modifiers or []:
@@ -290,13 +402,24 @@ class X11Backend(Backend):
                 subprocess.run(["xdotool", "keyup", m], capture_output=True, timeout=5)
 
     def button(self, button: str, down: bool) -> None:
-        b = {"left": "1", "middle": "2", "right": "3"}[button]
-        xdo("mousedown" if down else "mouseup", b)
+        b = BUTTONS[button]
+        xl = self._x()
+        if xl:
+            xl.button(b, down)
+            xl.sync()
+            return
+        xdo("mousedown" if down else "mouseup", str(b))
 
     def scroll(self, x, y, direction, amount) -> None:
-        b = {"up": "4", "down": "5", "left": "6", "right": "7"}.get(direction)
-        if b is None:
+        if direction not in SCROLL:
             raise BackendError("direction: up, down, left or right")
+        xl = self._x()
+        if xl:
+            xl.motion(x, y)
+            self._repeat(xl, SCROLL[direction], max(1, min(amount, 30)), SCROLL_DELAY)
+            xl.sync()
+            return
+        b = str(SCROLL[direction])
         xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
 
     def keys(self, combos: list[str]) -> None:
@@ -306,7 +429,49 @@ class X11Backend(Backend):
                 if m not in X_KEYS:
                     raise BackendError(f"unknown modifier {m}")
             check_key(k)
-        xdo("key", "--clearmodifiers", "--delay", "60", *combos)
+        xl = self._x()
+        if xl is None:
+            xdo("key", "--clearmodifiers", "--delay", "60", *combos)
+            return
+        self._xtest_keys(xl, combos)
+
+    def _resolve(self, xl: xlib.XDisplay, combo: str) -> list[int] | None:
+        """Keycodes to press in order (modifiers first) for a validated combo, None when the
+        current layout cannot type it with plain keys (AltGr level, another group, exotic symbol)."""
+        mods, k = split(combo)
+        codes = self._mod_keycodes(xl, mods)
+        kc = xl.keycode(k)
+        if codes is None or kc is None:
+            return None
+        if kc[1]:  # the symbol sits on the Shift level of its key
+            shift = xl.keycode("Shift_L")
+            if shift is None:
+                return None
+            if shift[0] not in codes:
+                codes.append(shift[0])
+        return codes + [kc[0]]
+
+    def _xtest_keys(self, xl: xlib.XDisplay, combos: list[str]) -> None:
+        plan = [(c, self._resolve(xl, c)) for c in combos]
+        held = xl.pressed_keycodes() & xl.modifier_keycodes()
+        for kc in held:  # see the module docstring: released, not restored
+            xl.key(kc, False)
+        for i, (combo, codes) in enumerate(plan):
+            if i:
+                time.sleep(KEY_GAP)
+            if codes is None:
+                xl.sync()  # keep the order against the xdotool process
+                xdo("key", "--clearmodifiers", combo)
+                continue
+            pressed: list[int] = []
+            try:
+                for kc in codes:
+                    pressed.append(kc)  # first: a press that raised may still have reached the server
+                    xl.key(kc, True)
+            finally:
+                for kc in reversed(pressed):
+                    xl.key(kc, False)
+                xl.sync()
 
     # clipboard (xclip forks a daemon that owns the selection: never give it our pipes)
     @staticmethod
@@ -344,7 +509,15 @@ class X11Backend(Backend):
         if text:
             self._paste(text, cls, legacy)
         if press_return:
-            xdo("key", "--clearmodifiers", "Return")
+            self._combo("Return")
+
+    def _combo(self, combo: str) -> None:
+        """One key combo, modifiers cleared (paste shortcuts, Return)."""
+        xl = self._x()
+        if xl:
+            self._xtest_keys(xl, [combo])
+        else:
+            xdo("key", "--clearmodifiers", combo)
 
     def _paste(self, text: str, cls: str, legacy: bool) -> None:
         data = text.encode()
@@ -352,12 +525,13 @@ class X11Backend(Backend):
         saved = self._clip_get(sel)
         self._clip_set(data, selection=sel)
         if legacy:
-            xdo("key", "--clearmodifiers", "shift+Insert")
+            self._combo("shift+Insert")
         else:
-            xdo("key", "--clearmodifiers", "ctrl+shift+v" if any(t in cls for t in TERMINALS) else "ctrl+v")
+            self._combo("ctrl+shift+v" if any(t in cls for t in TERMINALS) else "ctrl+v")
         # Electron/Chromium fetch the selection asynchronously: restore only after they had time,
         # and only if the selection still holds our text (the user may have copied something since).
-        time.sleep(0.6)
+        # The server's paste_settle hook ends the wait early once the screen reacted (cap 0.6 s).
+        self.wait_after_paste(0.6)
         try:
             now = subprocess.run(["xclip", "-selection", sel, "-o"], capture_output=True,
                                  stdin=subprocess.DEVNULL, timeout=2).stdout
@@ -409,6 +583,42 @@ class X11Backend(Backend):
         return out
 
     def windows(self) -> list[dict]:
+        xl = self._x()
+        if xl:
+            try:
+                return self._windows_xlib(xl)
+            except Exception:
+                pass  # the subprocess path below reports the real problem, if any
+        return self._windows_subprocess()
+
+    @staticmethod
+    def _windows_xlib(xl: xlib.XDisplay) -> list[dict]:
+        """The same rows as _windows_subprocess, read from EWMH properties in process: no wmctrl
+        (which segfaults on some Tk windows), xprop or xwininfo. Windows that close meanwhile drop out."""
+        ids = xl.client_list()
+        if not ids:  # None: no EWMH window manager (yet), so no managed windows
+            return []
+        active = xl.active_window()
+        res = []
+        for w in ids:
+            if any("DESKTOP" in t or "DOCK" in t for t in xl.prop_atoms(w, "_NET_WM_WINDOW_TYPE")):
+                continue
+            geo = xl.geometry(w)  # absolute, like the `xwininfo -root -tree` line of the window
+            if geo is None:
+                continue
+            hint = xl.class_hint(w)
+            title = xl.prop_text(w, "_NET_WM_NAME")
+            if title is None:
+                title = xl.prop_text(w, "WM_NAME") or ""
+            pid = (xl.prop_ints(w, "_NET_WM_PID") or [0])[0]
+            desk = (xl.prop_ints(w, "_NET_WM_DESKTOP") or [0])[0]
+            desk = desk - 2**32 if desk >= 2**31 else desk  # 0xFFFFFFFF: on all desktops, -1 like wmctrl
+            res.append({"id": f"0x{w:08x}", "title": sanitize(title), "app": sanitize(".".join(hint) if hint else "N/A"),
+                        "pid": int(pid), "x": geo[0], "y": geo[1], "w": geo[2], "h": geo[3], "active": w == active,
+                        "hidden": "_NET_WM_STATE_HIDDEN" in xl.prop_atoms(w, "_NET_WM_STATE"), "desk": int(desk)})
+        return res
+
+    def _windows_subprocess(self) -> list[dict]:
         try:
             active = int(run("xdotool", "getactivewindow", check=False).strip() or 0)
         except (BackendError, ValueError):
@@ -484,6 +694,11 @@ class X11Backend(Backend):
         return rows
 
     def _active_class(self) -> str:
+        """WM_CLASS of the active window, lower-cased, as xprop prints it: '"name", "class"'."""
+        xl = self._x()
+        if xl:
+            hint = xl.class_hint(xl.active_window())
+            return ", ".join(f'"{v}"' for v in hint).lower() if hint else ""
         try:
             wid = run("xdotool", "getactivewindow").strip()
             return run("xprop", "-id", wid, "WM_CLASS", timeout=2).split("=", 1)[-1].strip().lower()
@@ -591,6 +806,17 @@ class X11Backend(Backend):
     # ---------------- misc ----------------
     def release_all(self) -> None:
         """Release mouse buttons 1-3 and every modifier; each step on its own, errors ignored."""
+        xl = self._x()
+        if xl:
+            try:
+                for b in (1, 2, 3):
+                    xl.button(b, False)  # the server drops releases of buttons/keys that are not down
+                for kc in xl.modifier_keycodes():
+                    xl.key(kc, False)
+                xl.sync()
+                return
+            except Exception:
+                pass
         for cmd in [("mouseup", b) for b in "123"] + [("keyup", k) for k in ("ctrl", "alt", "shift", "super")]:
             try:
                 subprocess.run(["xdotool", *cmd], capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
@@ -653,10 +879,12 @@ class X11Backend(Backend):
             rows.append(("screenshot", img.size == (32, 32), f"mss, test capture {img.width}x{img.height}"))
         except Exception as e:
             rows.append(("screenshot", False, f"mss cannot capture the screen: {e}"))
+        rows.append(("input path", True, self.input_path() + ("" if self._x() else
+                     ": libX11/libXtst missing, display not opened or DESKTOP_X11_XDOTOOL=1")))
         if probe_mouse:
-            rows.append(("mouse (xdotool)", *self._probe_mouse()))
+            rows.append(("mouse", *self._probe_mouse()))
         else:
-            rows.append(("mouse (xdotool)", None, "not checked: the check moves the pointer, set DESKTOP_DOCTOR_PROBE=1"))
+            rows.append(("mouse", None, "not checked: the check moves the pointer, set DESKTOP_DOCTOR_PROBE=1"))
         rows.append(("human detector (libXss)", self._idle is not None,
                      "works" if self._idle else "no libXss: the pause on human takeover will not work"))
         try:
