@@ -897,20 +897,31 @@ class WaylandBackend(Backend):
             plan = ([("text", line)] if line else []) + ([("return", "")] if enter else [])
         else:
             plan = text_plan(text)
+        self._paste_plan(plan, combo)
+
+    def _paste_plan(self, plan: list[tuple[str, str]], combo: str) -> None:
+        """Run a text_plan through the clipboard: each text chunk is copied and pasted with combo,
+        the other steps are keys. The previous clipboard comes back in `finally`, so the agent's
+        text never stays there, even when a paste or key press fails halfway."""
         sel = ["--primary"] if combo == "shift+Insert" else []
         saved = self._clip_get(sel) if any(k == "text" for k, _ in plan) else None
         data = None
-        for kind, chunk in plan:
-            if kind == "text":
-                data = chunk.encode()
-                self._clip_set(data, sel)
-                time.sleep(0.05)
-                self.keys([combo])
-                time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
-            else:
-                self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
-        if data is None:
-            return
+        try:
+            for kind, chunk in plan:
+                if kind == "text":
+                    data = chunk.encode()
+                    self._clip_set(data, sel)
+                    time.sleep(0.05)
+                    self.keys([combo])
+                    time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
+                else:
+                    self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
+        finally:
+            if data is not None:
+                self._clip_restore(data, saved, sel)
+
+    def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str]) -> None:
+        """Put the saved clipboard back if it still holds our text (else someone copied since). Never raises."""
         try:
             if self._run("wl-paste", "--no-newline", *sel, timeout=2, check=False) == data:
                 if saved:
@@ -925,7 +936,8 @@ class WaylandBackend(Backend):
             types = self._run("wl-paste", "--list-types", *sel, timeout=2, check=False).decode().split()
         except BackendError:
             return None
-        for t in ("image/png", "text/html", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain"):
+        # text before text/html: restoring HTML alone loses the plain text many apps paste
+        for t in ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html"):
             if t in types:
                 try:
                     return t, self._run("wl-paste", "--no-newline", "--type", t, *sel, timeout=3)
