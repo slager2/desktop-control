@@ -512,10 +512,11 @@ def change_note(r: S.Result | None) -> str:
     return note
 
 
-def after(look: bool, msg: str):
+def after(look: bool, msg: str, marks: bool = False):
     """Finish an action: forget stale element numbers, wait for the screen to settle (see
     settle.py, profile by the action kind given to before()), note no-op actions, optionally
-    show the screen from the last settle frame (no extra screenshot)."""
+    show the screen from the last settle frame (no extra screenshot). marks=True with look:
+    the picture carries fresh numbered marks and the reply their list, valid for ui_click."""
     _state["tree"] = None
     r = settle(settle_profile(_state["kind"] or "click"))
     img = r.frame if r is not None else None
@@ -535,6 +536,9 @@ def after(look: bool, msg: str):
         _state["last_pos"] = None
     if not look:
         return msg
+    if marks:
+        t, note = load_marks(view())
+        return [msg + note, render(marks=t["items"] if t else None, img=img)]
     return [msg, render(img=img)]
 
 
@@ -654,6 +658,44 @@ def tree_item(index: int) -> tuple[dict, dict]:
     return t["items"][index - 1], t["win"]
 
 
+def load_marks(v: dict) -> tuple[dict | None, str]:
+    """The numbered element list of screenshot(marks=True) for view v: the active window's
+    accessibility tree, OCR text boxes when there is no tree, plus OCR of the page of a
+    Chromium/Electron window without page accessibility. Sets _state["tree"] (valid for
+    ui_click). Returns (list or None, text to add to the reply)."""
+    info = ""
+    t = None
+    try:
+        t = load_tree("")
+    except BackendError as e:
+        info += f"\naccessibility tree: {e}"
+    if (t is None or not t["items"]) and OCR.available():
+        t = load_ocr()
+        info += "\nno accessibility tree, marks come from recognized text (OCR)"
+    elif t is not None and OCR.available():
+        region = chromium_content_region(t)
+        if region:
+            try:
+                vr = (v["left"], v["top"], v["w"], v["h"])
+                rx0, ry0 = max(region[0], vr[0]), max(region[1], vr[1])
+                rx1 = min(region[0] + region[2], vr[0] + vr[2])
+                ry1 = min(region[1] + region[3], vr[1] + vr[3])
+                room = MAX_MARKS - len(t["items"])
+                extra = []
+                if rx1 > rx0 and ry1 > ry0 and room > 0:
+                    extra, _ = ocr_items(region=(rx0, ry0, rx1 - rx0, ry1 - ry0), limit=room)
+            except BackendError:
+                extra = []
+            if extra:
+                t["items"] = t["items"] + extra
+                t["total"] += len(extra)
+                info += ("\nChromium/Electron without page accessibility: the tree has only the window frame, "
+                         "the page content is marked by OCR (green marks)")
+    if t:
+        info += "\n" + format_tree(t)
+    return t, info
+
+
 # ================= tools: looking =================
 
 @tool(READ)
@@ -684,36 +726,10 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     img = grab_view()
     items = None
     if marks:
-        t = None
-        try:
-            t = load_tree("")
-        except BackendError as e:
-            info += f"\naccessibility tree: {e}"
-        if (t is None or not t["items"]) and OCR.available():
-            t = load_ocr()
-            info += "\nno accessibility tree, marks come from recognized text (OCR)"
-        elif t is not None and OCR.available():
-            region = chromium_content_region(t)
-            if region:
-                try:
-                    vr = (v["left"], v["top"], v["w"], v["h"])
-                    rx0, ry0 = max(region[0], vr[0]), max(region[1], vr[1])
-                    rx1 = min(region[0] + region[2], vr[0] + vr[2])
-                    ry1 = min(region[1] + region[3], vr[1] + vr[3])
-                    room = MAX_MARKS - len(t["items"])
-                    extra = []
-                    if rx1 > rx0 and ry1 > ry0 and room > 0:
-                        extra, _ = ocr_items(region=(rx0, ry0, rx1 - rx0, ry1 - ry0), limit=room)
-                except BackendError:
-                    extra = []
-                if extra:
-                    t["items"] = t["items"] + extra
-                    t["total"] += len(extra)
-                    info += ("\nChromium/Electron without page accessibility: the tree has only the window frame, "
-                             "the page content is marked by OCR (green marks)")
+        t, note = load_marks(v)
+        info += note
         if t:
             items = t["items"]
-            info += "\n" + format_tree(t)
     try:
         info += f"\nactive window: \"{find_window('')['title']}\""
     except BackendError:
@@ -765,9 +781,11 @@ def cursor_position() -> str:
 # ================= tools: mouse =================
 
 @tool(ACT)
-def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False):
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False,
+          marks: bool = False):
     """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
-    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click."""
+    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click; with
+    marks=True too it is numbered like screenshot(marks=True), ready for ui_click."""
     check_xy((x, y))
     before()
     mods = [K.canon_key(m) for m in modifiers.replace("+", " ").split()]
@@ -776,7 +794,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
         raise BackendError(f"modifiers: ctrl, alt, shift, super (not {bad})")
     clicks = max(1, min(clicks, 3))
     backend().click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
-    return after(look, f"clicked {button}×{clicks} at {x},{y}")
+    return after(look, f"clicked {button}×{clicks} at {x},{y}", marks)
 
 
 @tool(ACT)
@@ -807,43 +825,45 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
 
 
 @tool(ACT)
-def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False):
-    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches."""
+def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False, marks: bool = False):
+    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches.
+    look=True returns a screenshot after; marks=True numbers it for ui_click."""
     check_xy((x, y))
     before("scroll")
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
     amount = max(1, min(amount, 30))
     backend().scroll(*real(x, y), direction, amount)
-    return after(look, f"scrolled {direction}×{amount} at {x},{y}")
+    return after(look, f"scrolled {direction}×{amount} at {x},{y}", marks)
 
 
 # ================= tools: keyboard =================
 
 @tool(ACT)
-def type_text(text: str, enter: bool = False, look: bool = False, window: str = ""):
+def type_text(text: str, enter: bool = False, look: bool = False, window: str = "", marks: bool = False):
     """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
     clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
     enter=True presses Enter after. window: id or part of title/app name; when given, that window
     is brought forward first and nothing is typed if it does not become active (empty = type into
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
-    it reads the value back."""
+    it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click."""
     before("type_text")
     input_target(window)
     backend().type_text(text)
     if enter:
         time.sleep(0.15)
         backend().keys(["Return"])
-    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""))
+    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""), marks)
 
 
 @tool(ACT)
-def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
+def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks: bool = False):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
     pgdn, cmd, win work. repeat (1-50) repeats the whole sequence. Unknown names raise an error.
     window: id or part of title/app name; when given, that window is brought forward first and no
-    key is pressed if it does not become active (empty = the focused window)."""
+    key is pressed if it does not become active (empty = the focused window). look=True returns a
+    screenshot after; marks=True numbers it for ui_click."""
     if not 1 <= repeat <= MAX_REPEAT:
         raise BackendError(f"repeat must be 1 to {MAX_REPEAT}, not {repeat}: nothing pressed")
     before("key")
@@ -853,7 +873,7 @@ def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
         raise BackendError(str(e))
     input_target(window)
     backend().keys(combos * repeat)
-    return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""))
+    return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""), marks)
 
 
 def input_target(window: str) -> None:
@@ -910,8 +930,9 @@ def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
 
 
 @tool(ACT)
-def focus_window(window: str, look: bool = False):
-    """Bring a window to the front (also un-minimizes). window: id or part of title/app name."""
+def focus_window(window: str, look: bool = False, marks: bool = False):
+    """Bring a window to the front (also un-minimizes). window: id or part of title/app name.
+    look=True returns a screenshot after; marks=True numbers it for ui_click."""
     before("focus_window")
     w = find_window(window)
     be = backend()
@@ -926,7 +947,7 @@ def focus_window(window: str, look: bool = False):
     mon = follow_window(w)
     if mon is not None:
         msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
-    return after(look, msg)
+    return after(look, msg, marks)
 
 
 def follow_window(w: dict) -> int | None:
@@ -974,11 +995,12 @@ def ui_find(query: str = "", role: str = "", window: str = "") -> str:
 
 
 @tool(ACT)
-def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = False):
+def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = False, marks: bool = False):
     """Activate element number `index` from the last ui_find / find_text / screenshot(marks=True):
     the element's own accessible action, or a mouse click at its center (always for OCR text).
     button: left|right|middle, clicks: 1-3. Anything but a single left click (e.g. a context menu
-    with button="right", or clicks=2 to open) is done with the mouse at the element's center."""
+    with button="right", or clicks=2 to open) is done with the mouse at the element's center.
+    look=True returns a screenshot after; marks=True numbers it for the next ui_click."""
     if button not in BUTTONS:
         raise BackendError("button: left, right or middle")
     clicks = max(1, min(clicks, 3))
@@ -991,21 +1013,21 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
         if it.get("w", 0) <= 0:
             raise BackendError("the element has no visible area to click with the mouse")
         backend().click(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2, button=button, clicks=clicks)
-        return after(look, f'clicked{how} on text "{it["name"]}"')
+        return after(look, f'clicked{how} on text "{it["name"]}"', marks)
     if how:
         box = mouse_box(w, it)
         backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2, button=button, clicks=clicks)
-        return after(look, f'clicked{how} on "{it["name"]}"')
+        return after(look, f'clicked{how} on "{it["name"]}"', marks)
     r = backend().a11y_act(w, it)
     if r.get("error") == "stale":
         raise BackendError("stale: the UI changed, call ui_find again")
     if r.get("error"):
         raise BackendError(r["error"])
     if r.get("ok"):
-        return after(look, f'"{it["name"]}": performed {r.get("action", "action")}')
+        return after(look, f'"{it["name"]}": performed {r.get("action", "action")}', marks)
     box = mouse_box(w, it, r if r.get("w", 0) > 0 else None)
     backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
-    return after(look, f'"{it["name"]}": mouse click')
+    return after(look, f'"{it["name"]}": mouse click', marks)
 
 
 def same_element(a: dict, b: dict) -> bool:
