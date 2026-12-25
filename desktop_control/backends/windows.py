@@ -425,7 +425,10 @@ class WindowsBackend(Backend):
 
     def _is_app_window(self, hwnd: int) -> bool:
         a = self.api
-        if not a.IsWindowVisible(hwnd) or a.GetWindow(hwnd, 4) or a.GetWindowTextLengthW(hwnd) <= 0:  # GW_OWNER
+        # Owned windows are kept: "Save As" and other dialogs are owned by their main window and must
+        # be listable and focusable. Owned palettes and popups are dropped by the tool-window and
+        # cloaked checks below (and most have no title).
+        if not a.IsWindowVisible(hwnd) or a.GetWindowTextLengthW(hwnd) <= 0:
             return False
         ex = a.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF  # GWL_EXSTYLE
         if ex & 0x80 and not ex & 0x40000:  # WS_EX_TOOLWINDOW without WS_EX_APPWINDOW

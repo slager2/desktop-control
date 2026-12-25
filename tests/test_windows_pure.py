@@ -191,3 +191,52 @@ def test_scroll_clamps_amount(monkeypatch):
 
 def test_doctor_covers_screenshot():
     assert w.WindowsBackend.doctor_covers_screenshot is True
+
+
+# ---------- window filter ----------
+
+class FakeWinApi:
+    """Just enough of _Api for _is_app_window: one window with configurable traits."""
+
+    def __init__(self, owner=0, exstyle=0, cloaked=0, cls="#32770", title_len=7):
+        self.owner, self.exstyle, self.cloaked_v, self.cls, self.title_len = owner, exstyle, cloaked, cls, title_len
+
+    def IsWindowVisible(self, h):
+        return 1
+
+    def GetWindow(self, h, cmd):
+        return self.owner if cmd == 4 else 0
+
+    def GetWindowTextLengthW(self, h):
+        return self.title_len
+
+    def GetWindowLongW(self, h, idx):
+        return self.exstyle
+
+    def DwmGetWindowAttribute(self, h, attr, ptr, size):
+        if attr == 14:
+            w.ctypes.cast(ptr, w.ctypes.POINTER(w.DWORD))[0] = self.cloaked_v
+            return 0
+        return 1
+
+    def GetClassNameW(self, h, buf, n):
+        buf.value = self.cls
+        return len(self.cls)
+
+
+def _backend_with(api):
+    b = object.__new__(w.WindowsBackend)
+    b.api = api
+    return b
+
+
+def test_owned_dialog_is_listed():
+    # "Save As" is owned by the editor window: it must be visible to list_windows/focus_window
+    assert _backend_with(FakeWinApi(owner=0x1234))._is_app_window(0x5678) is True
+
+
+def test_owned_tool_palette_and_cloaked_are_dropped():
+    assert _backend_with(FakeWinApi(owner=0x1234, exstyle=0x80))._is_app_window(1) is False  # WS_EX_TOOLWINDOW
+    assert _backend_with(FakeWinApi(cloaked=1))._is_app_window(1) is False
+    assert _backend_with(FakeWinApi(title_len=0))._is_app_window(1) is False
+    assert _backend_with(FakeWinApi(cls="Progman"))._is_app_window(1) is False
