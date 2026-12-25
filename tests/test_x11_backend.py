@@ -378,3 +378,23 @@ def test_pointer_moves_never_use_sync(monkeypatch):
     assert sent == [("mousemove", "10", "20"),
                     ("mousemove", "10", "20", "click", "--repeat", "1", "--delay", "80", "1"),
                     ("mousemove", "10", "20", "click", "--repeat", "3", "--delay", "30", "5")]
+
+
+# ---------------- clipboard: plain text before HTML ----------------
+
+@pytest.mark.parametrize("targets,want", [
+    ("TARGETS\ntext/html\nUTF8_STRING\nSTRING\n", "UTF8_STRING"),
+    ("TARGETS\ntext/html\nSTRING\n", "STRING"),
+    ("TARGETS\ntext/html\n", "text/html"),
+    ("TARGETS\ntext/html\nimage/png\nUTF8_STRING\n", "image/png"),
+])
+def test_clip_get_prefers_plain_text_over_html(monkeypatch, targets, want):
+    monkeypatch.setattr(x11, "run", lambda *cmd, **kw: targets)
+    asked = []
+
+    def fake_run(cmd, **kw):
+        asked.append(cmd[-1])
+        return types.SimpleNamespace(returncode=0, stdout=b"data")
+    monkeypatch.setattr(x11.subprocess, "run", fake_run)
+    assert X11Backend._clip_get() == (want, b"data")
+    assert asked == [want]

@@ -236,7 +236,9 @@ class X11Backend(Backend):
             targets = run("xclip", "-selection", selection, "-o", "-t", "TARGETS", timeout=2).split()
         except BackendError:
             return None
-        for t in ("image/png", "text/html", "UTF8_STRING", "STRING"):
+        # Plain text before HTML: an HTML-only restore would paste markup into plain-text fields
+        # (rich formatting of a copied fragment is lost on restore, plain text survives).
+        for t in ("image/png", "UTF8_STRING", "STRING", "text/html"):
             if t in targets:
                 try:
                     p = subprocess.run(["xclip", "-selection", selection, "-o", "-t", t], capture_output=True, timeout=3)
