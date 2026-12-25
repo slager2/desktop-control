@@ -113,6 +113,9 @@ def tk_entry():
             p.kill()
 
 
+# On macOS window titles are empty without the Screen Recording grant (CI runners never have it),
+# so _wait_window and focus_window cannot find the Tk window by title.
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS: window titles are empty without Screen Recording permission")
 def test_click_and_type_into_tk_entry(tk_entry):
     p, title, geo = tk_entry
     server.focus_window(title)
