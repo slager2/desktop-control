@@ -15,8 +15,10 @@ Window dicts: {"id": str, "title": str, "app": str, "pid": int, "x": int, "y": i
 "h": int, "active": bool, "hidden": bool, "desk": int}. "id" is the backend's own handle as text.
 
 Accessibility items: {"path": str, "role": str, "name": str, "states": [str], "x": int, "y": int,
-"w": int, "h": int, "value": str (optional)}. "path" is an opaque string the same backend can
-resolve again; roles use AT-SPI-like lowercase names where possible ("push button", "entry",
+"w": int, "h": int, "value": str (optional), "ref": str (optional)}. "path" is an opaque string
+the same backend can resolve again; "ref" is a stable identity of the element (AT-SPI object path,
+UIA RuntimeId...) that actions compare before acting, so a list that changed (a row deleted or
+inserted) yields {"error": "stale"} instead of acting on a neighbour; roles use AT-SPI-like lowercase names where possible ("push button", "entry",
 "link", "menu item", "check box", "radio button", "combo box", "list item", "page tab",
 "text", "password text").
 """
@@ -36,6 +38,12 @@ class Backend(ABC):
     doctor_covers_screenshot: bool = False
     """True when doctor() already reports a screenshot check: the server then skips its own
     screenshot probe in doctor() (which could otherwise trigger a slow or interactive capture)."""
+    # doctor() already reports whether human-takeover detection works (server adds no row of its own).
+    doctor_covers_takeover: bool = False
+    # cursor() returns the real pointer position (False: last position we moved to, a guess).
+    cursor_is_real: bool = True
+    # windows() reliably marks the active window (False: "active" may be stale or unknown).
+    active_is_known: bool = True
 
     # ---- screen ----
     @abstractmethod
@@ -107,11 +115,22 @@ class Backend(ABC):
         """Replace a field's text and read it back: {"ok", "value", "match"} or {"error": "stale"|"password"|text}."""
         raise BackendError(f"{self.name}: дерево доступности не поддерживается")
 
+    def a11y_focus(self, window: dict, item: dict) -> dict:
+        """Move keyboard focus to the element and confirm it: {"ok": True} only when the element
+        reports itself focused afterwards; {"ok": False, "error": text} otherwise; {"error": "stale"}
+        when the element is gone. Used before pressing Enter after a11y_set_text."""
+        raise BackendError(f"{self.name}: фокус элемента не поддерживается")
+
     def a11y_text(self, window: dict) -> str:
         """Visible text of the window in reading order (<= ~6000 chars)."""
         raise BackendError(f"{self.name}: дерево доступности не поддерживается")
 
     # ---- misc ----
+    def release_all(self) -> None:
+        """Release every mouse button and modifier this backend may hold (called on shutdown,
+        e.g. SIGTERM during a drag). Must never raise."""
+        return None
+
     def idle_ms(self) -> int | None:
         """Milliseconds since the last input from ANY source (synthetic input counts too), or None."""
         return None
