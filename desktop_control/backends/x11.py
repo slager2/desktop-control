@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -224,6 +225,17 @@ def class_and_title(props: dict[str, str]) -> tuple[str | None, str | None]:
     return (".".join(classes) if classes else None), (names[0] if names else None)
 
 
+_MON_KEYS = ("left", "top", "width", "height")
+
+
+def mon_dict(m) -> dict:
+    """One mss monitor as a plain dict: a dict in mss 10, possibly an object in mss 11 (never dict(m))."""
+    try:
+        return {k: int(m[k]) for k in _MON_KEYS}
+    except (TypeError, KeyError):
+        return {k: int(getattr(m, k)) for k in _MON_KEYS}
+
+
 class _XSSInfo(ctypes.Structure):
     _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
                 ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
@@ -277,14 +289,51 @@ class X11Backend(Backend):
         return "XTest (libXtst, in process)" if self._x() else "xdotool (subprocess)"
 
     # ---------------- screen ----------------
+    # One mss instance per thread (mss is not thread-safe; opening one costs ~5 ms), recreated after
+    # an error or when the root window size (the monitor layout) changes.
+    def _local(self) -> threading.local:
+        tl = self.__dict__.get("_tls")
+        if tl is None:
+            tl = self.__dict__.setdefault("_tls", threading.local())
+        return tl
+
+    def _layout(self):
+        xl = self._x()
+        try:
+            return xl.root_size() if xl else None
+        except Exception:
+            return None
+
+    def _mss(self, renew: bool = False):
+        tl, key = self._local(), self._layout()
+        s = getattr(tl, "mss", None)
+        if s is not None and (renew or getattr(tl, "key", None) != key):
+            try:
+                s.close()
+            except Exception:
+                pass
+            s = None
+        if s is None:
+            s = tl.mss = self._mss_cls()
+            tl.key = key
+        return s
+
     def monitors(self) -> list[dict]:
-        with self._mss_cls() as s:
-            return [{k: m[k] for k in ("left", "top", "width", "height")} for m in s.monitors]
+        if self._layout() is None:  # no cheap way to see a layout change: read it fresh
+            with self._mss_cls() as s:
+                return [mon_dict(m) for m in s.monitors]
+        try:
+            return [mon_dict(m) for m in self._mss().monitors]
+        except Exception:
+            return [mon_dict(m) for m in self._mss(renew=True).monitors]
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
-        with self._mss_cls() as s:
-            raw = s.grab({"left": left, "top": top, "width": width, "height": height})
-            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        box = {"left": left, "top": top, "width": width, "height": height}
+        try:
+            raw = self._mss().grab(box)
+        except Exception:
+            raw = self._mss(renew=True).grab(box)
+        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
     def cursor(self) -> tuple[int, int]:
         xl = self._x()
