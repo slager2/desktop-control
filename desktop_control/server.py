@@ -537,7 +537,7 @@ def after(look: bool, msg: str, marks: bool = False):
     if not look:
         return msg
     if marks:
-        t, note = load_marks(view())
+        t, note, _ = load_marks(view())
         return [msg + note, render(marks=t["items"] if t else None, img=img)]
     return [msg, render(img=img)]
 
@@ -658,15 +658,17 @@ def tree_item(index: int) -> tuple[dict, dict]:
     return t["items"][index - 1], t["win"]
 
 
-def load_marks(v: dict) -> tuple[dict | None, str]:
+def load_marks(v: dict) -> tuple[dict | None, str, dict | None]:
     """The numbered element list of screenshot(marks=True) for view v: the active window's
     accessibility tree, OCR text boxes when there is no tree, plus OCR of the page of a
     Chromium/Electron window without page accessibility. Sets _state["tree"] (valid for
-    ui_click). Returns (list or None, text to add to the reply)."""
+    ui_click). Returns (list or None, text to add to the reply, the active window if it was
+    looked up)."""
     info = ""
-    t = None
+    t = active = None
     try:
         t = load_tree("")
+        active = t["win"]
     except BackendError as e:
         info += f"\naccessibility tree: {e}"
     if (t is None or not t["items"]) and OCR.available():
@@ -693,7 +695,7 @@ def load_marks(v: dict) -> tuple[dict | None, str]:
                          "the page content is marked by OCR (green marks)")
     if t:
         info += "\n" + format_tree(t)
-    return t, info
+    return t, info, active
 
 
 # ================= tools: looking =================
@@ -724,14 +726,15 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         crop = crop_box(x0, y0, x1, y1, full)
         info += f"\ncrop ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), coordinates as on the full screenshot"
     img = grab_view()
-    items = None
+    items = active = None
     if marks:
-        t, note = load_marks(v)
+        t, note, active = load_marks(v)
         info += note
         if t:
             items = t["items"]
     try:
-        info += f"\nactive window: \"{find_window('')['title']}\""
+        active = active or find_window("")  # marks already looked it up: no second window list
+        info += f"\nactive window: \"{active['title']}\""
     except BackendError:
         pass
     return [info, render(grid, items, img, crop)]

@@ -37,3 +37,12 @@ def test_marks_schema_is_optional_bool():
         p = inspect.signature(getattr(server, name)).parameters["marks"]
         assert p.default is False and p.annotation in (bool, "bool")
 
+
+
+def test_screenshot_marks_reads_the_window_list_once(fake, monkeypatch):
+    n = []
+    real = fake.windows
+    monkeypatch.setattr(fake, "windows", lambda: n.append(1) or real())
+    out = server.screenshot(marks=True)
+    assert 'active window: "Mozilla Firefox"' in out[0]
+    assert len(n) == 1
