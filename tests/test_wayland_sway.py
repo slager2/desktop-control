@@ -103,3 +103,76 @@ def test_sway_cursor_set_is_relative_to_the_layout_origin(monkeypatch):
                     ("swaymsg", "seat", "-", "cursor", "set", "20", "50")]
     assert not any(a.startswith("-") and a != "-" for c in runs for a in c)  # swaymsg reads "-5" as an option
     assert b.cursor() == (-1900, -150)  # the backend still speaks absolute layout coordinates
+
+
+# ---------------- ctrl+click without ydotool: hold the modifier with a background wtype ----------------
+
+class Holder:
+    def __init__(self, log):
+        self.log, self.rc = log, None
+
+    def poll(self):
+        return self.rc
+
+    def terminate(self):
+        self.log.append("terminate")
+        self.rc = -15
+
+    def wait(self, timeout=None):
+        self.log.append("wait")
+        return self.rc
+
+    def kill(self):
+        self.log.append("kill")
+
+
+def test_sway_ctrl_click_holds_modifier_with_background_wtype(monkeypatch):
+    b, runs = sway(monkeypatch)
+    log = []
+
+    def popen(cmd, **k):
+        log.append(tuple(cmd))
+        assert "shell" not in k
+        return Holder(log)
+    monkeypatch.setattr(wl.subprocess, "Popen", popen)
+    monkeypatch.setattr(b, "_ydo_checked", lambda *a: pytest.fail("ydotool required for ctrl+click"))
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: (runs.append(cmd), log.append(cmd[4:6]))[0] and b"")
+    b.click(50, 60, modifiers=["ctrl", "shift"])
+    hold = next(e for e in log if e[:1] == ("wtype",))
+    assert hold[:5] == ("wtype", "-M", "ctrl", "-M", "shift") and "-s" in hold
+    assert hold[-4:] == ("-m", "shift", "-m", "ctrl")
+    assert ("press", "button1") in log and ("release", "button1") in log
+    assert log.index(("release", "button1")) < log.index("terminate")  # released only after the click
+
+
+def test_sway_wtype_holder_released_even_when_click_fails(monkeypatch):
+    b, runs = sway(monkeypatch)
+    log = []
+    monkeypatch.setattr(wl.subprocess, "Popen", lambda cmd, **k: Holder(log))
+
+    def run(*cmd, **k):
+        if "press" in cmd:
+            raise BackendError("swaymsg died")
+        return b""
+    monkeypatch.setattr(b, "_run", run)
+    with pytest.raises(BackendError):
+        b.click(5, 5, modifiers=["ctrl"])
+    assert "terminate" in log
+
+
+def test_sway_wtype_holder_that_dies_at_once_is_an_error(monkeypatch):
+    b, runs = sway(monkeypatch)
+    dead = Holder([])
+    dead.rc = 1
+    monkeypatch.setattr(wl.subprocess, "Popen", lambda cmd, **k: dead)
+    with pytest.raises(BackendError, match="wtype"):
+        b.click(5, 5, modifiers=["ctrl"])
+    assert not any("press" in c for c in runs)
+
+
+def test_release_all_stops_a_wtype_holder(monkeypatch):
+    b, runs = sway(monkeypatch)
+    log = []
+    b._wtype_holder = Holder(log)
+    b.release_all()
+    assert "terminate" in log and b._wtype_holder is None

@@ -453,6 +453,7 @@ class WaylandBackend(Backend):
             None if self.compositor == "kde" else False)
         self._ydo_legacy: bool | None = None
         self._dotool_proc: subprocess.Popen | None = None
+        self._wtype_holder: subprocess.Popen | None = None  # background wtype holding modifiers
         self._kwin_dbus: bool | None = None  # does org.kde.KWin.getWindowInfo answer?
         self._gnome_ext_ok: bool | None = None
         self._dotool_err: list[str] = []
@@ -818,11 +819,13 @@ class WaylandBackend(Backend):
             raise BackendError(f"неизвестные модификаторы: {bad}")
         self.move(x, y)
         time.sleep(0.03)
-        held = False
+        held = holder = None
         try:
-            if mods:
+            if mods and self._use_wtype_holder():
+                holder = self._wtype_hold(mods)
+            elif mods:
+                held = True  # before pressing: a half-done press is released too
                 self._hold(mods, True)
-                held = True
             n = max(1, min(clicks, 3))
             if self._has("dotool"):  # one write: dotool spaces clicks by 30 ms, a sure double click
                 self._dotool(*[f"click {button}"] * n)
@@ -839,11 +842,45 @@ class WaylandBackend(Backend):
                     idx = {"left": 0, "right": 1, "middle": 2}[button]
                     self._ydo_checked("click", hex(idx | 0xC0))
         finally:
+            if holder is not None:
+                self._wtype_release(holder)
             if held:
                 try:
                     self._hold(mods, False)
                 except BackendError:
                     pass
+
+    def _use_wtype_holder(self) -> bool:
+        """wlroots without dotool/ydotool: modifiers for a click come from a background wtype."""
+        return self._use_wtype() and not self._has("dotool") and not self._has("ydotool")
+
+    def _wtype_hold(self, mods: list[str]) -> subprocess.Popen:
+        """Hold modifiers with a background `wtype -M ... -s N -m ...` (verified on sway 1.9). Its
+        virtual keyboard keeps them down until we stop it; the trailing -m releases them anyway
+        if we never get to (the sleep is the upper bound)."""
+        names = [WTYPE_MODS[m] for m in mods]
+        cmd = ["wtype"] + [a for n in names for a in ("-M", n)] + ["-s", "20000"] + \
+              [a for n in reversed(names) for a in ("-m", n)]
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            raise BackendError(f"wtype не запустился: {e}")
+        time.sleep(0.15)  # let it press
+        if p.poll() is not None:
+            raise BackendError(f"wtype не удержал модификаторы (код {p.poll()}); ничего не нажато")
+        self._wtype_holder = p
+        return p
+
+    def _wtype_release(self, p) -> None:
+        try:
+            p.terminate()
+            p.wait(timeout=2)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        self._wtype_holder = None
 
     def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
         if direction not in ("up", "down", "left", "right"):
@@ -1216,6 +1253,8 @@ class WaylandBackend(Backend):
         Only through tools that could have pressed something: no dotool is started just for this."""
         mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
         steps = []
+        if self._wtype_holder is not None:
+            steps.append(lambda: self._wtype_release(self._wtype_holder))
         try:
             p = self._dotool_proc
             if self._has("dotool") and ((p is not None and p.poll() is None) or self._dotoold_pipe()):
