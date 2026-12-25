@@ -238,3 +238,13 @@ def test_explicit_monitor_overrides_remembered_one(fake):
     fake.pos = (100, 100)
     server.screenshot()
     assert server.view()["monitor"] == 1  # the remembered monitor was used up
+
+
+# ---------- 1.10 launch expires element numbers ----------
+
+def test_launch_expires_element_numbers(fake):
+    server.ui_find("Сохранить")
+    server.launch("gedit")
+    with pytest.raises(server.BackendError, match="устарели"):
+        server.ui_click(1)
+    assert not calls(fake, "a11y_act")

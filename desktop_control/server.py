@@ -775,6 +775,7 @@ def launch(app: str, accessibility: bool = True) -> str:
     Slack, Discord...) with web-content accessibility on, so ui_find sees their pages.
     An already running instance usually ignores the flag: restart that app for it."""
     guard()
+    _state["tree"] = None  # a new window may come up over the old one: old numbers point at nothing
     msg = backend().launch(app, accessibility)
     _state["t_act"] = time.monotonic()
     return msg + "; подожди 2-3 с и сделай screenshot"
