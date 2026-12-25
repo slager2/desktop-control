@@ -16,6 +16,7 @@ per-pixel loops.
 from __future__ import annotations
 
 import time
+import weakref
 from dataclasses import dataclass, replace
 from typing import Callable
 
@@ -71,11 +72,24 @@ class Result:
     frame: Image.Image | None  # the last full frame grabbed (reuse it for a picture)
 
 
+_last_small: tuple = (None, None)  # (weakref to the last full frame, its small copy)
+
+
 def small(img: Image.Image) -> Image.Image:
-    """A ~120x68 grayscale copy (box-averaged, so a small change still shows)."""
+    """A ~120x68 grayscale copy (box-averaged, so a small change still shows). The same frame
+    object twice in a row (a before-frame reused) is reduced once."""
+    global _last_small
+    ref, cached = _last_small
+    if ref is not None and ref() is img:
+        return cached
     fx, fy = max(1, img.width // SMALL_W), max(1, img.height // SMALL_H)
     r = img.reduce((fx, fy)) if (fx, fy) != (1, 1) else img
-    return r if r.mode == "L" else r.convert("L")
+    r = r if r.mode == "L" else r.convert("L")
+    try:
+        _last_small = (weakref.ref(img), r)
+    except TypeError:
+        pass
+    return r
 
 
 class _Diff:

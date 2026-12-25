@@ -10,8 +10,8 @@ from __future__ import annotations
 import asyncio
 import atexit
 import concurrent.futures
+import dataclasses
 import functools
-import hashlib
 import importlib.util
 import inspect
 import io
@@ -32,6 +32,7 @@ from PIL import ImageDraw, ImageFont
 
 from . import keys as K
 from . import ocr as OCR
+from . import settle as S
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
 
@@ -48,7 +49,8 @@ WATCH_SECONDS = 20  # a tool call this soon after the previous one continues the
 RESUME_IDLE_MS = 3000  # resume refuses while the human's last input is more recent than this
 TEXT_ROLES = {"entry", "text", "password text"}
 BUTTONS = ("left", "right", "middle")
-BATCH_SETTLE = 0.15  # settle time between steps inside batch
+BATCH_LOOK = S.Profile(0, 70, 400, skip_first=True)  # quiet wait before batch's final picture
+NOISE_GAP = 0.025  # seconds between the two before-frames (background-noise mask)
 MAX_BATCH = 50  # actions in one batch
 MAX_REPEAT = 50  # key(repeat=...)
 MAX_WAIT = 30.0  # wait(seconds=...)
@@ -75,7 +77,8 @@ mcp = FastMCP(
 _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
-_FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "thumb": None, "last_pos": None,
+_FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "last_pos": None,
+          "kind": None, "before": None, "noise": None, "frame": None,
           "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None,
           "released": False}
 _state: dict = dict(_FRESH)
@@ -160,6 +163,7 @@ def backend() -> Backend:
     global _backend
     if _backend is None:
         _backend = detect()
+        _backend.paste_settle = paste_settle
     return _backend
 
 
@@ -167,6 +171,8 @@ def set_backend(b: Backend | None) -> None:
     """Inject a backend (tests) and reset all cached state."""
     global _backend
     _backend = b
+    if b is not None:
+        b.paste_settle = paste_settle
     _state.clear()
     _state.update(_FRESH)
 
@@ -259,12 +265,6 @@ def grab_view() -> PILImage.Image:
     return grab(v["left"], v["top"], v["w"], v["h"])
 
 
-def thumb() -> bytes:
-    """Tiny fingerprint of the screen, to notice actions that changed nothing."""
-    img = grab_view().resize((96, 54)).convert("L")
-    return hashlib.md5(bytes(p // 8 for p in img.tobytes())).digest()
-
-
 def font(size: int):
     for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
               "C:/Windows/Fonts/arialbd.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
@@ -353,6 +353,8 @@ def render(grid: bool = False, marks: list[dict] | None = None, img: PILImage.Im
     img = img or grab_view()
     if v["k"] < 1:
         img = img.resize((round(img.width * v["k"]), round(img.height * v["k"])), PILImage.LANCZOS)
+    else:
+        img = img.copy()  # never draw on a frame the settle logic may still compare with
     if marks:
         draw_marks(img, marks)
     draw_cursor(img)
@@ -429,34 +431,99 @@ def guard_blind() -> bool:
         return False
 
 
-def before() -> None:
+# The settle loop's clock and sleep (tests swap in a fake clock).
+_settle_clock = time.monotonic
+_settle_sleep = time.sleep
+
+
+def settle_profile(kind: str) -> S.Profile:
+    """The settle profile of an action; inside batch shorter, except a window switch (the next
+    step must land in the new window)."""
+    p = S.PROFILES.get(kind, S.PROFILES["click"])
+    if _state["batch"] and kind != "focus_window":
+        p = S.in_batch(p, kind)
+    return p
+
+
+def before(kind: str = "click") -> None:
+    """Start of an action: check for a human takeover and take the before-frame(s) the settle
+    wait compares with. Outside batch two frames NOISE_GAP apart: cells that already change
+    between them (video, spinner, clock) are ignored afterwards. A batch click takes none (it
+    only waits for quiet afterwards)."""
     guard()
-    _state["thumb"] = None
-    if _state["batch"]:  # batch: no per-step fingerprint, one render at the end
+    _state["kind"], _state["before"], _state["noise"] = kind, None, None
+    if settle_profile(kind).skip_first:
         return
     try:
-        _state["thumb"] = thumb()
+        t0 = _settle_clock()
+        first = grab_view()
+        if not _state["batch"]:
+            _settle_sleep(max(0.0, NOISE_GAP - (_settle_clock() - t0)))
+            _state["noise"] = first
+            first = grab_view()
+        _state["before"] = _state["frame"] = first
     except Exception:
-        _state["thumb"] = None
+        _state["before"] = _state["noise"] = None
 
 
-def after(look: bool, msg: str, settle: float = 0.35, full_settle: bool = False):
-    """Finish an action: forget stale element numbers, note no-op actions, optionally show the screen.
-    Inside batch the settle is shortened to BATCH_SETTLE unless full_settle (e.g. a window switch,
-    where the next step must land in the new window)."""
+def settle(profile: S.Profile) -> S.Result | None:
+    """Wait for the screen to react and settle (see settle.py); None if no frame could be
+    grabbed (then a plain sleep of first_ms stood in)."""
+    try:
+        b = _state["before"]
+        if b is None:
+            if not profile.skip_first:
+                raise BackendError("no before-frame")
+            b = grab_view()
+        r = S.wait_for_settle(grab_view, b, profile, noise_frame=_state["noise"],
+                              clock=_settle_clock, sleep=_settle_sleep)
+    except Exception:
+        time.sleep(profile.first_ms / 1000)
+        return None
+    if r.frame is not None:
+        _state["frame"] = r.frame
+    return r
+
+
+def paste_settle(cap_s: float) -> None:
+    """Backend hook (Backend.paste_settle): return once the screen reacted to a paste and went
+    quiet, at most cap_s. Compares with the latest frame seen (the action's before-frame)."""
+    p = dataclasses.replace(S.PROFILES["type_text"], max_ms=max(1, round(cap_s * 1000)))
+    b = _state.get("frame")
+    if b is None:
+        b = grab_view()
+    r = S.wait_for_settle(grab_view, b, p, clock=_settle_clock, sleep=_settle_sleep)
+    if r.frame is not None:
+        _state["frame"] = r.frame
+
+
+def change_note(r: S.Result | None) -> str:
+    if r is None:
+        return ""
+    if not r.changed:
+        return " (screen did not change: check whether it worked)"
+    note = "" if r.settled else " (screen still changing: animation or loading)"
+    if r.bbox:
+        v = view()
+        bx0, by0, bx1, by1 = r.bbox
+        x0, y0 = to_shot(v, v["left"] + bx0, v["top"] + by0)
+        x1, y1 = to_shot(v, v["left"] + bx1, v["top"] + by1)
+        note += f", changed area ({x0},{y0})-({x1},{y1})"
+    return note
+
+
+def after(look: bool, msg: str):
+    """Finish an action: forget stale element numbers, wait for the screen to settle (see
+    settle.py, profile by the action kind given to before()), note no-op actions, optionally
+    show the screen from the last settle frame (no extra screenshot)."""
     _state["tree"] = None
-    img = None
+    r = settle(settle_profile(_state["kind"] or "click"))
+    img = r.frame if r is not None else None
     if _state["batch"]:
-        time.sleep(settle if full_settle else min(settle, BATCH_SETTLE))
         look = False
     else:
-        time.sleep(settle)
-        try:
-            img = grab_view()
-            if _state["thumb"] is not None and hashlib.md5(bytes(p // 8 for p in img.resize((96, 54)).convert("L").tobytes())).digest() == _state["thumb"]:
-                msg += " (screen did not change: check whether it worked)"
-        except Exception:
-            pass
+        msg += change_note(r)
+    _state["before"] = _state["noise"] = None
     if not _state["guard_noted"]:
         _state["guard_noted"] = True
         if guard_blind():
@@ -725,7 +792,7 @@ def move_mouse(x: int, y: int, look: bool = False):
 def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     """Drag with the left button held from (x0, y0) to (x1, y1)."""
     check_xy((x0, y0), (x1, y1))
-    before()
+    before("drag")
     a, b = real(x0, y0), real(x1, y1)
     be = backend()
     be.move(*a)
@@ -743,7 +810,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
 def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False):
     """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches."""
     check_xy((x, y))
-    before()
+    before("scroll")
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
     amount = max(1, min(amount, 30))
@@ -761,13 +828,13 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     is brought forward first and nothing is typed if it does not become active (empty = type into
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
     it reads the value back."""
-    before()
+    before("type_text")
     input_target(window)
     backend().type_text(text)
     if enter:
         time.sleep(0.15)
         backend().keys(["Return"])
-    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""), settle=0.1)
+    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""))
 
 
 @tool(ACT)
@@ -779,7 +846,7 @@ def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
     key is pressed if it does not become active (empty = the focused window)."""
     if not 1 <= repeat <= MAX_REPEAT:
         raise BackendError(f"repeat must be 1 to {MAX_REPEAT}, not {repeat}: nothing pressed")
-    before()
+    before("key")
     try:
         combos = K.parse(combo)
     except ValueError as e:
@@ -845,7 +912,7 @@ def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
 @tool(ACT)
 def focus_window(window: str, look: bool = False):
     """Bring a window to the front (also un-minimizes). window: id or part of title/app name."""
-    before()
+    before("focus_window")
     w = find_window(window)
     be = backend()
     be.focus(w)
@@ -859,7 +926,7 @@ def focus_window(window: str, look: bool = False):
     mon = follow_window(w)
     if mon is not None:
         msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
-    return after(look, msg, settle=0.4, full_settle=True)
+    return after(look, msg)
 
 
 def follow_window(w: dict) -> int | None:
@@ -915,7 +982,7 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
     if button not in BUTTONS:
         raise BackendError("button: left, right or middle")
     clicks = max(1, min(clicks, 3))
-    before()
+    before("ui_click")
     it, w = tree_item(index)
     if it["role"] == "password text":
         raise BackendError("password field: the human must fill it")
@@ -1175,9 +1242,10 @@ def batch(actions: list[dict], look: bool = True):
         # every action step already cleared _state["tree"], so the numbers expire here
         _state["batch"], _state["batch_tree"] = False, None
     text = "\n".join(log)
-    if look:
-        time.sleep(0.2)
-        return [text, render()]
+    if look:  # one picture once the screen is quiet (the last step waited at most 250 ms)
+        _state["before"] = _state["noise"] = None
+        r = settle(BATCH_LOOK)
+        return [text, render(img=r.frame if r is not None else None)]
     return text
 
 
