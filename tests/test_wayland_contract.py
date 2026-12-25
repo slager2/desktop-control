@@ -75,7 +75,10 @@ ITEM = {"path": "0/3/1", "role": "entry", "name": "Поиск", "ref": "/org/a11
 
 def helper(monkeypatch, b, reply):
     calls = []
-    monkeypatch.setattr(b, "_atspi", lambda w, *args: calls.append(args) or dict(reply))
+    def fake(w, *args, stdin=None):
+        calls.append(args + ((("stdin", stdin),) if stdin else ()))
+        return dict(reply)
+    monkeypatch.setattr(b, "_atspi", fake)
     return calls
 
 
@@ -109,7 +112,8 @@ def test_act_and_set_pass_ref_last(monkeypatch):
     b.a11y_act(WIN, ITEM)
     b.a11y_set_text(WIN, ITEM, "текст")
     assert calls == [("act", "0/3/1", "entry", "Поиск", "/org/a11y/atspi/accessible/77"),
-                     ("set", "0/3/1", "entry", "Поиск", "текст", "/org/a11y/atspi/accessible/77")]
+                     ("set", "0/3/1", "entry", "Поиск", "/org/a11y/atspi/accessible/77",
+                      ("stdin", {"text": "текст"}))]  # text on stdin, never argv (spec 4.5)
 
 
 def test_tree_keeps_ref_from_helper(monkeypatch):

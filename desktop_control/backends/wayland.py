@@ -1203,7 +1203,9 @@ class WaylandBackend(Backend):
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
 
     # ---------------- accessibility ----------------
-    def _atspi(self, w: dict, *args: str) -> dict:
+    def _atspi(self, w: dict, *args: str, stdin: dict | None = None) -> dict:
+        """Run the helper. stdin is always given (the helper may read a JSON request from it and
+        must never touch the MCP stream); secrets such as the text for `set` travel only there."""
         script = _atspi_path()
         if not script.exists():
             raise BackendError("не найден atspi.py")
@@ -1214,6 +1216,7 @@ class WaylandBackend(Backend):
             env["ATSPI_COORDS"] = "window"
         try:
             p = subprocess.run([SYS_PY, "-I", str(script), args[0], str(w.get("pid", 0)), w.get("title", ""), *args[1:]],
+                               input=json.dumps(stdin or {}, ensure_ascii=False).encode(),
                                capture_output=True, timeout=30, env=env)
         except subprocess.TimeoutExpired:
             raise BackendError("дерево доступности не ответило за 30 с (страница слишком большая?)")
@@ -1246,7 +1249,8 @@ class WaylandBackend(Backend):
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "set", item["path"], item["role"], item["name"], text, item.get("ref", ""))
+        return self._atspi(window, "set", item["path"], item["role"], item["name"], item.get("ref", ""),
+                           stdin={"text": text})
 
     def a11y_focus(self, window: dict, item: dict) -> dict:
         """Focus the element through the helper's "focus" mode (it compares path, role, name and
