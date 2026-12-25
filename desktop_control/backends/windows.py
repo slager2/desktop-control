@@ -840,6 +840,27 @@ class WindowsBackend(Backend):
             return {"ok": True, "value": got, "match": got == text}
         return self._run_uia(work, timeout=20)
 
+    def a11y_focus(self, window: dict, item: dict) -> dict:
+        """UIA SetFocus, then HasKeyboardFocus must read True (polled briefly: focus moves async)."""
+        def work():
+            self._uia()
+            el, _ = self._resolve(window, item)
+            if el is None:
+                return {"error": "stale"}
+            try:
+                el.SetFocus()
+            except Exception as e:
+                return {"ok": False, "error": f"UI Automation не смог поставить фокус: {e}"}
+            for _ in range(10):
+                try:
+                    if el.CurrentHasKeyboardFocus:
+                        return {"ok": True}
+                except Exception:
+                    pass
+                time.sleep(0.03)
+            return {"ok": False, "error": "фокус не подтвердился: элемент не сообщает HasKeyboardFocus после SetFocus"}
+        return self._run_uia(work, timeout=20)
+
     def a11y_text(self, window: dict) -> str:
         def work():
             out, seen, size = [], set(), [0]

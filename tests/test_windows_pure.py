@@ -410,3 +410,47 @@ def test_release_all_survives_any_exception():
     b._key = lambda vk, up: vk
     b._mouse = lambda flags, *a, **k: flags
     b.release_all()
+
+
+# ---------- a11y_focus ----------
+
+class FakeEl:
+    def __init__(self, takes_focus=True, raises=False):
+        self.takes_focus, self.raises, self.focus_calls = takes_focus, raises, 0
+        self.CurrentHasKeyboardFocus = False
+
+    def SetFocus(self):
+        self.focus_calls += 1
+        if self.raises:
+            raise OSError("E_FAIL")
+        if self.takes_focus:
+            self.CurrentHasKeyboardFocus = True
+
+
+def _focus_backend(monkeypatch, el):
+    b = object.__new__(w.WindowsBackend)
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b._run_uia = lambda fn, timeout=30: fn()
+    b._uia = lambda: (None, None, None)
+    b._resolve = lambda window, item: (el, {"role": "entry", "name": "q"}) if el else (None, None)
+    return b
+
+
+def test_a11y_focus_ok_only_when_confirmed(monkeypatch):
+    el = FakeEl()
+    assert _focus_backend(monkeypatch, el).a11y_focus({}, {"path": "1"}) == {"ok": True}
+    assert el.focus_calls == 1
+
+
+def test_a11y_focus_not_confirmed_is_failure(monkeypatch):
+    r = _focus_backend(monkeypatch, FakeEl(takes_focus=False)).a11y_focus({}, {"path": "1"})
+    assert r["ok"] is False and r["error"]
+
+
+def test_a11y_focus_setfocus_error_is_failure(monkeypatch):
+    r = _focus_backend(monkeypatch, FakeEl(raises=True)).a11y_focus({}, {"path": "1"})
+    assert r["ok"] is False and "E_FAIL" in r["error"]
+
+
+def test_a11y_focus_stale(monkeypatch):
+    assert _focus_backend(monkeypatch, None).a11y_focus({}, {"path": "1"}) == {"error": "stale"}
