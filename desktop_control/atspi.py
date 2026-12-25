@@ -1,12 +1,14 @@
 # AT-SPI helper for desktop-control. Run with the system python (pyatspi):
-#   python3 -I atspi.py tree PID TITLE [QUERY [ROLE]]
-#   python3 -I atspi.py text PID TITLE [PATH]
-#   python3 -I atspi.py act  PID TITLE   < {"path", "role", "name", "ref"}
-#   python3 -I atspi.py set  PID TITLE   < {"path", "role", "name", "ref", "text"}
-#   python3 -I atspi.py focus PID TITLE  < {"path", "role", "name", "ref"}  (ok only when focus is confirmed)
+#   python3 -I atspi.py tree  PID TITLE [QUERY [ROLE]]
+#   python3 -I atspi.py text  PID TITLE [PATH]
+#   python3 -I atspi.py act   PID TITLE PATH ROLE NAME [REF]
+#   python3 -I atspi.py focus PID TITLE PATH ROLE NAME [REF]   (ok only when focus is confirmed)
+#   python3 -I atspi.py set   PID TITLE PATH ROLE NAME [REF]   < {"text": "..."}
 # "ref" (from tree items) is the element's D-Bus object path: a mismatch gives {"error": "stale"}.
-# act/set take the element (and the text) as JSON on stdin, so typed text never shows in `ps`;
-# the old argv form (act PID TITLE PATH ROLE NAME) still works for manual runs.
+# set reads its text ONLY from stdin JSON, so typed text never shows in `ps`; a TEXT in argv (the
+# old form PATH ROLE NAME TEXT [REF]) is refused with an error, never used. Alternatively the whole
+# request may come as stdin JSON {"path", "role", "name", "ref", "text"} with no item in argv.
+# stdin is read only for set or when argv has no item.
 # Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process;
 # ATSPI_CONTENT="x,y,w,h" is that geometry minus the CSD shadow (_GTK_FRAME_EXTENTS): the origin
 # added to WINDOW_COORDS for toolkits whose desktop coordinates are wrong (GTK 4).
@@ -34,6 +36,8 @@ SEARCH_BUDGET = 20000  # a search must see the whole tree (Telegram Desktop has 
 TEXT_LIMIT = 6000      # characters read_text returns
 # Per-window context, set in main(): GTK 4 hides nothing about hidden-text entries (see secret_role).
 CTX = {"gtk4": False, "rel": False, "origin": (0, 0)}
+# Env ATSPI_COORDS=window (read in main): report WINDOW_COORDS as is (Wayland has no global coordinates); tree
+# and act replies then carry "coords": "window".
 # Words that mark a secret field (GTK 4 heuristic). "PIN" only as a word: not "Spinning", "Shipping".
 SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|secret", re.IGNORECASE)
 STATES = [
@@ -357,16 +361,32 @@ def focus(node, wait=0.3):
         time.sleep(0.03)
 
 
-def request():
-    """The element (and text) to act on: JSON on stdin, or the old argv form PATH ROLE NAME [TEXT]."""
-    if len(sys.argv) > 4:
-        a = sys.argv[4:] + ["", "", ""]
-        return {"path": a[0], "role": a[1], "name": a[2], "text": sys.argv[7] if len(sys.argv) > 7 else None}
-    try:
-        req = json.loads(sys.stdin.read() or "{}")
-    except ValueError:
-        req = {}
-    return req if isinstance(req, dict) else {}
+ARGV_TEXT = "текст в argv отклонён (виден в ps): передай его JSON-ом на stdin {\"text\": ...}"
+
+
+def request(mode):
+    """The element (and text) to act on.
+    argv form:  PATH ROLE NAME [REF]; for set the text comes ONLY as stdin JSON {"text": ...}.
+    stdin form (no item in argv): JSON {"path", "role", "name", "ref", "text"}.
+    stdin is read only when needed (set, or no item in argv): a caller of act/focus with argv
+    need not give one. Returns {"error": ...} for a set that carries its text in argv."""
+    a = sys.argv[4:]
+    req = {}
+    if a:
+        if mode == "set" and (len(a) > 4 or (len(a) == 4 and a[3] and not a[3].startswith("/"))):
+            return {"error": ARGV_TEXT}  # old form PATH ROLE NAME TEXT [REF]: never use argv text
+        a = a + ["", "", "", ""]
+        req = {"path": a[0], "role": a[1], "name": a[2], "ref": a[3]}
+    if mode == "set" or not a:
+        try:
+            got = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            got = {}
+        if isinstance(got, dict):
+            req = {**got, **req} if req else got
+    if mode == "set" and not isinstance(req.get("text"), str):
+        return {"error": "нет текста: передай его JSON-ом на stdin {\"text\": ...}"}
+    return req
 
 
 def main():
@@ -376,9 +396,14 @@ def main():
         print(json.dumps({"error": "окно не найдено в AT-SPI"}))
         return
     CTX["gtk4"] = toolkit_is_gtk4(w)
-    CTX["rel"] = _window_relative(w)
-    c = _env_rect("ATSPI_CONTENT") or _env_rect("ATSPI_GEOM") or (0, 0, 0, 0)
-    CTX["origin"] = (c[0], c[1])
+    window_only = os.environ.get("ATSPI_COORDS") == "window"
+    if window_only:  # Wayland: no global coordinates; the caller maps window coordinates itself
+        CTX["rel"], CTX["origin"] = True, (0, 0)
+    else:
+        CTX["rel"] = _window_relative(w)
+        c = _env_rect("ATSPI_CONTENT") or _env_rect("ATSPI_GEOM") or (0, 0, 0, 0)
+        CTX["origin"] = (c[0], c[1])
+    tag = {"coords": "window"} if window_only else {}
     if mode == "tree":
         query, role = (sys.argv[4:] + ["", ""])[:2]
         out, count = [], [0, BUDGET]
@@ -390,9 +415,12 @@ def main():
             out = [x[2] for x in out[:LIMIT]]
         else:
             walk(w, [], out, count)
-        print(json.dumps({"window": sanitize(w.name), "items": out, "total": count[0]}, ensure_ascii=False))
+        print(json.dumps({"window": sanitize(w.name), "items": out, "total": count[0], **tag}, ensure_ascii=False))
         return
-    req = request() if mode != "text" or len(sys.argv) <= 4 else {"path": sys.argv[4]}
+    req = request(mode) if mode != "text" else ({"path": sys.argv[4]} if len(sys.argv) > 4 else request(mode))
+    if req.get("error"):
+        print(json.dumps({"error": req["error"]}, ensure_ascii=False))
+        return
     if mode == "text":
         out = []
         node = target(w, req) if req.get("role") else _resolve_or_none(w, req.get("path", ""))
@@ -417,7 +445,7 @@ def main():
         print(json.dumps(focus(node), ensure_ascii=False))
         return
     if mode == "set":
-        want = req.get("text") or ""
+        want = req["text"]
         try:
             ok = node.queryEditableText().setTextContents(want)
             t = node.queryText()
@@ -426,7 +454,7 @@ def main():
         except Exception as e:
             print(json.dumps({"error": f"поле не поддерживает ввод через AT-SPI: {e}"}, ensure_ascii=False))
         return
-    out = {"ok": False}
+    out = {"ok": False, **tag}
     if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses
         try:
             a = node.queryAction()

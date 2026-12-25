@@ -1,5 +1,5 @@
-"""The X11 backend passes the element and any text to atspi.py as JSON on stdin: text typed into a
-field must never show up in `ps` (argv is world-readable)."""
+"""The X11 backend passes the element in argv (PATH ROLE NAME REF) and any text as JSON on stdin:
+text typed into a field must never show up in `ps` (argv is world-readable)."""
 import json
 import sys
 import types
@@ -31,9 +31,8 @@ def test_set_text_keeps_text_out_of_argv(monkeypatch):
     assert len(helper) == 1
     cmd, kw = helper[0]
     assert all("секрет" not in str(a) for a in cmd)
-    req = json.loads(kw["input"])
-    assert req["text"] == "секрет-123 очень личное"
-    assert (req["path"], req["role"], req["name"], req["ref"]) == ("0.1", "entry", "Поле", ITEM["ref"])
+    assert json.loads(kw["input"]) == {"text": "секрет-123 очень личное"}
+    assert cmd[3:] == ["set", "42", "Форма", "0.1", "entry", "Поле", ITEM["ref"]]
 
 
 def test_helper_always_gets_stdin(monkeypatch):
@@ -50,7 +49,7 @@ def test_a11y_focus_goes_to_helper_focus_mode(monkeypatch):
     b, calls = capture(monkeypatch, reply=b'{"ok": true}')
     assert b.a11y_focus(WIN, ITEM) == {"ok": True}
     cmd, kw = [c for c in calls if "atspi.py" in " ".join(map(str, c[0]))][0]
-    assert cmd[3] == "focus" and json.loads(kw["input"])["ref"] == ITEM["ref"]
+    assert cmd[3:] == ["focus", "42", "Форма", "0.1", "entry", "Поле", ITEM["ref"]]
 
 
 def test_a11y_focus_refuses_password_field(monkeypatch):

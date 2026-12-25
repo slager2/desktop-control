@@ -485,8 +485,9 @@ class X11Backend(Backend):
 
     # ---------------- accessibility ----------------
     def _atspi(self, w: dict, *args: str, req: dict | None = None) -> dict:
-        """Run atspi.py. The element and any text go as JSON on stdin (never argv: `ps` shows argv),
-        and stdin is always given: inheriting ours would let the helper read the MCP stream."""
+        """Run atspi.py: argv MODE PID TITLE [PATH ROLE NAME REF]; text only as stdin JSON (never
+        argv: `ps` shows argv). stdin is always given: inheriting ours would let the helper read
+        the MCP stream."""
         left, right, top, bottom = self._frame_extents(w["id"]) if w.get("id") else (0, 0, 0, 0)
         env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}',
                    ATSPI_CONTENT=f'{w["x"] + left},{w["y"] + top},{w["w"] - left - right},{w["h"] - top - bottom}')
@@ -512,10 +513,8 @@ class X11Backend(Backend):
         return tuple(int(v) for v in vals) if len(vals) == 4 and all(v.isdigit() for v in vals) else (0, 0, 0, 0)
 
     @staticmethod
-    def _item_req(item: dict, **extra) -> dict:
-        req = {k: item.get(k, "") for k in ("path", "role", "name", "ref")}
-        req.update(extra)
-        return req
+    def _item_args(item: dict) -> tuple[str, ...]:
+        return tuple(str(item.get(k) or "") for k in ("path", "role", "name", "ref"))
 
     def a11y_tree(self, window, query="", role=""):
         r = self._atspi(window, "tree", query, role)
@@ -526,17 +525,17 @@ class X11Backend(Backend):
     def a11y_act(self, window, item):
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "act", req=self._item_req(item))
+        return self._atspi(window, "act", *self._item_args(item))
 
     def a11y_set_text(self, window, item, text):
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "set", req=self._item_req(item, text=text))
+        return self._atspi(window, "set", *self._item_args(item), req={"text": text})
 
     def a11y_focus(self, window, item):
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "focus", req=self._item_req(item))
+        return self._atspi(window, "focus", *self._item_args(item))
 
     def a11y_text(self, window):
         r = self._atspi(window, "text")

@@ -217,3 +217,24 @@ def test_testwin_hidden_fields_never_in_output(win, gtk):
     assert nameless and all(w.helper(m, req=req(nameless[0], text="x")) == {"error": "password"}
                             for m in ("set", "act", "focus", "text"))
     assert any("многострочный" in i.get("value", "") for i in items)  # multi-line text still readable
+
+
+# ---------------- through X11Backend (argv item + stdin text) ----------------
+
+def test_backend_set_act_focus_with_ref(win):
+    from desktop_control.backends.x11 import X11Backend
+    w = win("3", "rows", "dc-backend-rows")
+    b = X11Backend()
+    bw = next(x for x in b.windows() if x["title"] == "dc-backend-rows")
+    buttons = b.a11y_tree(bw, "Удалить", "push button")["items"]
+    assert b.a11y_act(bw, buttons[0])["ok"] is True
+    time.sleep(0.3)
+    assert b.a11y_act(bw, buttons[1]) == {"error": "stale"}
+    assert w.close() == ["deleted строка 1"]
+    f = win("3", "focus", "dc-backend-focus")
+    fw = next(x for x in b.windows() if x["title"] == "dc-backend-focus")
+    entry = next(i for i in b.a11y_tree(fw)["items"] if i["role"] in ("entry", "text"))
+    r = b.a11y_set_text(fw, entry, "привет мир")
+    assert r["ok"] is True and r["match"] is True
+    assert b.a11y_focus(fw, entry) == {"ok": True}
+    assert f.close() == []
