@@ -858,6 +858,18 @@ class WindowsBackend(Backend):
 
     # ================= misc =================
 
+    def release_all(self) -> None:
+        """Mouse up for every button and key up for every modifier (left and right variants), one
+        SendInput each so one refusal (UAC, secure desktop) does not keep the rest held. Never raises."""
+        makers = [lambda up=up: self._mouse(up) for _, up in BUTTON_FLAGS.values()]
+        makers += [lambda vk=vk: self._key(vk, True)  # shift/ctrl/alt (generic, left, right), win L+R
+                   for vk in (0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C)]
+        for make in makers:
+            try:
+                self._send([make()])
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
         if not self.api.GetLastInputInfo(ctypes.byref(info)):

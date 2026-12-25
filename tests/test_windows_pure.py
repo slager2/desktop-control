@@ -382,3 +382,31 @@ def test_newline_outside_terminal_is_still_shift_enter(monkeypatch):
     b, sent = _typing_backend(r"C:\Windows\notepad.exe")
     b.type_text("a\nb")
     assert list(w.NEWLINE_GROUP) == sent[2:6]
+
+
+# ---------- release_all ----------
+
+def test_release_all_releases_buttons_and_modifiers_and_never_raises():
+    b = object.__new__(w.WindowsBackend)
+    calls = []
+
+    def send(events):
+        calls.append(events[0])
+        if len(calls) == 1:
+            raise BackendError("UAC")  # the first failure must not stop the rest
+        return 1
+    b._send = send
+    b._key = lambda vk, up: ("key", vk, up)
+    b._mouse = lambda flags, *a, **k: ("mouse", flags)
+    b.release_all()
+    keys = {c[1] for c in calls if c[0] == "key"}
+    assert {0x10, 0x11, 0x12, 0x5B} <= keys and all(c[2] for c in calls if c[0] == "key")
+    assert {("mouse", w.BUTTON_FLAGS[x][1]) for x in ("left", "right", "middle")} <= set(calls)
+
+
+def test_release_all_survives_any_exception():
+    b = object.__new__(w.WindowsBackend)
+    b._send = lambda events: (_ for _ in ()).throw(OSError("boom"))
+    b._key = lambda vk, up: vk
+    b._mouse = lambda flags, *a, **k: flags
+    b.release_all()
