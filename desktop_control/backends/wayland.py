@@ -978,7 +978,9 @@ class WaylandBackend(Backend):
                     self._clip_set(data, sel)
                     time.sleep(0.05)
                     self.keys([combo])
-                    time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
+                    # Electron/Chromium read the clipboard asynchronously: wait until the screen
+                    # reacted (server hook) or 0.6 s passed, before the clipboard changes again
+                    self.wait_after_paste(0.6)
                 else:
                     self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
         finally:
