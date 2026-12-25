@@ -600,7 +600,47 @@ class X11Backend(Backend):
     def idle_ms(self) -> int | None:
         return self._idle() if self._idle else None
 
-    def doctor(self):
+    def _a11y_enabled(self) -> tuple[bool | None, str]:
+        """org.a11y.Status IsEnabled on the session bus (the AT-SPI switch toolkits look at)."""
+        try:
+            p = subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+                                "--method", "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled"],
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
+        except FileNotFoundError:
+            return None, "нет gdbus: не проверено (sudo apt install libglib2.0-bin)"
+        except subprocess.TimeoutExpired:
+            return False, "шина доступности не ответила за 5 с"
+        out = (getattr(p, "stdout", b"") or b"").decode(errors="replace")
+        if p.returncode != 0:
+            return False, "нет шины доступности org.a11y.Bus: установи at-spi2-core и перезайди в сеанс"
+        if "true" in out:
+            return True, "включено"
+        return False, ("выключено: gsettings set org.gnome.desktop.interface toolkit-accessibility true, "
+                       "затем перезапусти приложения")
+
+    def _probe_mouse(self) -> tuple[bool, str]:
+        """Move the pointer 10 px and back, reading the position each time. Moves the real mouse."""
+        try:
+            x, y = self.cursor()
+            root = self.monitors()[0]
+            tx = x + 10 if x + 10 < root["left"] + root["width"] else x - 10
+            try:
+                self.move(tx, y)
+                time.sleep(0.1)
+                got = self.cursor()
+            finally:
+                self.move(x, y)
+            if got == (tx, y):
+                return True, "указатель сдвинулся на 10 px и вернулся"
+            return False, f"указатель не сдвинулся: ждали {(tx, y)}, получили {got}"
+        except Exception as e:
+            return False, f"проверка мыши не удалась: {e}"
+
+    def doctor(self, probe_mouse: bool | None = None):
+        """[(check, ok, detail)], ok True/False, or None when not verified. probe_mouse moves the real
+        pointer (10 px and back); by default only when env DESKTOP_DOCTOR_PROBE=1."""
+        if probe_mouse is None:
+            probe_mouse = os.environ.get("DESKTOP_DOCTOR_PROBE") == "1"
         rows = [("сеанс X11", bool(os.environ.get("DISPLAY")),
                  f'DISPLAY={os.environ.get("DISPLAY")}, XDG_SESSION_TYPE={os.environ.get("XDG_SESSION_TYPE")}')]
         for tool, pkg in (("xdotool", "xdotool"), ("xclip", "xclip"), ("wmctrl", "wmctrl"), ("xprop", "x11-utils"),
@@ -613,6 +653,10 @@ class X11Backend(Backend):
             rows.append(("снимок экрана", img.size == (32, 32), f"mss, проверен снимок {img.width}x{img.height}"))
         except Exception as e:
             rows.append(("снимок экрана", False, f"mss не снимает экран: {e}"))
+        if probe_mouse:
+            rows.append(("мышь (xdotool)", *self._probe_mouse()))
+        else:
+            rows.append(("мышь (xdotool)", None, "не проверено: проверка двигает указатель, включи DESKTOP_DOCTOR_PROBE=1"))
         rows.append(("детектор человека (libXss)", self._idle is not None,
                      "работает" if self._idle else "нет libXss: пауза при вмешательстве не сработает"))
         try:
@@ -620,4 +664,5 @@ class X11Backend(Backend):
             rows.append(("AT-SPI (pyatspi)", p.returncode == 0, self._sys_py if p.returncode == 0 else "sudo apt install python3-pyatspi"))
         except Exception as e:
             rows.append(("AT-SPI (pyatspi)", False, str(e)))
+        rows.append(("AT-SPI включено (org.a11y.Status IsEnabled)", *self._a11y_enabled()))
         return rows
