@@ -124,6 +124,20 @@ def real(x, y):
     return to_real(view(), x, y)
 
 
+def shot_size(v: dict) -> tuple[int, int]:
+    """Pixel size of the screenshot image for view v."""
+    return round(v["w"] * v["k"]), round(v["h"] * v["k"])
+
+
+def check_xy(*points: tuple[int, int]) -> None:
+    """Refuse screenshot coordinates outside the current screenshot frame (they would land on
+    another monitor or nowhere)."""
+    w, h = shot_size(view())
+    for x, y in points:
+        if not (0 <= x < w and 0 <= y < h):
+            raise BackendError(f"координаты {x},{y} вне снимка {w}x{h}: x от 0 до {w - 1}, y от 0 до {h - 1}")
+
+
 def shot(x, y):
     return to_shot(view(), x, y)
 
@@ -477,7 +491,7 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     screenshot (use zoom to read small text)."""
     _state["view"] = pick_view(monitor)
     v = view()
-    full = (round(v["w"] * v["k"]), round(v["h"] * v["k"]))
+    full = shot_size(v)
     info = (f'{backend().name}, монитор {v["monitor"]} из {len(backend().monitors()) - 1}, {v["w"]}x{v["h"]}, '
             f'снимок {full[0]}x{full[1]}')
     crop = None
@@ -571,6 +585,7 @@ def cursor_position() -> str:
 def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False):
     """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
     modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click."""
+    check_xy((x, y))
     before()
     mods = [K.canon_key(m) for m in modifiers.replace("+", " ").split()]
     bad = [m for m in mods if m not in K.MODIFIERS]
@@ -584,6 +599,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
 @mcp.tool(annotations=ACT)
 def move_mouse(x: int, y: int, look: bool = False):
     """Move the pointer to (x, y) without clicking, e.g. to open hover menus or tooltips."""
+    check_xy((x, y))
     before()
     backend().move(*real(x, y))
     return after(look, f"курсор в {x},{y}")
@@ -592,6 +608,7 @@ def move_mouse(x: int, y: int, look: bool = False):
 @mcp.tool(annotations=ACT)
 def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     """Drag with the left button held from (x0, y0) to (x1, y1)."""
+    check_xy((x0, y0), (x1, y1))
     before()
     a, b = real(x0, y0), real(x1, y1)
     be = backend()
@@ -609,6 +626,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
 @mcp.tool(annotations=ACT)
 def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False):
     """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches."""
+    check_xy((x, y))
     before()
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left или right")

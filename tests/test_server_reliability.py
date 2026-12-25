@@ -185,3 +185,22 @@ def test_input_without_window_does_not_refocus(fake):
     server.type_text("x")
     server.key("Return")
     assert not calls(fake, "focus")
+
+
+# ---------- 1.8 coordinates outside the screenshot are refused ----------
+
+@pytest.mark.parametrize("act", [
+    lambda: server.click(1366, 10), lambda: server.click(-1, 10), lambda: server.click(10, 768),
+    lambda: server.move_mouse(2000, 10), lambda: server.scroll(10, -5),
+    lambda: server.drag(10, 10, 1400, 10), lambda: server.drag(-3, 10, 100, 10),
+])
+def test_coordinates_outside_screenshot_raise(fake, act):
+    with pytest.raises(server.BackendError, match="1366x768"):
+        act()
+    assert not [c for c in fake.calls if c[0] in ("click", "move", "scroll", "button")]
+
+
+def test_coordinates_on_the_last_pixel_are_fine(fake):
+    server.click(1365, 767)
+    server.drag(0, 0, 1365, 767)
+    assert calls(fake, "click") and calls(fake, "button")
