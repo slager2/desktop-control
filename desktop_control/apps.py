@@ -59,9 +59,10 @@ def is_chromium_like(name_or_exec: str) -> bool:
         return False
     prog = desktop_program(argv) or argv[0]
     base = _EXT.sub("", re.split(r"[\\/]", prog)[-1].lower())
-    if base in CHROMIUM_LIKE or set(base.split(".")) & CHROMIUM_LIKE:
+    # teams_for_linux; only as a whole name: "obsidian_notes.md" is not Obsidian
+    if base.replace("_", "-") in CHROMIUM_LIKE or set(base.split(".")) & CHROMIUM_LIKE:
         return True
-    if set(base.split("-")) & PRODUCT_WORDS:
+    if set(re.split(r"[-\s]+", base)) & PRODUCT_WORDS or base in PHRASES:  # "Google Chrome.app"
         return True
     if prog != argv[0] or any(a.startswith("-") or "/" in a or "\\" in a for a in argv):
         return False  # a command line: only its program counts, not words in its arguments

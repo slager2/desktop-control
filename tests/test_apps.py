@@ -52,3 +52,9 @@ def test_short_common_words_are_exact_only():
 
 def test_none_safe():
     assert is_chromium_like(None) is False  # type: ignore[arg-type]
+
+
+def test_underscore_and_app_bundle_paths():
+    for s in ("teams_for_linux", "/snap/bin/teams_for_linux", "/Applications/Google Chrome.app"):
+        assert is_chromium_like(s), s
+    assert not is_chromium_like("/Applications/Photo Booth.app")
