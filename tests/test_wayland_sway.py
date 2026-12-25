@@ -176,3 +176,49 @@ def test_release_all_stops_a_wtype_holder(monkeypatch):
     b._wtype_holder = Holder(log)
     b.release_all()
     assert "terminate" in log and b._wtype_holder is None
+
+
+# ---------------- ui_click: AT-SPI window coords + the sway content origin ----------------
+
+TREE = {"type": "root", "nodes": [{"type": "output", "name": "DP-1", "nodes": [
+    {"type": "workspace", "name": "1", "num": 1, "nodes": [
+        {"type": "con", "id": 4, "pid": 40, "name": "gedit", "app_id": "org.gnome.gedit", "focused": True,
+         "rect": {"x": 100, "y": 50, "width": 800, "height": 600},
+         "window_rect": {"x": 2, "y": 28, "width": 796, "height": 570}}]}]}]}
+
+
+def test_sway_tree_records_the_content_origin():
+    w, = wl.parse_sway_tree(TREE)
+    assert (w["x"], w["y"], w["w"], w["h"]) == (100, 50, 800, 600)
+    assert (w["cx"], w["cy"]) == (102, 78)  # below the title bar, inside the border
+
+
+def test_sway_items_in_window_coords_get_the_content_origin(monkeypatch):
+    b, _ = sway(monkeypatch)
+    win, = wl.parse_sway_tree(TREE)
+    envs = []
+
+    class P:
+        returncode = 0
+        stderr = b""
+        stdout = (b'{"window": "gedit", "total": 1, "coords": "window", "items": '
+                  b'[{"path": "0/1", "role": "push button", "name": "Open", "states": [], '
+                  b'"x": 10, "y": 5, "w": 60, "h": 24, "ref": "/a/1"}]}')
+    monkeypatch.setattr(wl, "_atspi_path", lambda: type("X", (), {"exists": lambda self: True,
+                                                                     "__str__": lambda self: "atspi.py"})())
+    monkeypatch.setattr(wl.subprocess, "run", lambda cmd, **k: envs.append(k["env"]) or P())
+    item, = b.a11y_tree(win)["items"]
+    assert envs[0]["ATSPI_COORDS"] == "window"
+    assert (item["x"], item["y"]) == (112, 83)  # not 110,55: that lands on the title bar / neighbour
+
+
+def test_heuristic_window_relative_boxes_use_the_content_origin_too():
+    win, = wl.parse_sway_tree(TREE)
+    items = wl._fix_items([{"x": 10, "y": 5, "w": 60, "h": 24}, {"x": 300, "y": 400, "w": 5, "h": 5}], win)
+    assert (items[0]["x"], items[0]["y"]) == (112, 83)
+
+
+def test_helper_in_desktop_coords_is_left_alone():
+    win, = wl.parse_sway_tree(TREE)
+    items = wl._fix_items([{"x": 112, "y": 83, "w": 60, "h": 24}], win, coords="desktop")
+    assert (items[0]["x"], items[0]["y"]) == (112, 83)

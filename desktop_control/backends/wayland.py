@@ -38,6 +38,9 @@ Known limits:
   gdbus/qdbus6/qdbus, since KWin keeps a minimized window's geometry. Without that D-Bus call hidden
   is None (unknown). Untitled plasmashell windows (panels, desktop) are dropped.
 - AT-SPI extents on Wayland are often window-relative (GTK4, some Qt) or 0: see _fix_items().
+  On sway the helper is asked for WINDOW_COORDS (env ATSPI_COORDS=window; it answers "coords":
+  "window" when it honours that) and boxes are offset by the client surface origin (node rect +
+  window_rect), not the container rect: that was a title bar off and hit the neighbouring element.
 - GNOME without the Window Calls extension is the weakest path: windows come from AT-SPI frames,
   whose geometry is frequently 0,0, and focusing relies on AT-SPI grabFocus.
 """
@@ -292,11 +295,15 @@ def parse_sway_tree(tree: dict) -> list[dict]:
         if node.get("type") in ("con", "floating_con") and node.get("pid") and not node.get("nodes"):
             r = node.get("rect", {})
             app = node.get("app_id") or (node.get("window_properties") or {}).get("class") or ""
-            res.append({"id": str(node["id"]), "title": node.get("name") or "", "app": app, "pid": int(node["pid"]),
-                        "x": r.get("x", 0), "y": r.get("y", 0), "w": r.get("width", 0), "h": r.get("height", 0),
-                        "active": bool(node.get("focused")),
-                        "hidden": ws_name == "__i3_scratch" or node.get("visible") is False,
-                        "desk": -1 if ws_name == "__i3_scratch" else int(ws_num or 0)})
+            win = {"id": str(node["id"]), "title": node.get("name") or "", "app": app, "pid": int(node["pid"]),
+                   "x": r.get("x", 0), "y": r.get("y", 0), "w": r.get("width", 0), "h": r.get("height", 0),
+                   "active": bool(node.get("focused")),
+                   "hidden": ws_name == "__i3_scratch" or node.get("visible") is False,
+                   "desk": -1 if ws_name == "__i3_scratch" else int(ws_num or 0)}
+            wr = node.get("window_rect")
+            if wr:  # the client surface inside the container (past border and title bar)
+                win["cx"], win["cy"] = win["x"] + wr.get("x", 0), win["y"] + wr.get("y", 0)
+            res.append(win)
         for child in node.get("nodes", []) + node.get("floating_nodes", []):
             walk(child, ws_num, ws_name)
 
@@ -336,17 +343,23 @@ def window_relative(items: list[dict], win: dict) -> bool:
     return False
 
 
-def _fix_items(items: list[dict], win: dict) -> list[dict]:
-    """Make AT-SPI boxes absolute: drop all-zero geometry, add the window origin to relative boxes."""
+def _fix_items(items: list[dict], win: dict, coords: str = "") -> list[dict]:
+    """Make AT-SPI boxes absolute: drop all-zero geometry, add the window origin to relative boxes.
+
+    coords is what the helper says it returned: "window" (WINDOW_COORDS, asked for with env
+    ATSPI_COORDS=window) is always relative, "desktop" never; "" (an older helper) falls back to the
+    window_relative() heuristic. Relative boxes count from the client surface: the window's
+    content origin "cx","cy" when known (sway window_rect: past border and title bar), else x,y."""
     for i in items:
         if "x" in i and i.get("w", 0) <= 0 and i.get("h", 0) <= 0 and i["x"] == 0 and i["y"] == 0:
             for k in ("x", "y", "w", "h"):
                 i.pop(k, None)
-    if window_relative(items, win):
+    if coords == "window" or (coords != "desktop" and window_relative(items, win)):
+        ox, oy = win.get("cx", win["x"]), win.get("cy", win["y"])
         for i in items:
             if "x" in i:
-                i["x"] += win["x"]
-                i["y"] += win["y"]
+                i["x"] += ox
+                i["y"] += oy
     return items
 
 
@@ -1194,6 +1207,10 @@ class WaylandBackend(Backend):
         if not script.exists():
             raise BackendError("не найден atspi.py")
         env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
+        if self.compositor == "sway" and "cx" in w:
+            # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
+            # A helper that honours it answers with "coords": "window"; an older one ignores it.
+            env["ATSPI_COORDS"] = "window"
         try:
             p = subprocess.run([SYS_PY, "-I", str(script), args[0], str(w.get("pid", 0)), w.get("title", ""), *args[1:]],
                                capture_output=True, timeout=30, env=env)
@@ -1210,14 +1227,15 @@ class WaylandBackend(Backend):
         r = self._atspi(window, "tree", query, role)
         if r.get("error"):
             raise BackendError(r["error"] + " (приложение без AT-SPI: работай по screenshot)")
-        return {"window": r.get("window", ""), "items": _fix_items(r.get("items", []), window), "total": r.get("total", 0)}
+        return {"window": r.get("window", ""), "items": _fix_items(r.get("items", []), window, r.get("coords", "")),
+                "total": r.get("total", 0)}
 
     def a11y_act(self, window: dict, item: dict) -> dict:
         if item.get("role") == "password text":
             return {"error": "password"}
         r = self._atspi(window, "act", item["path"], item["role"], item["name"], item.get("ref", ""))
         if not r.get("ok") and "x" in r:
-            r = _fix_items([r], window)[0]
+            r = _fix_items([r], window, r.pop("coords", ""))[0]
             r.setdefault("x", 0)
             r.setdefault("y", 0)
             r.setdefault("w", 0)
