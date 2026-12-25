@@ -39,6 +39,7 @@ FIRST_PIXEL_DELTA = 6  # phase 1 counts a pixel as changed above this |delta| (s
 MOVE_CELL_MEAN = 6  # phase 2: a cell is moving above this mean |delta| ...
 MOVE_CELL_SHARE = 26  # ... or when more than ~10% of its pixels changed (255 = all)
 NOISY_CELLS = 4  # phase 2 ignores up to this many moving cells (a caret spans 1-3)
+CARET_W = 2  # mask: a change this narrow (small-frame pixels) is a blinking caret, not noise
 NOISE_CELL_MEAN = 3  # mask: a cell that moved this much between the two before-frames
 
 _BIN = [0] * (PIXEL_DELTA + 1) + [255] * (255 - PIXEL_DELTA)
@@ -160,13 +161,22 @@ class _Diff:
                 if m > CELL_MEAN or s >= self.FIRST_SHARE]
 
 
+def _is_caret(d: _Diff, i: int) -> bool:
+    """Whether everything that changed in cell i and its neighbours is one thin vertical bar."""
+    x, y = (i % d.cw) * CELL, (i // d.cw) * CELL
+    box = d.d.crop((x - CELL, y - CELL, x + 2 * CELL, y + 2 * CELL)).point(_BIN_FIRST).getbbox()
+    return box is not None and box[2] - box[0] <= CARET_W and box[3] - box[1] > box[2] - box[0]
+
+
 def noise_mask(a: Image.Image, b: Image.Image) -> Image.Image | None:
     """Multiplier image (255 keep, 0 ignore) over cells that differ between two before-frames
-    (small frames); None when nothing moved."""
+    (small frames); None when nothing moved. A blinking text caret is left alone: masking it with its
+    neighbours would hide the letters typed there (phase 2 tolerates a caret anyway)."""
     if a.size != b.size:
         return None
     d = _Diff(a, b, None)
     bad = [i for i, (m, s) in enumerate(zip(d.mean, d.first_share)) if m > NOISE_CELL_MEAN or s >= d.FIRST_SHARE]
+    bad = [i for i in bad if not _is_caret(d, i)]
     if not bad:
         return None
     cells = Image.new("L", (d.cw, d.ch), 255)

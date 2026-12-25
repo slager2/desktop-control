@@ -210,3 +210,29 @@ def test_every_label_digit_step_is_noticed(size, x):
         return S.small(img)
     for i in range(10):
         assert S._Diff(label(f"count {i}"), label(f"count {i + 1}"), None).changed(), (size, x, i)
+
+
+def _desk(caret=False, text="", x=400, y=230):
+    img = Image.new("RGB", (1920, 1080), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    if caret:
+        d.line((x, y, x, y + 16), fill=(0, 0, 0))
+    for i, _ in enumerate(text):
+        d.rectangle((x + 2 + i * 9, y + 4, x + 7 + i * 9, y + 14), fill=(30, 30, 30))
+    return img
+
+
+@pytest.mark.parametrize("x", [400, 403, 415, 416])
+def test_a_blinking_caret_does_not_mask_the_letters_typed_next_to_it(x):
+    before, noise = _desk(True, x=x), _desk(False, x=x)
+    assert S.noise_mask(S.small(before), S.small(noise)) is None
+    clock = [0.0]
+    r = S.wait_for_settle(lambda: _desk(True, "ab", x=x), before, S.PROFILES["type_text"], noise_frame=noise,
+                          clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+    assert r.changed
+
+
+def test_a_spinner_is_still_masked():
+    a, b = _desk(), _desk()
+    ImageDraw.Draw(a).ellipse((400, 230, 430, 260), fill=(0, 0, 0))
+    assert S.noise_mask(S.small(a), S.small(b)) is not None
