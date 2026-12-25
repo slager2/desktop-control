@@ -1,5 +1,6 @@
 # Install desktop-control on Windows: Python venv, MCP registration in Claude Code, and the skill.
 #   powershell -ExecutionPolicy Bypass -File install.ps1
+Write-Host "desktop-control installer. If PowerShell refuses to run it, start it as: powershell -ExecutionPolicy Bypass -File install.ps1"
 Set-Location -LiteralPath $PSScriptRoot
 $Dir = $PSScriptRoot
 

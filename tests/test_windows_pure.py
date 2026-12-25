@@ -558,3 +558,11 @@ def test_mss_major_version_is_pinned():
     import re
     text = (pathlib.Path(__file__).parent.parent / "pyproject.toml").read_text()
     assert re.search(r'"mss>=9,\s*<11"', text)
+
+
+def test_install_ps1_prints_bypass_hint_first():
+    import pathlib
+    lines = (pathlib.Path(__file__).parent.parent / "install.ps1").read_text(encoding="utf-8").splitlines()
+    first_cmd = next(i for i, ln in enumerate(lines) if ln.strip() and not ln.lstrip().startswith("#"))
+    assert lines[first_cmd].startswith("Write-Host")
+    assert "powershell -ExecutionPolicy Bypass -File install.ps1" in lines[first_cmd]
