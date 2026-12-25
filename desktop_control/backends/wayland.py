@@ -4,7 +4,8 @@ Wayland has no universal API for screenshots, input or window lists, so every su
 a tool per compositor (detected from the environment) and doctor() reports each choice:
 
   screenshots  grim (wlroots) > spectacle (KDE) > org.gnome.Shell.Screenshot > XDG portal > gnome-screenshot
-  mouse        hyprctl movecursor / swaymsg seat cursor (exact) > ydotool (uinput, needs ydotoold)
+  mouse        hyprctl movecursor / swaymsg seat cursor (exact) > dotool (uinput, absolute device) >
+               ydotool (uinput, needs ydotoold; NOT on KDE, see below)
   keys, text   wtype (wlroots virtual keyboard, layout-aware, Unicode) > ydotool + wl-copy paste
   windows      swaymsg / hyprctl / kdotool / GNOME "Window Calls" extension > AT-SPI frames
 
@@ -18,8 +19,18 @@ Known limits:
   works only on Hyprland, and only for the mouse (the server compares hyprctl cursorpos with where
   we left the pointer); keyboard use is never noticed. On other compositors there is none.
 - Key codes for ydotool assume a US layout (wtype is layout-aware).
-- ydotool moves through a virtual relative mouse: pointer acceleration distorts it. Set a flat
-  acceleration profile for the "ydotoold virtual device" or prefer sway/Hyprland native moves.
+- ydotool moves through a virtual relative mouse: pointer acceleration distorts it, and
+  `ydotool mousemove --absolute` on KWin always lands at 0,0 with exit code 0 (the ydotoold device
+  has no EV_ABS: it jumps to the corner, then KWin drops the relative offset). So on KDE the mouse
+  is dotool only and there is no ydotool fallback: a blind click at 0,0 is worse than an error.
+- dotool: `mouseto X Y` takes fractions 0..1 of the whole virtual desktop (monitors()[0]); dotool
+  1.6 clamps an out-of-range value badly (y becomes 0), so dotool_mouseto() clamps first. Actions go
+  as stdin lines, never through a shell. When dotoold is reading its FIFO ($DOTOOL_PIPE or
+  /tmp/dotool-pipe) they are written through dotoolc; otherwise the backend keeps ONE dotool
+  process of its own alive and writes to its stdin. A fresh dotool needs time for the compositor to
+  register its virtual devices (DOTOOL_INIT_DELAY, env DESKTOP_DOTOOL_DELAY, default 0.5 s, paid
+  once), and a long-lived process also keeps a pressed button pressed between calls (drag): a
+  dotool per call would destroy its device, and with it the held button.
 - AT-SPI extents on Wayland are often window-relative (GTK4, some Qt) or 0: see _fix_items().
 - GNOME without the Window Calls extension is the weakest path: windows come from AT-SPI frames,
   whose geometry is frequently 0,0, and focusing relies on AT-SPI grabFocus.
@@ -31,8 +42,10 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -56,7 +69,14 @@ INSTALL = {  # package names: apt / dnf / pacman
     "wl-clipboard": "apt install wl-clipboard | dnf install wl-clipboard | pacman -S wl-clipboard",
     "kdotool": "cargo install kdotool (or AUR kdotool-git)",
     "pyatspi": "apt install python3-pyatspi | dnf install python3-pyatspi | pacman -S python-atspi",
+    "dotool": ("Arch: pacman -S dotool или из AUR (yay -S dotool); Debian/Ubuntu/Fedora: собери с "
+               "git.sr.ht/~geb/dotool. Затем доступ к /dev/uinput: sudo usermod -aG input $USER, "
+               "sudo modprobe uinput (навсегда: echo uinput | sudo tee /etc/modules-load.d/uinput.conf), "
+               "перезайди в сеанс. Для скорости: systemctl --user enable --now dotoold"),
 }
+# Seconds a fresh dotool needs before the compositor sees its virtual devices (events sent earlier
+# are lost). Paid once per backend: the dotool process is kept alive afterwards.
+DOTOOL_INIT_DELAY = float(os.environ.get("DESKTOP_DOTOOL_DELAY", "0.5"))
 
 # ---- Linux input event codes (linux/input-event-codes.h) ----
 EVDEV = {"Escape": 1, "BackSpace": 14, "Tab": 15, "Return": 28, "space": 57, "Caps_Lock": 58, "Print": 99,
@@ -157,6 +177,19 @@ def wtype_text_calls(text: str) -> list[list[str]]:
     if cur:
         calls.append(cur)
     return calls
+
+
+def dotool_pipe() -> str:
+    """The FIFO dotoold reads and dotoolc writes (same rule as both scripts)."""
+    return os.environ.get("DOTOOL_PIPE") or "/tmp/dotool-pipe"
+
+
+def dotool_mouseto(x: int, y: int, root: dict) -> str:
+    """Absolute pixel -> dotool `mouseto` with fractions of the whole virtual desktop (root =
+    monitors()[0]). Clamped here: dotool 1.6 turns an out-of-range y into 0."""
+    fx = min(1.0, max(0.0, (x - root["left"]) / max(1, root["width"])))
+    fy = min(1.0, max(0.0, (y - root["top"]) / max(1, root["height"])))
+    return f"mouseto {fx:.6f} {fy:.6f}"
 
 
 # ---- pure parsers (unit-testable on fabricated JSON) ----
@@ -382,6 +415,8 @@ class WaylandBackend(Backend):
         # server's "pointer moved away" takeover check must not trust it.
         self.cursor_is_real = self.compositor == "hyprland"
         self._ydo_legacy: bool | None = None
+        self._dotool_proc: subprocess.Popen | None = None
+        self._dotool_err: list[str] = []
 
     # ---------------- process helpers ----------------
     @staticmethod
@@ -569,6 +604,76 @@ class WaylandBackend(Backend):
         if p.returncode != 0 or "failed to" in err.lower() or "terminate called" in err:
             raise BackendError(f"ydotool: {err.strip()[-300:] or 'ошибка'} (нужен ydotoold и доступ к /dev/uinput)")
 
+    # ---------------- dotool ----------------
+    def _dotoold_pipe(self) -> str | None:
+        """dotoold's FIFO when it exists and we may write it (dotoolc itself checks for a reader)."""
+        p = dotool_pipe()
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None
+        return p if stat.S_ISFIFO(st.st_mode) and os.access(p, os.W_OK) and self._has("dotoolc") else None
+
+    def _no_dotool(self) -> BackendError:
+        return BackendError(f"мышь на {self.compositor} работает только через dotool, а его нет "
+                            f"(ydotool --absolute там уводит курсор в 0,0). Установи: {INSTALL['dotool']}")
+
+    def _dotool(self, *lines: str) -> None:
+        """Send dotool actions (one per line, via stdin, no shell): dotoold if it runs, else our own
+        long-lived dotool. dotool exits 0 even on bad input, so callers validate names first."""
+        if not self._has("dotool"):
+            raise self._no_dotool()
+        if any("\n" in ln or "\r" in ln for ln in lines):
+            raise BackendError("dotool: перевод строки внутри команды")
+        data = ("\n".join(lines) + "\n").encode()
+        if self._dotoold_pipe():
+            try:
+                self._run("dotoolc", stdin=data, timeout=5)
+                return
+            except BackendError:
+                pass  # the FIFO is left over but nobody reads it: use our own dotool
+        self._dotool_child(data)
+
+    @staticmethod
+    def _drain(stream, sink: list[str]) -> None:
+        try:
+            for raw in iter(stream.readline, b""):
+                sink.append(raw.decode(errors="replace").strip())
+        except (OSError, ValueError):
+            pass
+
+    def _dotool_child(self, data: bytes) -> None:
+        p = self._dotool_proc
+        if p is None or p.poll() is not None:
+            try:
+                p = subprocess.Popen(["dotool"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE)
+            except OSError as e:
+                raise BackendError(f"dotool не запустился: {e}")
+            self._dotool_proc, self._dotool_err = p, []
+            threading.Thread(target=self._drain, args=(p.stderr, self._dotool_err), daemon=True).start()
+            time.sleep(DOTOOL_INIT_DELAY)  # let the compositor register the new virtual devices
+            if p.poll() is not None:
+                self._dotool_proc = None
+                time.sleep(0.05)  # let the drain thread catch the last words
+                err = "; ".join(e for e in self._dotool_err if e) or f"код {p.poll()}"
+                raise BackendError(f"dotool завершился: {err[-300:]}. Нужен доступ к /dev/uinput: {INSTALL['dotool']}")
+        try:
+            p.stdin.write(data)
+            p.stdin.flush()
+        except (OSError, ValueError) as e:
+            self._dotool_proc = None
+            raise BackendError(f"dotool не принял команду ({e}): повтори, процесс будет перезапущен")
+        bad = [e for e in self._dotool_err if "WARNING" in e]
+        if bad:
+            del self._dotool_err[:]
+            raise BackendError("dotool: " + "; ".join(bad)[-300:])
+
+    def _mouse_via_dotool(self) -> bool:
+        """dotool moves the pointer everywhere except where the compositor has an exact native
+        command (Hyprland movecursor, sway seat cursor)."""
+        return self.compositor not in ("hyprland", "sway") and self._has("dotool")
+
     # ---------------- input ----------------
     def move(self, x: int, y: int) -> None:
         if self.compositor == "hyprland":
@@ -577,6 +682,10 @@ class WaylandBackend(Backend):
                 raise BackendError(f"hyprctl movecursor: {out[:200]}")
         elif self.compositor == "sway":
             self._run("swaymsg", "seat", "-", "cursor", "set", str(x), str(y), timeout=5)
+        elif self._mouse_via_dotool():
+            self._dotool(dotool_mouseto(x, y, self.monitors()[0]))
+        elif self.compositor == "kde":
+            raise self._no_dotool()
         elif self._ydo_is_legacy():
             self._ydo_checked("mousemove", str(x), str(y))  # 0.1.x mousemove is absolute (reset + relative)
         else:
