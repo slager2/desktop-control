@@ -1101,6 +1101,30 @@ class WaylandBackend(Backend):
         return r.get("text", "")
 
     # ---------------- misc ----------------
+    def release_all(self) -> None:
+        """Release every button and modifier we may hold (shutdown, SIGTERM mid-drag). Never raises.
+        Only through tools that could have pressed something: no dotool is started just for this."""
+        mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
+        steps = []
+        try:
+            p = self._dotool_proc
+            if self._has("dotool") and ((p is not None and p.poll() is None) or self._dotoold_pipe()):
+                steps.append(lambda: self._dotool("buttonup left", "buttonup right", "buttonup middle",
+                                                  "keyup " + " ".join(f"k:{c}" for c in mods)))
+            if self.compositor == "sway":
+                steps += [lambda n=n: self._run("swaymsg", "seat", "-", "cursor", "release", f"button{n}",
+                                                timeout=3, check=False) for n in (1, 2, 3)]
+            if self._has("ydotool") and not self._ydo_is_legacy():
+                steps += [lambda c=c: self._ydo_checked("click", c) for c in ("0x80", "0x81", "0x82")]
+                steps.append(lambda: self._ydo_checked("key", *[f"{c}:0" for c in mods]))
+        except Exception:
+            pass
+        for step in steps:
+            try:
+                step()
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         return None
 
