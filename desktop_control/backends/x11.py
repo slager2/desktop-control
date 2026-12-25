@@ -583,6 +583,42 @@ class X11Backend(Backend):
         return out
 
     def windows(self) -> list[dict]:
+        xl = self._x()
+        if xl:
+            try:
+                return self._windows_xlib(xl)
+            except Exception:
+                pass  # the subprocess path below reports the real problem, if any
+        return self._windows_subprocess()
+
+    @staticmethod
+    def _windows_xlib(xl: xlib.XDisplay) -> list[dict]:
+        """The same rows as _windows_subprocess, read from EWMH properties in process: no wmctrl
+        (which segfaults on some Tk windows), xprop or xwininfo. Windows that close meanwhile drop out."""
+        ids = xl.client_list()
+        if not ids:  # None: no EWMH window manager (yet), so no managed windows
+            return []
+        active = xl.active_window()
+        res = []
+        for w in ids:
+            if any("DESKTOP" in t or "DOCK" in t for t in xl.prop_atoms(w, "_NET_WM_WINDOW_TYPE")):
+                continue
+            geo = xl.geometry(w)  # absolute, like the `xwininfo -root -tree` line of the window
+            if geo is None:
+                continue
+            hint = xl.class_hint(w)
+            title = xl.prop_text(w, "_NET_WM_NAME")
+            if title is None:
+                title = xl.prop_text(w, "WM_NAME") or ""
+            pid = (xl.prop_ints(w, "_NET_WM_PID") or [0])[0]
+            desk = (xl.prop_ints(w, "_NET_WM_DESKTOP") or [0])[0]
+            desk = desk - 2**32 if desk >= 2**31 else desk  # 0xFFFFFFFF: on all desktops, -1 like wmctrl
+            res.append({"id": f"0x{w:08x}", "title": sanitize(title), "app": sanitize(".".join(hint) if hint else "N/A"),
+                        "pid": int(pid), "x": geo[0], "y": geo[1], "w": geo[2], "h": geo[3], "active": w == active,
+                        "hidden": "_NET_WM_STATE_HIDDEN" in xl.prop_atoms(w, "_NET_WM_STATE"), "desk": int(desk)})
+        return res
+
+    def _windows_subprocess(self) -> list[dict]:
         try:
             active = int(run("xdotool", "getactivewindow", check=False).strip() or 0)
         except (BackendError, ValueError):
