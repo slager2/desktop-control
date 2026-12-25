@@ -5,6 +5,7 @@ import pytest
 from test_wayland import make, no_real_processes  # noqa: F401  (autouse fixture)
 
 from desktop_control.backends import wayland as wl
+from desktop_control.backends.base import BackendError
 
 
 def sway(monkeypatch, tools=("wtype",)):
@@ -31,3 +32,20 @@ def test_wtype_text_call_ending_in_a_key_gets_voidsymbol(monkeypatch):
     monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)
     b.type_text("ab\n")
     assert runs == [("wtype", "--", "ab"), ("wtype", "-M", "shift", "-k", "Return", "-m", "shift", "-k", "VoidSymbol")]
+
+
+# ---------------- terminals: no Shift+Enter, one trailing newline = Return ----------------
+
+def test_wtype_in_terminal_sends_line_then_return(monkeypatch):
+    b, runs = sway(monkeypatch)
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: "ctrl+shift+v")  # foot is focused
+    b.type_text("echo ONE\n")
+    assert runs == [("wtype", "--", "echo ONE"), ("wtype", "-k", "Return", "-k", "VoidSymbol")]
+
+
+def test_wtype_in_terminal_refuses_multiline_before_typing(monkeypatch):
+    b, runs = sway(monkeypatch)
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: "ctrl+shift+v")
+    with pytest.raises(BackendError, match="перевод строки"):
+        b.type_text("ls\nrm -rf x")
+    assert runs == []

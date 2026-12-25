@@ -882,17 +882,12 @@ class WaylandBackend(Backend):
 
     def type_text(self, text: str) -> None:
         """Newline contract (as on Windows/macOS): "\n" is Shift+Enter, "\t" is Tab, "\r\n"/"\r" are
-        one "\n". The wl-copy paste path in a terminal instead allows only one trailing "\n", sent as
-        Return (a pasted newline would run the line). wtype cannot tell terminals apart: there
-        Shift+Enter usually runs the line too, so send commands line by line with key("Return")."""
+        one "\n". In a terminal (wtype and paste paths alike) only one trailing "\n" is allowed and
+        it is sent as Return: Shift+Enter prints garbage in foot, and a pasted newline runs the line."""
         if not text:
             return
-        if self._use_wtype():
-            for args in wtype_text_calls(text):
-                tail = [] if "--" in args else WTYPE_FLUSH  # a call that ends with a key press
-                self._run("wtype", *args, *tail, timeout=max(10, len(text) / 20))
-            return
-        if not (self._has("wl-copy") and self._has("wl-paste")):
+        wtype = self._use_wtype()
+        if not wtype and not (self._has("wl-copy") and self._has("wl-paste")):
             raise BackendError(f"для ввода текста нужен wl-clipboard ({INSTALL['wl-clipboard']}) или wtype")
         terminal = self.terminal_paste_combo()
         combo = terminal or "ctrl+v"
@@ -901,6 +896,13 @@ class WaylandBackend(Backend):
             plan = ([("text", line)] if line else []) + ([("return", "")] if enter else [])
         else:
             plan = text_plan(text)
+        if wtype:
+            calls = wtype_text_calls(text) if not terminal else (
+                ([["--", plan[0][1]]] if plan[0][0] == "text" else []) + ([["-k", "Return"]] if enter else []))
+            for args in calls:
+                tail = [] if "--" in args else WTYPE_FLUSH  # a call that ends with a key press
+                self._run("wtype", *args, *tail, timeout=max(10, len(text) / 20))
+            return
         self._paste_plan(plan, combo)
 
     def _paste_plan(self, plan: list[tuple[str, str]], combo: str) -> None:

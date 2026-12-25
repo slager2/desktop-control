@@ -340,6 +340,7 @@ def test_type_text_wtype_runs_each_call(monkeypatch):
     runs = []
     monkeypatch.setattr(b, "_has", lambda tool: tool == "wtype")
     monkeypatch.setattr(b, "_run", lambda *cmd, **k: runs.append(cmd) or b"")
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)  # not a terminal (asked since 5.1)
     b.type_text("one\ntwo")
     assert runs == [("wtype", "--", "one"), ("wtype", "-M", "shift", "-k", "Return", "-m", "shift", "--", "two")]
 
