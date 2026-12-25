@@ -158,10 +158,50 @@ def xprop_strings(val: str) -> list[str]:
     return res
 
 
+A11Y_ENV = {"ACCESSIBILITY_ENABLED": "1", "GNOME_ACCESSIBILITY": "1"}
+
+
 def spawn(*cmd: str) -> None:
-    """Start a GUI program fully detached: inherited pipes would make our calls hang."""
+    """Start a GUI program fully detached (inherited pipes would make our calls hang), without a
+    shell, with accessibility switched on in its environment (gtk-launch passes it through)."""
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+                     start_new_session=True, env={**os.environ, **A11Y_ENV})
+
+
+def _procs() -> list[tuple[str, str]]:
+    """(comm, argv[0]) of every process we can see."""
+    out = []
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            comm = (d / "comm").read_text().strip()
+            argv0 = (d / "cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
+        except OSError:
+            continue
+        out.append((comm, argv0))
+    return out
+
+
+_SUFFIX = re.compile(r"-(stable|beta|unstable|dev|browser|bin)$")
+
+
+def chromium_running(program: str, procs: list[tuple[str, str]]) -> bool:
+    """Is this Chromium-like program already running? Wrappers name the real binary differently
+    (google-chrome-stable -> chrome, brave-browser -> brave), so compare the stripped names."""
+    base = os.path.basename(program).lower()
+    names = {base}
+    while _SUFFIX.search(base):
+        base = _SUFFIX.sub("", base)
+        names.add(base)
+    if base.startswith("google-"):
+        names.add(base[len("google-"):])
+    names.discard("")
+    return any(comm.lower()[:15] in {n[:15] for n in names} or os.path.basename(a0).lower() in names
+               for comm, a0 in procs)
+
+
+RESTART_NOTE = (". Браузер уже был запущен: новое окно открылось в старом процессе, и флаг доступности"
+                " веб-страниц не применился. Чтобы страницы были видны через дерево доступности,"
+                " перезапусти браузер полностью: закрой все его окна и запусти снова.")
 
 
 _ATOMS = ("_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_CLASS", "_NET_WM_NAME", "WM_NAME")
@@ -472,15 +512,17 @@ class X11Backend(Backend):
             if argv and not (is_chromium_like(target) or is_chromium_like(desktop_entry.desktop_program(argv))):
                 argv = None
             if argv:
+                running = chromium_running(argv[0], _procs())
                 spawn(*argv, "--force-renderer-accessibility")
-                return f"запущено {target} с доступностью веб-страниц"
+                return f"запущено {target} с доступностью веб-страниц" + (RESTART_NOTE if running else "")
             spawn("gtk-launch", target)
             more = f" (ещё похожие: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
             return f"запущено {target}.desktop{more}"
         if shutil.which(app):
             extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
+            running = bool(extra) and chromium_running(app, _procs())
             spawn(app, *extra)
-            return f"запущена программа {app}"
+            return f"запущена программа {app}" + (RESTART_NOTE if running else "")
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
 
     # ---------------- accessibility ----------------
