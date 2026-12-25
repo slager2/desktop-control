@@ -213,6 +213,48 @@ def monitor_dict(m) -> dict:
         return {k: int(getattr(m, k)) for k in ("left", "top", "width", "height")}
 
 
+class MssCache:
+    """One mss instance per thread, kept between grabs (opening mss costs DCs and a monitor scan
+    every time). It is recreated when the monitor layout signature changes or a call raised; a
+    failed call is retried once on a fresh instance. The server runs every tool call on one
+    worker thread, so in practice there is one instance; another thread simply gets its own."""
+
+    def __init__(self, factory, signature):
+        self._factory, self._signature = factory, signature
+        self._tls = threading.local()
+
+    def _get(self):
+        sig = self._signature()
+        inst = getattr(self._tls, "inst", None)
+        if inst is not None and self._tls.sig != sig:
+            self.drop()
+            inst = None
+        if inst is None:
+            inst = self._tls.inst = self._factory()
+            self._tls.sig = sig
+        return inst
+
+    def drop(self) -> None:
+        inst, self._tls.inst = getattr(self._tls, "inst", None), None
+        close = getattr(inst, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+
+    def call(self, fn):
+        try:
+            return fn(self._get())
+        except Exception:
+            self.drop()
+        try:
+            return fn(self._get())
+        except Exception:
+            self.drop()
+            raise
+
+
 def is_terminal_exe(path: str) -> bool:
     """Full or bare executable path of the foreground window -> is it a terminal."""
     return path.replace("/", "\\").rsplit("\\", 1)[-1].casefold() in TERMINAL_EXES
@@ -310,16 +352,31 @@ class WindowsBackend(Backend):
 
     # ================= screen =================
 
+    def _screens(self) -> MssCache:
+        cache = self.__dict__.get("_mss_cache")
+        if cache is None:
+            def factory():
+                import mss
+                return (getattr(mss, "MSS", None) or mss.mss)()
+            cache = self.__dict__.setdefault("_mss_cache", MssCache(factory, self._screen_sig))
+        return cache
+
+    def _screen_sig(self):
+        """Virtual-desktop bounds and monitor count: a change means mss's cached monitors are stale."""
+        api = getattr(self, "api", None)
+        if api is None:
+            return None
+        g = api.GetSystemMetrics
+        return tuple(g(i) for i in (76, 77, 78, 79, 80))  # SM_[XY]VIRTUALSCREEN, SM_C[XY]VIRTUALSCREEN, SM_CMONITORS
+
     def monitors(self) -> list[dict]:
-        import mss
-        with (getattr(mss, "MSS", None) or mss.mss)() as s:
-            return [monitor_dict(m) for m in s.monitors]
+        return self._screens().call(lambda s: [monitor_dict(m) for m in s.monitors])
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
-        import mss
-        with (getattr(mss, "MSS", None) or mss.mss)() as s:
+        def shot(s):
             raw = s.grab({"left": left, "top": top, "width": width, "height": height})
             return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        return self._screens().call(shot)
 
     def cursor(self) -> tuple[int, int]:
         p = POINT()

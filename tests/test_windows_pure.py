@@ -566,3 +566,92 @@ def test_install_ps1_prints_bypass_hint_first():
     first_cmd = next(i for i, ln in enumerate(lines) if ln.strip() and not ln.lstrip().startswith("#"))
     assert lines[first_cmd].startswith("Write-Host")
     assert "powershell -ExecutionPolicy Bypass -File install.ps1" in lines[first_cmd]
+
+
+# ---------- persistent mss ----------
+
+class _Shot:
+    size = (2, 1)
+    bgra = bytes([1, 2, 3, 0, 4, 5, 6, 0])
+
+
+def counting_mss(monkeypatch, fail=0):
+    """A fake mss module whose instances count creations, closes and grabs."""
+    import sys
+    import types
+    log = {"made": 0, "closed": 0, "grabs": 0, "fail": fail}
+
+    class Inst:
+        def __init__(self, *a, **k):
+            log["made"] += 1
+            self.monitors = [dict(MON), dict(MON)]
+
+        def grab(self, region):
+            log["grabs"] += 1
+            if log["fail"]:
+                log["fail"] -= 1
+                raise RuntimeError("gdi gone")
+            return _Shot()
+
+        def close(self):
+            log["closed"] += 1
+    mod = types.ModuleType("mss")
+    mod.MSS = Inst
+    monkeypatch.setitem(sys.modules, "mss", mod)
+    return log
+
+
+def _win_backend(sig=None):
+    from types import SimpleNamespace
+    b = object.__new__(w.WindowsBackend)
+    box = {"sig": sig or [0, 0, 100, 100, 1]}
+    b.api = SimpleNamespace(GetSystemMetrics=lambda i: box["sig"][i - 76])
+    return b, box
+
+
+def test_grab_reuses_one_mss_per_thread(monkeypatch):
+    log = counting_mss(monkeypatch)
+    b, _ = _win_backend()
+    for _ in range(5):
+        img = b.grab(0, 0, 2, 1)
+    b.monitors()
+    assert img.getpixel((0, 0)) == (3, 2, 1)
+    assert log["made"] == 1 and log["grabs"] == 5 and log["closed"] == 0
+
+
+def test_each_thread_gets_its_own_mss(monkeypatch):
+    import threading
+    log = counting_mss(monkeypatch)
+    b, _ = _win_backend()
+    b.grab(0, 0, 2, 1)
+    t = threading.Thread(target=lambda: b.grab(0, 0, 2, 1))
+    t.start()
+    t.join()
+    b.grab(0, 0, 2, 1)
+    assert log["made"] == 2
+
+
+def test_mss_is_recreated_after_a_failed_grab(monkeypatch):
+    log = counting_mss(monkeypatch, fail=1)
+    b, _ = _win_backend()
+    assert b.grab(0, 0, 2, 1).size == (2, 1)  # one retry on a fresh instance
+    assert log["made"] == 2 and log["closed"] == 1
+
+
+def test_mss_error_is_raised_when_the_retry_fails_too(monkeypatch):
+    log = counting_mss(monkeypatch, fail=2)
+    b, _ = _win_backend()
+    with pytest.raises(RuntimeError):
+        b.grab(0, 0, 2, 1)
+    assert log["closed"] == 2
+    b.grab(0, 0, 2, 1)  # the next call starts clean
+    assert log["made"] == 3
+
+
+def test_mss_is_recreated_when_monitors_change(monkeypatch):
+    log = counting_mss(monkeypatch)
+    b, box = _win_backend()
+    b.grab(0, 0, 2, 1)
+    box["sig"] = [-1920, 0, 3840, 1080, 2]  # a second monitor was plugged in
+    b.monitors()
+    assert log["made"] == 2 and log["closed"] == 1
