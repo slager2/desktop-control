@@ -7,7 +7,9 @@
 # "ref" (from tree items) is the element's D-Bus object path: a mismatch gives {"error": "stale"}.
 # act/set take the element (and the text) as JSON on stdin, so typed text never shows in `ps`;
 # the old argv form (act PID TITLE PATH ROLE NAME) still works for manual runs.
-# Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process.
+# Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process;
+# ATSPI_CONTENT="x,y,w,h" is that geometry minus the CSD shadow (_GTK_FRAME_EXTENTS): the origin
+# added to WINDOW_COORDS for toolkits whose desktop coordinates are wrong (GTK 4).
 # Prints one JSON object on stdout.
 import json
 import os
@@ -31,7 +33,7 @@ BUDGET = 4000   # nodes visited; big web pages are slow over D-Bus
 SEARCH_BUDGET = 20000  # a search must see the whole tree (Telegram Desktop has thousands of nodes)
 TEXT_LIMIT = 6000      # characters read_text returns
 # Per-window context, set in main(): GTK 4 hides nothing about hidden-text entries (see secret_role).
-CTX = {"gtk4": False}
+CTX = {"gtk4": False, "rel": False, "origin": (0, 0)}
 # Words that mark a secret field (GTK 4 heuristic). "PIN" only as a word: not "Spinning", "Shipping".
 SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|secret", re.IGNORECASE)
 STATES = [
@@ -41,16 +43,72 @@ STATES = [
 ]
 
 
+def _env_rect(name):
+    try:
+        x, y, w, h = map(int, os.environ[name].split(","))
+        return x, y, w, h
+    except (KeyError, ValueError):
+        return None
+
+
+def _ext(node, coords):
+    e = node.queryComponent().getExtents(coords)
+    return e.x, e.y, e.width, e.height
+
+
+def _window_relative(w):
+    """GTK 4 gives DESKTOP_COORDS as (0,0,...): only WINDOW_COORDS are right. Detected by toolkit,
+    or when a frame's desktop extents equal its window extents while the window is not at (0,0)."""
+    if toolkit_is_gtk4(w):
+        return True
+    g = _env_rect("ATSPI_GEOM")
+    try:
+        d = _ext(w, pyatspi.DESKTOP_COORDS)
+        # a zero-size frame (Qt) says nothing about its coordinate system: keep desktop coordinates
+        return g is not None and (g[0], g[1]) != (0, 0) and d[2] > 0 and d[3] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS)
+    except Exception:
+        return False
+
+
 def _geom_score(w):
-    g = os.environ.get("ATSPI_GEOM")
-    if not g:
+    g = _env_rect("ATSPI_GEOM")
+    if g is None:
         return 0
     try:
-        x, y, ww, hh = map(int, g.split(","))
-        e = w.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-        return abs(e.x - x) + abs(e.y - y) + abs(e.width - ww) + abs(e.height - hh)
+        d = _ext(w, pyatspi.DESKTOP_COORDS)
+        if d[2] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS) and (g[0], g[1]) != (0, 0):  # window-relative: sizes
+            c = _env_rect("ATSPI_CONTENT") or g
+            return abs(d[2] - c[2]) + abs(d[3] - c[3])
+        x, y, ww, hh = g
+        return abs(d[0] - x) + abs(d[1] - y) + abs(d[2] - ww) + abs(d[3] - hh)
     except Exception:
         return 10**9
+
+
+def _gtk4_child_origin_fix(node, x, y, w, h):
+    """GTK 4.14 reports a button with its own size but at its (centered) label's origin: when the
+    first child starts exactly there and is smaller both ways, move back by half the difference."""
+    try:
+        if node.childCount < 1:
+            return x, y
+        cx, cy, cw, ch = _ext(node.getChildAtIndex(0), pyatspi.WINDOW_COORDS)
+    except Exception:
+        return x, y
+    if (cx, cy) == (x, y) and 0 < cw < w and 0 < ch < h:
+        return x - (w - cw) // 2, y - (h - ch) // 2
+    return x, y
+
+
+def extents(node):
+    """Element bounds in desktop pixels: DESKTOP_COORDS, or WINDOW_COORDS plus the content origin
+    (X window minus the CSD shadow, from the backend) for window-relative toolkits (GTK 4)."""
+    if CTX["rel"]:
+        x, y, w, h = _ext(node, pyatspi.WINDOW_COORDS)
+        if CTX["gtk4"]:
+            x, y = _gtk4_child_origin_fix(node, x, y, w, h)
+        ox, oy = CTX["origin"]
+        return x + ox, y + oy, w, h
+    return _ext(node, pyatspi.DESKTOP_COORDS)
 
 
 def frame(pid, title):
@@ -169,8 +227,8 @@ def walk(node, path, out, count, match=None):
         if not st.contains(pyatspi.STATE_SENSITIVE):
             item["states"].append("disabled")
         try:
-            e = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-            item.update(x=e.x, y=e.y, w=e.width, h=e.height)
+            x, y, ww, hh = extents(node)
+            item.update(x=x, y=y, w=ww, h=hh)
         except Exception:
             pass
         if role in TEXT_ROLES and not _hide_text(role, st):
@@ -318,6 +376,9 @@ def main():
         print(json.dumps({"error": "окно не найдено в AT-SPI"}))
         return
     CTX["gtk4"] = toolkit_is_gtk4(w)
+    CTX["rel"] = _window_relative(w)
+    c = _env_rect("ATSPI_CONTENT") or _env_rect("ATSPI_GEOM") or (0, 0, 0, 0)
+    CTX["origin"] = (c[0], c[1])
     if mode == "tree":
         query, role = (sys.argv[4:] + ["", ""])[:2]
         out, count = [], [0, BUDGET]
@@ -381,8 +442,8 @@ def main():
         except Exception:
             pass
     try:  # fresh position for the mouse fallback, the cached one may be stale
-        e = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-        out.update(x=e.x, y=e.y, w=e.width, h=e.height)
+        x, y, ww, hh = extents(node)
+        out.update(x=x, y=y, w=ww, h=hh)
     except Exception:
         pass
     print(json.dumps(out))

@@ -487,7 +487,9 @@ class X11Backend(Backend):
     def _atspi(self, w: dict, *args: str, req: dict | None = None) -> dict:
         """Run atspi.py. The element and any text go as JSON on stdin (never argv: `ps` shows argv),
         and stdin is always given: inheriting ours would let the helper read the MCP stream."""
-        env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
+        left, right, top, bottom = self._frame_extents(w["id"]) if w.get("id") else (0, 0, 0, 0)
+        env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}',
+                   ATSPI_CONTENT=f'{w["x"] + left},{w["y"] + top},{w["w"] - left - right},{w["h"] - top - bottom}')
         try:
             p = subprocess.run([self._sys_py, "-I", str(atspi_path()), args[0], str(w["pid"]), w["title"], *args[1:]],
                                input=json.dumps(req or {}, ensure_ascii=False).encode(),
@@ -498,6 +500,16 @@ class X11Backend(Backend):
             return json.loads(p.stdout.decode())
         except json.JSONDecodeError:
             raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'пустой ответ'}")
+
+    @staticmethod
+    def _frame_extents(wid: str) -> tuple[int, int, int, int]:
+        """_GTK_FRAME_EXTENTS (left, right, top, bottom): the CSD shadow inside the X window."""
+        try:
+            out = run("xprop", "-id", wid, "_GTK_FRAME_EXTENTS", timeout=2, check=False)
+        except BackendError:
+            return 0, 0, 0, 0
+        vals = [v.strip() for v in out.partition("=")[2].split(",")]
+        return tuple(int(v) for v in vals) if len(vals) == 4 and all(v.isdigit() for v in vals) else (0, 0, 0, 0)
 
     @staticmethod
     def _item_req(item: dict, **extra) -> dict:

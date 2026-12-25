@@ -7,9 +7,11 @@ GTK: 3 or 4. MODE:
             "Вставить" that inserts a new row at the top
   password  hidden fields: after a "Пароль:" label, named "API token", named "Ключ доступа";
             a GtkPasswordEntry (GTK 4); a plain "Город" entry; a multi-line text view
+Env DC_CSD=1: client-side decorations (a header bar; with a compositor also a shadow).
 Prints "ready" on stdout once the window is shown. Every action is logged on stdout
 ("deleted строка 2", "inserted строка 0") so a test can check what really happened.
 """
+import os
 import sys
 
 import gi
@@ -119,6 +121,8 @@ def main():
         def activate(a):
             w = Gtk.ApplicationWindow(application=a, title=TITLE)
             w.set_default_size(420, 260)
+            if os.environ.get("DC_CSD") == "1":  # client-side decorations: header bar, maybe a shadow
+                w.set_titlebar(Gtk.HeaderBar())
             build(w)
             w.present()
             GLib.timeout_add(300, lambda: log("ready") and False)
@@ -127,6 +131,9 @@ def main():
     else:
         w = Gtk.Window(title=TITLE)
         w.set_default_size(420, 260)
+        if os.environ.get("DC_CSD") == "1":
+            hb = Gtk.HeaderBar(title=TITLE, show_close_button=True)
+            w.set_titlebar(hb)
         w.connect("destroy", Gtk.main_quit)
         build(w)
         w.show_all()

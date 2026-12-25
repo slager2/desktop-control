@@ -57,3 +57,19 @@ def test_a11y_focus_refuses_password_field(monkeypatch):
     b, calls = capture(monkeypatch)
     assert b.a11y_focus(WIN, {**ITEM, "role": "password text"}) == {"error": "password"}
     assert calls == []
+
+
+def test_helper_gets_content_rect_without_csd_shadow(monkeypatch):
+    b, calls = capture(monkeypatch, reply=b'{"window": "w", "items": [], "total": 0}')
+    monkeypatch.setattr(X11Backend, "_frame_extents", staticmethod(lambda wid: (14, 14, 12, 17)))
+    b.a11y_tree({**WIN, "x": 473, "y": 136, "w": 448, "h": 345})
+    env = [kw["env"] for cmd, kw in calls if "atspi.py" in " ".join(map(str, cmd))][0]
+    assert env["ATSPI_GEOM"] == "473,136,448,345"
+    assert env["ATSPI_CONTENT"] == "487,148,420,316"
+
+
+def test_frame_extents_parsing(monkeypatch):
+    monkeypatch.setattr(x11, "run", lambda *c, **k: "_GTK_FRAME_EXTENTS(CARDINAL) = 26, 26, 23, 29\n")
+    assert X11Backend._frame_extents("0x1") == (26, 26, 23, 29)
+    monkeypatch.setattr(x11, "run", lambda *c, **k: "_GTK_FRAME_EXTENTS:  not found.\n")
+    assert X11Backend._frame_extents("0x1") == (0, 0, 0, 0)
