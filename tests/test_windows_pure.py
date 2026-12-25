@@ -240,3 +240,34 @@ def test_owned_tool_palette_and_cloaked_are_dropped():
     assert _backend_with(FakeWinApi(cloaked=1))._is_app_window(1) is False
     assert _backend_with(FakeWinApi(title_len=0))._is_app_window(1) is False
     assert _backend_with(FakeWinApi(cls="Progman"))._is_app_window(1) is False
+
+
+# ---------- launch: .cmd/.bat go through cmd.exe ----------
+
+def _launch_env(monkeypatch, path):
+    b = object.__new__(w.WindowsBackend)
+    started = []
+    monkeypatch.setattr(w.WindowsBackend, "_find_app", staticmethod(lambda n: (path, "PATH") if n == "code" else None))
+    monkeypatch.setattr(w.subprocess, "Popen", lambda args, **kw: started.append(args))
+    return b, started
+
+
+@pytest.mark.parametrize("arg", ["a&calc", "x|y", "<in", ">out", "a^b", "%PATH%"])
+def test_cmd_target_refuses_shell_metachars(monkeypatch, arg):
+    b, started = _launch_env(monkeypatch, r"C:\VS Code\bin\code.cmd")
+    with pytest.raises(BackendError, match="cmd"):
+        b.launch(f"code {arg}")
+    assert started == []
+
+
+def test_bat_target_with_plain_args_starts(monkeypatch):
+    b, started = _launch_env(monkeypatch, r"C:\tools\code.BAT")
+    b.launch("code --new-window C:\\work", accessibility=False)
+    assert started and started[0][1:] == ["--new-window", "C:\\work"]
+
+
+def test_exe_target_keeps_ampersand(monkeypatch):
+    # CreateProcess on an .exe does not parse "&": no need to refuse it
+    b, started = _launch_env(monkeypatch, r"C:\Program Files\App\code.exe")
+    b.launch("code a&b", accessibility=False)
+    assert started and started[0][1:] == ["a&b"]

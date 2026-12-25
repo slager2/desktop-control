@@ -82,6 +82,11 @@ EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x
 VK_SHIFT, VK_RETURN, VK_TAB = 0x10, 0x0D, 0x09
 BATCH = 64  # SendInput events per call: some apps drop input from huge bursts
 
+# CreateProcess runs .cmd/.bat through cmd.exe, which re-parses the whole command line: "&" there
+# starts a second command. list2cmdline does not quote these, so such arguments are refused.
+CMD_SCRIPT_EXT = (".cmd", ".bat")
+CMD_METACHARS = set("&|<>^%")
+
 SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 
 # ---- UI Automation ids ----
@@ -535,6 +540,11 @@ class WindowsBackend(Backend):
         if not found:
             raise BackendError(f"приложение «{app}» не найдено ни в App Paths, ни в PATH, ни в меню Пуск")
         path, how = found
+        if path.lower().endswith(CMD_SCRIPT_EXT):
+            bad = [a for a in args if CMD_METACHARS & set(a)]
+            if bad:
+                raise BackendError(f"{os.path.basename(path)} запускается через cmd.exe, а аргумент «{bad[0]}» содержит "
+                                   "& | < > ^ или %: cmd выполнил бы его как команду. Убери эти символы из аргументов")
         if accessibility and is_web_app(path):
             args.append("--force-renderer-accessibility")
         if path.lower().endswith(".lnk"):  # ShellExecute resolves the shortcut; no cmd.exe involved
