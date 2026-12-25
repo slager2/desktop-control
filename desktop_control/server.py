@@ -57,7 +57,7 @@ mcp = FastMCP(
 
 _backend: Backend | None = None
 _FRESH = {"t_act": None, "paused": False, "tree": None, "view": None, "thumb": None, "last_pos": None,
-          "batch": False, "batch_tree": None, "guard_noted": False}
+          "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None}
 _state: dict = dict(_FRESH)
 
 
@@ -486,9 +486,13 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     this image. grid=True overlays a labeled 100px grid. marks=True numbers the clickable elements
     of the active window (accessibility tree; falls back to OCR text boxes, drawn green, when the
     app exposes no tree) so you can ui_click(number). monitor: 0 = all screens, 1..n = one screen;
-    default = the screen with the cursor. x0,y0,x1,y1 (coordinates of the full screenshot) return
+    default = the screen of the window last brought forward by focus_window, else the screen with
+    the cursor. x0,y0,x1,y1 (coordinates of the full screenshot) return
     only that part, to save tokens when watching one area; coordinates stay those of the full
     screenshot (use zoom to read small text)."""
+    if monitor is None:
+        monitor = _state["next_monitor"]
+    _state["next_monitor"] = None
     _state["view"] = pick_view(monitor)
     v = view()
     full = shot_size(v)
@@ -740,13 +744,15 @@ def focus_window(window: str, look: bool = False):
                            "кликни по окну или попробуй ещё раз")
     mon = follow_window(w)
     if mon is not None:
-        msg += f", снимки теперь с монитора {mon}"
+        msg += f", окно на мониторе {mon}: следующий screenshot будет с монитора {mon} (до него координаты прежние)"
     return after(look, msg, settle=0.4, full_settle=True)
 
 
 def follow_window(w: dict) -> int | None:
-    """With several monitors, point the view at the monitor holding the window's center.
-    Returns the new monitor number if the view changed."""
+    """With several monitors, remember the monitor holding the window's center for the next
+    screenshot(). The current frame is NOT changed: coordinates the model holds stay those of the
+    last screenshot it saw. Returns that monitor if it differs from the current frame."""
+    _state["next_monitor"] = None
     try:
         ms = backend().monitors()
         if len(ms) <= 2 or (_state["view"] is not None and _state["view"]["monitor"] == 0):
@@ -756,8 +762,7 @@ def follow_window(w: dict) -> int | None:
         mon = monitor_at(ms, cx, cy)
         if mon is None or view()["monitor"] == mon:
             return None
-        _state["view"] = make_view(ms[mon], SHOT_WIDTH, mon)
-        _state["thumb"] = None  # the old fingerprint was of another screen
+        _state["next_monitor"] = mon
         return mon
     except Exception:
         return None

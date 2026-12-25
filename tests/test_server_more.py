@@ -142,15 +142,20 @@ def test_pick_view_two_monitors_follows_cursor(fake):
 
 
 def test_focus_window_switches_monitor(fake):
+    """focus_window keeps the coordinate frame; the NEXT screenshot() comes from the window's monitor."""
     fake.mons = TWO_MONITORS
     fake.wins[1].update(x=2000, y=100, w=800, h=600)
     fake.pos = (100, 100)
     server.screenshot()
     assert server.view()["monitor"] == 1
     out = server.focus_window("Терминал")
-    assert server.view()["monitor"] == 2
+    assert server.view()["monitor"] == 1  # old coordinates stay valid until the next screenshot
     assert "монитора 2" in out
-    out = server.focus_window("Firefox")  # window at x=0 -> back to monitor 1
+    server.screenshot()
+    assert server.view()["monitor"] == 2
+    server.focus_window("Firefox")  # window at x=0 -> back to monitor 1, on the next screenshot
+    assert server.view()["monitor"] == 2
+    server.screenshot()
     assert server.view()["monitor"] == 1
 
 

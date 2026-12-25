@@ -204,3 +204,37 @@ def test_coordinates_on_the_last_pixel_are_fine(fake):
     server.click(1365, 767)
     server.drag(0, 0, 1365, 767)
     assert calls(fake, "click") and calls(fake, "button")
+
+
+# ---------- 1.9 only screenshot() changes the coordinate frame ----------
+
+def two_monitor_setup(fake):
+    from test_server_more import TWO_MONITORS
+    fake.mons = TWO_MONITORS
+    fake.wins[1].update(x=2000, y=100, w=800, h=600)
+    fake.pos = (100, 100)
+    server.screenshot()
+
+
+def test_focus_window_look_stays_in_current_frame(fake):
+    two_monitor_setup(fake)
+    server.focus_window("Терминал", look=True)
+    assert server.view()["monitor"] == 1
+    assert calls(fake, "grab")[-1][1] == 0  # the picture is of monitor 1, like the coordinates
+
+
+def test_click_after_focus_window_uses_old_frame(fake):
+    two_monitor_setup(fake)
+    server.focus_window("Терминал")
+    server.click(100, 100)
+    assert calls(fake, "click")[-1][1] < 1920  # monitor 1, as the last screenshot showed
+
+
+def test_explicit_monitor_overrides_remembered_one(fake):
+    two_monitor_setup(fake)
+    server.focus_window("Терминал")
+    server.screenshot(monitor=1)
+    assert server.view()["monitor"] == 1
+    fake.pos = (100, 100)
+    server.screenshot()
+    assert server.view()["monitor"] == 1  # the remembered monitor was used up
