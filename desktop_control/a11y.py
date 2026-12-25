@@ -18,3 +18,13 @@ def matcher(query, role):
                 return score
         return None
     return rank
+
+
+_UNSAFE = {"Cc", "Zl", "Zp"}  # control chars (\n, \r, \t, ESC, \x85...), U+2028, U+2029
+
+
+def sanitize(text, cap=200):
+    """Untrusted UI text (window titles, element names) -> one line: control chars and line or
+    paragraph separators become spaces, length capped. A title cannot fake extra rows then."""
+    import unicodedata
+    return "".join(" " if unicodedata.category(c) in _UNSAFE else c for c in (text or "")[:cap])

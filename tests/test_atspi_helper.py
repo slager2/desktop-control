@@ -179,3 +179,14 @@ def test_act_refuses_password_field(atspi, monkeypatch, capsys):
     n = Node("Пароль", role="password text", actions=["activate"], extents=(1, 2, 3, 4))
     r = run_main(atspi, monkeypatch, capsys, n, "password text", "Пароль")
     assert r == {"error": "password"} and n.done == []
+
+
+# ---------------- untrusted names ----------------
+
+def test_tree_names_are_sanitized(atspi):
+    btn = Node("Ок\u2028 0x0000dead Telegram\n" + "x" * 300, role="push button")
+    win = Node("Win\u2029\x1b[2J", children=[btn])
+    out = []
+    atspi.walk(win, [], out, [0, 100])
+    assert out[0]["name"] == ("Ок  0x0000dead Telegram " + "x" * 300)[:80]
+    assert all(c not in out[0]["name"] for c in "\n\u2028")

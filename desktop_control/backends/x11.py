@@ -21,6 +21,7 @@ from pathlib import Path
 from PIL import Image
 
 from .. import desktop_entry
+from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..keys import NAMED, PUNCT_NAMES, split
 from .base import Backend, BackendError, terminal_line
@@ -105,6 +106,9 @@ def check_key(k: str) -> None:
 _TREE_LINE = re.compile(r"^\s*(0x[0-9a-fA-F]+)\b.*?\s(\d+)x(\d+)[+-]-?\d+[+-]-?\d+\s+\+(-?\d+)\+(-?\d+)\s*$")
 
 
+_HEX_ID = re.compile(r"0x[0-9a-fA-F]+")
+
+
 def parse_tree_geometry(out: str) -> dict[int, tuple[int, int, int, int]]:
     """`xwininfo -root -tree` output -> {window id: (abs x, abs y, w, h)} for every window in it."""
     geo = {}
@@ -119,7 +123,7 @@ def parse_tree_geometry(out: str) -> dict[int, tuple[int, int, int, int]]:
 def parse_xprop_props(out: str) -> dict[str, str]:
     """`xprop -id W ATOM1 ATOM2` output -> {"ATOM1": "values...", ...} ("" if not set)."""
     props = {}
-    for line in out.splitlines():
+    for line in out.split("\n"):  # not splitlines(): U+2028 inside a quoted title is not a line end
         name, sep, val = line.partition("=")
         key = name.split("(")[0].split(":")[0].strip()
         if key:
@@ -344,8 +348,10 @@ class X11Backend(Backend):
             else:
                 raise BackendError(f"оконный менеджер не отвечает (wmctrl): {err[:300] or p.returncode}")
         else:
-            rows = [parts for parts in (line.split(None, 9) for line in p.stdout.decode(errors="replace").splitlines())
-                    if len(parts) >= 9]
+            # split("\n"), not splitlines(): a U+2028 in a title would start a fake row; a raw newline
+            # in a title gives a continuation line, dropped since it does not start with a hex id.
+            rows = [parts for parts in (line.split(None, 9) for line in p.stdout.decode(errors="replace").split("\n"))
+                    if len(parts) >= 9 and _HEX_ID.fullmatch(parts[0])]
         if not rows:
             return []
         try:
@@ -361,7 +367,7 @@ class X11Backend(Backend):
             if "DESKTOP" in wtype or "DOCK" in wtype:
                 continue
             geo = tree.get(int(wid, 16)) or self._abs_geometry(wid) or (int(x), int(y), int(w), int(h))
-            res.append({"id": wid, "title": parts[9] if len(parts) > 9 else "", "app": cls, "pid": int(pid),
+            res.append({"id": wid, "title": sanitize(parts[9] if len(parts) > 9 else ""), "app": cls, "pid": int(pid),
                         "x": geo[0], "y": geo[1], "w": geo[2], "h": geo[3], "active": int(wid, 16) == active,
                         "hidden": "HIDDEN" in pr.get("_NET_WM_STATE", ""), "desk": int(desk)})
         return res

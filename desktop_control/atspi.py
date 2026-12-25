@@ -12,7 +12,7 @@ import sys
 import pyatspi
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run as a script under -I
-from a11y import matcher  # noqa: E402
+from a11y import matcher, sanitize  # noqa: E402
 
 ROLES = {
     "push button", "toggle button", "check box", "radio button", "menu", "menu item",
@@ -85,7 +85,7 @@ def walk(node, path, out, count, match=None):
         return
     editable = st.contains(pyatspi.STATE_EDITABLE)
     if role in ROLES or (role == "text" and editable):
-        item = {"path": ".".join(map(str, path)), "role": role, "name": (node.name or "")[:80]}
+        item = {"path": ".".join(map(str, path)), "role": role, "name": sanitize(node.name, 80)}
         item["states"] = [n for n, s in STATES if st.contains(s)]
         if not st.contains(pyatspi.STATE_SENSITIVE):
             item["states"].append("disabled")
@@ -97,7 +97,7 @@ def walk(node, path, out, count, match=None):
         if role in TEXT_ROLES and role != "password text":
             try:
                 t = node.queryText()
-                item["value"] = t.getText(0, min(t.characterCount, 80))
+                item["value"] = sanitize(t.getText(0, min(t.characterCount, 80)), 80)
             except Exception:
                 pass
         # Unnamed cells and icon buttons are noise the model cannot use.
@@ -141,7 +141,7 @@ def text(node, out, seen, budget):
             except Exception:
                 pass
         for p in parts:
-            p = " ".join(p.split())
+            p = " ".join(sanitize(p, 2000).split())
             if p and p not in seen:
                 seen.add(p)
                 out.append(p)
@@ -182,7 +182,7 @@ def main():
             out = [x[2] for x in out[:LIMIT]]
         else:
             walk(w, [], out, count)
-        print(json.dumps({"window": w.name or "", "items": out, "total": count[0]}, ensure_ascii=False))
+        print(json.dumps({"window": sanitize(w.name), "items": out, "total": count[0]}, ensure_ascii=False))
         return
     if mode == "text":
         out = []
@@ -192,13 +192,13 @@ def main():
             print(json.dumps({"error": "stale"}))
             return
         text(node, out, set(), [SEARCH_BUDGET, 0])
-        print(json.dumps({"window": w.name or "", "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
+        print(json.dumps({"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
         return
     path, role, name = sys.argv[4], sys.argv[5], sys.argv[6]
     if mode == "set":
         try:
             node = resolve(w, path)
-            assert node.getRoleName() == role and (node.name or "")[:80] == name
+            assert node.getRoleName() == role and sanitize(node.name, 80) == name
         except Exception:
             print(json.dumps({"error": "stale"}))
             return
@@ -216,7 +216,7 @@ def main():
         return
     try:
         node = resolve(w, path)
-        same = node is not None and node.getRoleName() == role and (node.name or "")[:80] == name
+        same = node is not None and node.getRoleName() == role and sanitize(node.name, 80) == name
     except Exception:
         same = False
     if not same:
