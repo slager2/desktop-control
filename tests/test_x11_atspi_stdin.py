@@ -1,0 +1,46 @@
+"""The X11 backend passes the element and any text to atspi.py as JSON on stdin: text typed into a
+field must never show up in `ps` (argv is world-readable)."""
+import json
+import sys
+import types
+
+from desktop_control.backends import x11
+from desktop_control.backends.x11 import X11Backend
+
+WIN = {"id": "0x1", "title": "Форма", "pid": 42, "x": 0, "y": 0, "w": 100, "h": 100}
+ITEM = {"path": "0.1", "role": "entry", "name": "Поле", "ref": "/org/a11y/atspi/accessible/7"}
+
+
+def capture(monkeypatch, reply=b'{"ok": true, "value": "v", "match": true}'):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        return types.SimpleNamespace(returncode=0, stdout=reply, stderr=b"")
+    monkeypatch.setattr(x11.subprocess, "run", fake_run)
+    monkeypatch.setattr(X11Backend, "_frame_extents", staticmethod(lambda wid: (0, 0, 0, 0)), raising=False)
+    b = X11Backend.__new__(X11Backend)
+    b._sys_py = sys.executable
+    return b, calls
+
+
+def test_set_text_keeps_text_out_of_argv(monkeypatch):
+    b, calls = capture(monkeypatch)
+    b.a11y_set_text(WIN, ITEM, "секрет-123 очень личное")
+    helper = [c for c in calls if "atspi.py" in " ".join(map(str, c[0]))]
+    assert len(helper) == 1
+    cmd, kw = helper[0]
+    assert all("секрет" not in str(a) for a in cmd)
+    req = json.loads(kw["input"])
+    assert req["text"] == "секрет-123 очень личное"
+    assert (req["path"], req["role"], req["name"], req["ref"]) == ("0.1", "entry", "Поле", ITEM["ref"])
+
+
+def test_helper_always_gets_stdin(monkeypatch):
+    """Never inherit our stdin: the MCP protocol arrives there and the helper must not eat it."""
+    b, calls = capture(monkeypatch, reply=b'{"window": "w", "items": [], "total": 0, "text": ""}')
+    b.a11y_tree(WIN)
+    b.a11y_text(WIN)
+    b.a11y_act(WIN, ITEM)
+    helper = [kw for cmd, kw in calls if "atspi.py" in " ".join(map(str, cmd))]
+    assert len(helper) == 3 and all(kw.get("input") is not None for kw in helper)

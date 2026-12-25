@@ -484,10 +484,13 @@ class X11Backend(Backend):
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
 
     # ---------------- accessibility ----------------
-    def _atspi(self, w: dict, *args: str) -> dict:
+    def _atspi(self, w: dict, *args: str, req: dict | None = None) -> dict:
+        """Run atspi.py. The element and any text go as JSON on stdin (never argv: `ps` shows argv),
+        and stdin is always given: inheriting ours would let the helper read the MCP stream."""
         env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
         try:
             p = subprocess.run([self._sys_py, "-I", str(atspi_path()), args[0], str(w["pid"]), w["title"], *args[1:]],
+                               input=json.dumps(req or {}, ensure_ascii=False).encode(),
                                capture_output=True, timeout=30, env=env)
         except subprocess.TimeoutExpired:
             raise BackendError("дерево доступности не ответило за 30 с")
@@ -495,6 +498,12 @@ class X11Backend(Backend):
             return json.loads(p.stdout.decode())
         except json.JSONDecodeError:
             raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'пустой ответ'}")
+
+    @staticmethod
+    def _item_req(item: dict, **extra) -> dict:
+        req = {k: item.get(k, "") for k in ("path", "role", "name", "ref")}
+        req.update(extra)
+        return req
 
     def a11y_tree(self, window, query="", role=""):
         r = self._atspi(window, "tree", query, role)
@@ -505,12 +514,12 @@ class X11Backend(Backend):
     def a11y_act(self, window, item):
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "act", item["path"], item["role"], item["name"])
+        return self._atspi(window, "act", req=self._item_req(item))
 
     def a11y_set_text(self, window, item, text):
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "set", item["path"], item["role"], item["name"], text)
+        return self._atspi(window, "set", req=self._item_req(item, text=text))
 
     def a11y_text(self, window):
         r = self._atspi(window, "text")

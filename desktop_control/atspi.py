@@ -1,8 +1,10 @@
 # AT-SPI helper for desktop-control. Run with the system python (pyatspi):
 #   python3 -I atspi.py tree PID TITLE [QUERY [ROLE]]
 #   python3 -I atspi.py text PID TITLE [PATH]
-#   python3 -I atspi.py act  PID TITLE PATH ROLE NAME
-#   python3 -I atspi.py set  PID TITLE PATH ROLE NAME TEXT
+#   python3 -I atspi.py act  PID TITLE   < {"path", "role", "name"}
+#   python3 -I atspi.py set  PID TITLE   < {"path", "role", "name", "text"}
+# act/set take the element (and the text) as JSON on stdin, so typed text never shows in `ps`;
+# the old argv form (act PID TITLE PATH ROLE NAME) still works for manual runs.
 # Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process.
 # Prints one JSON object on stdout.
 import json
@@ -166,6 +168,18 @@ def resolve(w, path):
     return node
 
 
+def request():
+    """The element (and text) to act on: JSON on stdin, or the old argv form PATH ROLE NAME [TEXT]."""
+    if len(sys.argv) > 4:
+        a = sys.argv[4:] + ["", "", ""]
+        return {"path": a[0], "role": a[1], "name": a[2], "text": sys.argv[7] if len(sys.argv) > 7 else None}
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        req = {}
+    return req if isinstance(req, dict) else {}
+
+
 def main():
     mode, pid, title = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     w = frame(pid, title)
@@ -195,7 +209,8 @@ def main():
         text(node, out, set(), [SEARCH_BUDGET, 0])
         print(json.dumps({"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
         return
-    path, role, name = sys.argv[4], sys.argv[5], sys.argv[6]
+    req = request()
+    path, role, name = req.get("path", ""), req.get("role", ""), req.get("name", "")
     if mode == "set":
         try:
             node = resolve(w, path)
@@ -206,7 +221,7 @@ def main():
         if role == "password text":
             print(json.dumps({"error": "password"}))
             return
-        want = sys.argv[7]
+        want = req.get("text") or ""
         try:
             ok = node.queryEditableText().setTextContents(want)
             t = node.queryText()

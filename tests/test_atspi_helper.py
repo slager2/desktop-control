@@ -202,3 +202,26 @@ def test_tree_names_are_sanitized(atspi):
     atspi.walk(win, [], out, [0, 100])
     assert out[0]["name"] == ("Ок  0x0000dead Telegram " + "x" * 300)[:80]
     assert all(c not in out[0]["name"] for c in "\n\u2028")
+
+
+# ---------------- request on stdin ----------------
+
+def test_set_reads_item_and_text_from_stdin(atspi, monkeypatch, capsys):
+    import io
+
+    class Field(Node):
+        def queryEditableText(self):
+            node = self
+
+            def set_text(t):
+                node._text = t
+                return True
+            return types.SimpleNamespace(setTextContents=set_text)
+    f = Field("Поле", role="entry", text="")
+    win = Node("Win", children=[f])
+    monkeypatch.setattr(atspi, "frame", lambda pid, title: win)
+    monkeypatch.setattr(sys, "argv", ["atspi.py", "set", "1", "Win"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"path": "0", "role": "entry", "name": "Поле",
+                                                                "text": "привет"})))
+    atspi.main()
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "value": "привет", "match": True}
