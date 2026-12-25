@@ -265,6 +265,7 @@ def grab_view() -> PILImage.Image:
     return grab(v["left"], v["top"], v["w"], v["h"])
 
 
+@functools.lru_cache(maxsize=16)
 def font(size: int):
     for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
               "C:/Windows/Fonts/arialbd.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",

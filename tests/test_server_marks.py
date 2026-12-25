@@ -46,3 +46,8 @@ def test_screenshot_marks_reads_the_window_list_once(fake, monkeypatch):
     out = server.screenshot(marks=True)
     assert 'active window: "Mozilla Firefox"' in out[0]
     assert len(n) == 1
+
+
+def test_font_is_cached():
+    assert server.font(12) is server.font(12)
+    assert server.font(11) is not server.font(12)
