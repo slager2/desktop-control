@@ -755,8 +755,19 @@ class X11Backend(Backend):
         # -> ~6 ms per tree); one-shot fallback on timeout. Secrets travel in the stdin field.
         return atspi_call([args[0], str(w["pid"]), w["title"], *args[1:]], req or {}, env, 30)
 
+    def _frame_extents(self, wid: str) -> tuple[int, int, int, int]:
+        """_GTK_FRAME_EXTENTS (left, right, top, bottom): the CSD shadow inside the X window."""
+        xl = self._x()
+        if xl:
+            try:
+                v = xl.prop_ints(int(wid, 16), "_GTK_FRAME_EXTENTS")
+                return tuple(v) if v and len(v) == 4 else (0, 0, 0, 0)
+            except Exception:
+                pass
+        return self._frame_extents_xprop(wid)
+
     @staticmethod
-    def _frame_extents(wid: str) -> tuple[int, int, int, int]:
+    def _frame_extents_xprop(wid: str) -> tuple[int, int, int, int]:
         """_GTK_FRAME_EXTENTS (left, right, top, bottom): the CSD shadow inside the X window."""
         try:
             out = run("xprop", "-id", wid, "_GTK_FRAME_EXTENTS", timeout=2, check=False)

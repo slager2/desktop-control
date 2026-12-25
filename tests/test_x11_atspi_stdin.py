@@ -70,6 +70,17 @@ def test_helper_gets_content_rect_without_csd_shadow(monkeypatch):
 
 def test_frame_extents_parsing(monkeypatch):
     monkeypatch.setattr(x11, "run", lambda *c, **k: "_GTK_FRAME_EXTENTS(CARDINAL) = 26, 26, 23, 29\n")
-    assert X11Backend._frame_extents("0x1") == (26, 26, 23, 29)
+    assert X11Backend._frame_extents_xprop("0x1") == (26, 26, 23, 29)
     monkeypatch.setattr(x11, "run", lambda *c, **k: "_GTK_FRAME_EXTENTS:  not found.\n")
-    assert X11Backend._frame_extents("0x1") == (0, 0, 0, 0)
+    assert X11Backend._frame_extents_xprop("0x1") == (0, 0, 0, 0)
+
+
+def test_frame_extents_read_through_the_open_x_connection(monkeypatch):
+    class Xl:
+        def prop_ints(self, w, name):
+            assert (w, name) == (0x1a, "_GTK_FRAME_EXTENTS")
+            return [26, 26, 23, 29]
+    monkeypatch.setattr(x11, "run", lambda *c, **k: (_ for _ in ()).throw(AssertionError("subprocess")))
+    b = X11Backend.__new__(X11Backend)
+    monkeypatch.setattr(b, "_x", lambda: Xl(), raising=False)
+    assert b._frame_extents("0x1a") == (26, 26, 23, 29)
