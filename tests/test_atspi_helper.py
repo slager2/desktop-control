@@ -108,11 +108,23 @@ def test_frame_empty_title_prefers_own_active_window(atspi):
     assert atspi.frame(10, "") is mine_b
 
 
-def test_frame_title_substring_falls_back_to_other_processes(atspi):
+def test_frame_exact_title_falls_back_to_other_processes(atspi):
     # Flatpak: the WM pid is a sandbox pid, AT-SPI reports another one.
     w = Node("Telegram (5)")
     sys.modules["pyatspi"].apps = [App(99, [w])]
-    assert atspi.frame(10, "Telegram") is w
+    assert atspi.frame(10, "Telegram (5)") is w
+
+
+def test_frame_other_process_needs_exact_title(atspi):
+    # A partial match in a foreign process could be any window ("Telegram" in a browser tab title).
+    sys.modules["pyatspi"].apps = [App(99, [Node("Telegram (5)"), Node("Telegram Web - Browser")]), App(10, [])]
+    assert atspi.frame(10, "Telegram") is None
+
+
+def test_frame_partial_title_within_own_process(atspi):
+    w = Node("Telegram (5)")
+    sys.modules["pyatspi"].apps = [App(99, [Node("Telegram")]), App(10, [w])]
+    assert atspi.frame(10, "Telegram (5) - x") is w
 
 
 # ---------------- text ----------------
@@ -179,3 +191,125 @@ def test_act_refuses_password_field(atspi, monkeypatch, capsys):
     n = Node("Пароль", role="password text", actions=["activate"], extents=(1, 2, 3, 4))
     r = run_main(atspi, monkeypatch, capsys, n, "password text", "Пароль")
     assert r == {"error": "password"} and n.done == []
+
+
+# ---------------- untrusted names ----------------
+
+def test_tree_names_are_sanitized(atspi):
+    btn = Node("Ок\u2028 0x0000dead Telegram\n" + "x" * 300, role="push button")
+    win = Node("Win\u2029\x1b[2J", children=[btn])
+    out = []
+    atspi.walk(win, [], out, [0, 100])
+    assert out[0]["name"] == ("Ок  0x0000dead Telegram " + "x" * 300)[:80]
+    assert all(c not in out[0]["name"] for c in "\n\u2028")
+
+
+# ---------------- request on stdin ----------------
+
+def test_set_reads_item_and_text_from_stdin(atspi, monkeypatch, capsys):
+    import io
+
+    class Field(Node):
+        def queryEditableText(self):
+            node = self
+
+            def set_text(t):
+                node._text = t
+                return True
+            return types.SimpleNamespace(setTextContents=set_text)
+    f = Field("Поле", role="entry", text="")
+    win = Node("Win", children=[f])
+    monkeypatch.setattr(atspi, "frame", lambda pid, title: win)
+    monkeypatch.setattr(sys, "argv", ["atspi.py", "set", "1", "Win"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"path": "0", "role": "entry", "name": "Поле",
+                                                                "text": "привет"})))
+    atspi.main()
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "value": "привет", "match": True}
+
+
+# ---------------- stable ref ----------------
+
+class RefNode(Node):
+    def __init__(self, *a, path="", **kw):
+        super().__init__(*a, **kw)
+        self.path = path
+
+
+def act_req(atspi, monkeypatch, capsys, win, req, mode="act"):
+    import io
+    monkeypatch.setattr(atspi, "frame", lambda pid, title: win)
+    monkeypatch.setattr(sys, "argv", ["atspi.py", mode, "1", "Win"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(req)))
+    atspi.main()
+    return json.loads(capsys.readouterr().out)
+
+
+def test_tree_items_carry_ref(atspi):
+    win = Node("Win", children=[RefNode("Удалить", role="push button", path="/org/a11y/atspi/accessible/12")])
+    out = []
+    atspi.walk(win, [], out, [0, 100])
+    assert out[0]["ref"] == "/org/a11y/atspi/accessible/12"
+
+
+def test_act_on_neighbour_with_same_name_is_stale(atspi, monkeypatch, capsys):
+    # Row 1 was deleted: path "1" now points at the old row 3, same role and name.
+    row3 = RefNode("Удалить", role="push button", actions=["click"], path="/a/3")
+    win = Node("Win", children=[RefNode("x", role="label", path="/a/0"), row3])
+    r = act_req(atspi, monkeypatch, capsys, win, {"path": "1", "role": "push button", "name": "Удалить", "ref": "/a/2"})
+    assert r == {"error": "stale"} and row3.done == []
+
+
+def test_act_with_matching_ref(atspi, monkeypatch, capsys):
+    b = RefNode("Удалить", role="push button", actions=["click"], path="/a/2")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[b]),
+                {"path": "0", "role": "push button", "name": "Удалить", "ref": "/a/2"})
+    assert r == {"ok": True, "action": "click"} and b.done == ["click"]
+
+
+def test_set_with_wrong_ref_is_stale(atspi, monkeypatch, capsys):
+    f = RefNode("Поле", role="entry", text="old", path="/a/9")
+    f.queryEditableText = lambda: pytest.fail("must not write")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[f]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/8", "text": "x"}, mode="set")
+    assert r == {"error": "stale"}
+
+
+# ---------------- focus ----------------
+
+class Focusable(RefNode):
+    def __init__(self, *a, takes_focus=True, **kw):
+        super().__init__(*a, **kw)
+        self.takes_focus, self.grabbed = takes_focus, 0
+
+    def queryComponent(self):
+        node = self
+
+        def grab():
+            node.grabbed += 1
+            if node.takes_focus:
+                node._state.states.add("STATE_FOCUSED")
+            return True
+        base = super().queryComponent()
+        return types.SimpleNamespace(getExtents=base.getExtents, grabFocus=grab)
+
+
+def test_focus_confirms_focused_state(atspi, monkeypatch, capsys):
+    e = Focusable("Поле", role="entry", path="/a/1")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[e]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/1"}, mode="focus")
+    assert r == {"ok": True} and e.grabbed == 1
+
+
+def test_focus_not_confirmed_is_an_error(atspi, monkeypatch, capsys):
+    e = Focusable("Поле", role="entry", path="/a/1", takes_focus=False)
+    monkeypatch.setattr(atspi.time, "sleep", lambda s: None)
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[e]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/1"}, mode="focus")
+    assert r["ok"] is False and r["error"]
+
+
+def test_focus_stale_ref_does_not_grab(atspi, monkeypatch, capsys):
+    e = Focusable("Поле", role="entry", path="/a/2")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[e]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/1"}, mode="focus")
+    assert r == {"error": "stale"} and e.grabbed == 0

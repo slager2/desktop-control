@@ -1,18 +1,28 @@
 # AT-SPI helper for desktop-control. Run with the system python (pyatspi):
-#   python3 -I atspi.py tree PID TITLE [QUERY [ROLE]]
-#   python3 -I atspi.py text PID TITLE [PATH]
-#   python3 -I atspi.py act  PID TITLE PATH ROLE NAME
-#   python3 -I atspi.py set  PID TITLE PATH ROLE NAME TEXT
-# Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process.
+#   python3 -I atspi.py tree  PID TITLE [QUERY [ROLE]]
+#   python3 -I atspi.py text  PID TITLE [PATH]
+#   python3 -I atspi.py act   PID TITLE PATH ROLE NAME [REF]
+#   python3 -I atspi.py focus PID TITLE PATH ROLE NAME [REF]   (ok only when focus is confirmed)
+#   python3 -I atspi.py set   PID TITLE PATH ROLE NAME [REF]   < {"text": "..."}
+# "ref" (from tree items) is the element's D-Bus object path: a mismatch gives {"error": "stale"}.
+# set reads its text ONLY from stdin JSON, so typed text never shows in `ps`; a TEXT in argv (the
+# old form PATH ROLE NAME TEXT [REF]) is refused with an error, never used. Alternatively the whole
+# request may come as stdin JSON {"path", "role", "name", "ref", "text"} with no item in argv.
+# stdin is read only for set or when argv has no item.
+# Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process;
+# ATSPI_CONTENT="x,y,w,h" is that geometry minus the CSD shadow (_GTK_FRAME_EXTENTS): the origin
+# added to WINDOW_COORDS for toolkits whose desktop coordinates are wrong (GTK 4).
 # Prints one JSON object on stdout.
 import json
 import os
+import re
 import sys
+import time
 
 import pyatspi
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run as a script under -I
-from a11y import matcher  # noqa: E402
+from a11y import matcher, sanitize  # noqa: E402
 
 ROLES = {
     "push button", "toggle button", "check box", "radio button", "menu", "menu item",
@@ -24,6 +34,12 @@ LIMIT = 80      # items sent back
 BUDGET = 4000   # nodes visited; big web pages are slow over D-Bus
 SEARCH_BUDGET = 20000  # a search must see the whole tree (Telegram Desktop has thousands of nodes)
 TEXT_LIMIT = 6000      # characters read_text returns
+# Per-window context, set in main(): GTK 4 hides nothing about hidden-text entries (see secret_role).
+CTX = {"gtk4": False, "rel": False, "origin": (0, 0)}
+# Env ATSPI_COORDS=window (read in main): report WINDOW_COORDS as is (Wayland has no global coordinates); tree
+# and act replies then carry "coords": "window".
+# Words that mark a secret field (GTK 4 heuristic). "PIN" only as a word: not "Spinning", "Shipping".
+SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|secret", re.IGNORECASE)
 STATES = [
     ("focused", pyatspi.STATE_FOCUSED), ("checked", pyatspi.STATE_CHECKED),
     ("selected", pyatspi.STATE_SELECTED), ("expanded", pyatspi.STATE_EXPANDED),
@@ -31,16 +47,72 @@ STATES = [
 ]
 
 
+def _env_rect(name):
+    try:
+        x, y, w, h = map(int, os.environ[name].split(","))
+        return x, y, w, h
+    except (KeyError, ValueError):
+        return None
+
+
+def _ext(node, coords):
+    e = node.queryComponent().getExtents(coords)
+    return e.x, e.y, e.width, e.height
+
+
+def _window_relative(w):
+    """GTK 4 gives DESKTOP_COORDS as (0,0,...): only WINDOW_COORDS are right. Detected by toolkit,
+    or when a frame's desktop extents equal its window extents while the window is not at (0,0)."""
+    if toolkit_is_gtk4(w):
+        return True
+    g = _env_rect("ATSPI_GEOM")
+    try:
+        d = _ext(w, pyatspi.DESKTOP_COORDS)
+        # a zero-size frame (Qt) says nothing about its coordinate system: keep desktop coordinates
+        return g is not None and (g[0], g[1]) != (0, 0) and d[2] > 0 and d[3] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS)
+    except Exception:
+        return False
+
+
 def _geom_score(w):
-    g = os.environ.get("ATSPI_GEOM")
-    if not g:
+    g = _env_rect("ATSPI_GEOM")
+    if g is None:
         return 0
     try:
-        x, y, ww, hh = map(int, g.split(","))
-        e = w.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-        return abs(e.x - x) + abs(e.y - y) + abs(e.width - ww) + abs(e.height - hh)
+        d = _ext(w, pyatspi.DESKTOP_COORDS)
+        if d[2] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS) and (g[0], g[1]) != (0, 0):  # window-relative: sizes
+            c = _env_rect("ATSPI_CONTENT") or g
+            return abs(d[2] - c[2]) + abs(d[3] - c[3])
+        x, y, ww, hh = g
+        return abs(d[0] - x) + abs(d[1] - y) + abs(d[2] - ww) + abs(d[3] - hh)
     except Exception:
         return 10**9
+
+
+def _gtk4_child_origin_fix(node, x, y, w, h):
+    """GTK 4.14 reports a button with its own size but at its (centered) label's origin: when the
+    first child starts exactly there and is smaller both ways, move back by half the difference."""
+    try:
+        if node.childCount < 1:
+            return x, y
+        cx, cy, cw, ch = _ext(node.getChildAtIndex(0), pyatspi.WINDOW_COORDS)
+    except Exception:
+        return x, y
+    if (cx, cy) == (x, y) and 0 < cw < w and 0 < ch < h:
+        return x - (w - cw) // 2, y - (h - ch) // 2
+    return x, y
+
+
+def extents(node):
+    """Element bounds in desktop pixels: DESKTOP_COORDS, or WINDOW_COORDS plus the content origin
+    (X window minus the CSD shadow, from the backend) for window-relative toolkits (GTK 4)."""
+    if CTX["rel"]:
+        x, y, w, h = _ext(node, pyatspi.WINDOW_COORDS)
+        if CTX["gtk4"]:
+            x, y = _gtk4_child_origin_fix(node, x, y, w, h)
+        ox, oy = CTX["origin"]
+        return x + ox, y + oy, w, h
+    return _ext(node, pyatspi.DESKTOP_COORDS)
 
 
 def frame(pid, title):
@@ -58,11 +130,12 @@ def frame(pid, title):
     tests = [lambda w: w.name == title]
     if title:  # "" is a substring of every name: no fuzzy title match then
         tests.append(lambda w: bool(w.name) and (w.name in title or title in w.name))
-    pools = [(mine, [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True])]
-    if title:  # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last
-        pools.append((others, []))
-    for pool, extra in pools:
-        for test in tests + extra:
+    pools = [(mine, tests + [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True])]
+    if title:  # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last;
+        # in a foreign process only the exact title counts (a partial one could be any app's window)
+        pools.append((others, tests[:1]))
+    for pool, pool_tests in pools:
+        for test in pool_tests:
             for w in pool:
                 try:
                     if test(w):
@@ -70,6 +143,70 @@ def frame(pid, title):
                 except Exception:
                     pass
     return None
+
+
+def toolkit_is_gtk4(w):
+    """GTK 4 says toolkit "GTK" (GTK 3 says "gtk"); the version settles it when available."""
+    try:
+        app = w.getApplication() if hasattr(w, "getApplication") else w.get_application()
+        name, ver = app.get_toolkit_name() or "", app.get_toolkit_version() or ""
+    except Exception:
+        return False
+    return name.lower() == "gtk" and (ver.startswith("4.") or (name == "GTK" and not ver))
+
+
+def _single_line_field(role, st):
+    return role in ("text", "entry") and st.contains(pyatspi.STATE_EDITABLE) and not st.contains(pyatspi.STATE_MULTI_LINE)
+
+
+def _labels(node):
+    """Texts that describe a field: name, description, labelled-by targets, nearest preceding label
+    among its siblings (or its parent's siblings, for a field wrapped in its own box)."""
+    out = [node.name or ""]
+    try:
+        out.append(node.description or "")
+    except Exception:
+        pass
+    try:
+        for rel in node.getRelationSet() or []:
+            if rel.getRelationType() == pyatspi.RELATION_LABELLED_BY:
+                out += [rel.getTarget(i).name or "" for i in range(rel.getNTargets())]
+    except Exception:
+        pass
+    cur = node
+    for _ in range(2):
+        try:
+            parent, idx = cur.parent, cur.getIndexInParent()
+        except Exception:
+            break
+        if parent is None or idx is None or idx < 0:
+            break
+        for i in range(idx - 1, max(-1, idx - 8), -1):
+            try:
+                sib = parent.getChildAtIndex(i)
+                if sib is not None and sib.getRoleName() == "label":
+                    out.append(sib.name or "")
+                    return out
+            except Exception:
+                continue
+        cur = parent
+    return out
+
+
+def secret_role(node, role, st):
+    """The role to report. GTK 4 exposes a Gtk.Entry with hidden text as a plain "text", with no
+    state, attribute or interface that differs, and gives its text to anyone: there a single-line
+    field whose name/description/label/preceding label says password, PIN, token... counts as
+    "password text" (refused everywhere). A heuristic: a secret field with an innocent label is
+    still not flagged, but its text is never returned either (see walk/text)."""
+    if CTX["gtk4"] and _single_line_field(role, st) and any(SECRET.search(t) for t in _labels(node) if t):
+        return "password text"
+    return role
+
+
+def _hide_text(role, st):
+    """GTK 4 single-line fields never return their text: a hidden one cannot be told apart."""
+    return role == "password text" or (CTX["gtk4"] and _single_line_field(role, st))
 
 
 def walk(node, path, out, count, match=None):
@@ -85,19 +222,23 @@ def walk(node, path, out, count, match=None):
         return
     editable = st.contains(pyatspi.STATE_EDITABLE)
     if role in ROLES or (role == "text" and editable):
-        item = {"path": ".".join(map(str, path)), "role": role, "name": (node.name or "")[:80]}
+        role = secret_role(node, role, st)
+        item = {"path": ".".join(map(str, path)), "role": role, "name": sanitize(node.name, 80)}
+        ref = ref_of(node)
+        if ref:
+            item["ref"] = ref
         item["states"] = [n for n, s in STATES if st.contains(s)]
         if not st.contains(pyatspi.STATE_SENSITIVE):
             item["states"].append("disabled")
         try:
-            e = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-            item.update(x=e.x, y=e.y, w=e.width, h=e.height)
+            x, y, ww, hh = extents(node)
+            item.update(x=x, y=y, w=ww, h=hh)
         except Exception:
             pass
-        if role in TEXT_ROLES and role != "password text":
+        if role in TEXT_ROLES and not _hide_text(role, st):
             try:
                 t = node.queryText()
-                item["value"] = t.getText(0, min(t.characterCount, 80))
+                item["value"] = sanitize(t.getText(0, min(t.characterCount, 80)), 80)
             except Exception:
                 pass
         # Unnamed cells and icon buttons are noise the model cannot use.
@@ -133,15 +274,18 @@ def text(node, out, seen, budget):
         if not node.getState().contains(pyatspi.STATE_SHOWING):
             return
         parts = []
-        if node.getRoleName() != "password text":  # never read a password over D-Bus
+        st = node.getState()
+        role = secret_role(node, node.getRoleName(), st)
+        if role != "password text":  # never read a password over D-Bus
             parts.append(node.name or "")
-            try:
-                t = node.queryText()
-                parts.append(t.getText(0, min(t.characterCount, 2000)))
-            except Exception:
-                pass
+            if not _hide_text(role, st):
+                try:
+                    t = node.queryText()
+                    parts.append(t.getText(0, min(t.characterCount, 2000)))
+                except Exception:
+                    pass
         for p in parts:
-            p = " ".join(p.split())
+            p = " ".join(sanitize(p, 2000).split())
             if p and p not in seen:
                 seen.add(p)
                 out.append(p)
@@ -165,12 +309,101 @@ def resolve(w, path):
     return node
 
 
+def _resolve_or_none(w, path):
+    try:
+        return resolve(w, path)
+    except Exception:
+        return None
+
+
+def ref_of(node):
+    """Stable identity of an element: its D-Bus object path (pyatspi on gi: Accessible.path).
+    Unique within the application while the object lives; a deleted row's button never hands
+    its path to the neighbour that slides into its index."""
+    try:
+        return str(getattr(node, "path", "") or "")
+    except Exception:
+        return ""
+
+
+def target(w, req):
+    """The element a request names, or None (stale): the index path must lead to an element with
+    the same role and name, and, when the request carries a ref, the same object path."""
+    node = _resolve_or_none(w, req.get("path", ""))
+    try:
+        if node is None or sanitize(node.name, 80) != req.get("name", ""):
+            return None
+        if secret_role(node, node.getRoleName(), node.getState()) != req.get("role", ""):
+            return None
+    except Exception:
+        return None
+    ref = req.get("ref")
+    if ref and ref_of(node) != ref:
+        return None
+    return node
+
+
+def focus(node, wait=0.3):
+    """grabFocus, then confirm STATE_FOCUSED (polled up to `wait` s): never report an unconfirmed focus."""
+    try:
+        node.queryComponent().grabFocus()
+    except Exception as e:
+        return {"ok": False, "error": f"элемент не умеет принимать фокус через AT-SPI: {e}"}
+    end = time.monotonic() + wait
+    while True:
+        try:
+            if node.getState().contains(pyatspi.STATE_FOCUSED):
+                return {"ok": True}
+        except Exception:
+            pass
+        if time.monotonic() >= end:
+            return {"ok": False, "error": "фокус не подтвердился: элемент не стал focused"}
+        time.sleep(0.03)
+
+
+ARGV_TEXT = "текст в argv отклонён (виден в ps): передай его JSON-ом на stdin {\"text\": ...}"
+
+
+def request(mode):
+    """The element (and text) to act on.
+    argv form:  PATH ROLE NAME [REF]; for set the text comes ONLY as stdin JSON {"text": ...}.
+    stdin form (no item in argv): JSON {"path", "role", "name", "ref", "text"}.
+    stdin is read only when needed (set, or no item in argv): a caller of act/focus with argv
+    need not give one. Returns {"error": ...} for a set that carries its text in argv."""
+    a = sys.argv[4:]
+    req = {}
+    if a:
+        if mode == "set" and (len(a) > 4 or (len(a) == 4 and a[3] and not a[3].startswith("/"))):
+            return {"error": ARGV_TEXT}  # old form PATH ROLE NAME TEXT [REF]: never use argv text
+        a = a + ["", "", "", ""]
+        req = {"path": a[0], "role": a[1], "name": a[2], "ref": a[3]}
+    if mode == "set" or not a:
+        try:
+            got = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            got = {}
+        if isinstance(got, dict):
+            req = {**got, **req} if req else got
+    if mode == "set" and not isinstance(req.get("text"), str):
+        return {"error": "нет текста: передай его JSON-ом на stdin {\"text\": ...}"}
+    return req
+
+
 def main():
     mode, pid, title = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     w = frame(pid, title)
     if w is None:
         print(json.dumps({"error": "окно не найдено в AT-SPI"}))
         return
+    CTX["gtk4"] = toolkit_is_gtk4(w)
+    window_only = os.environ.get("ATSPI_COORDS") == "window"
+    if window_only:  # Wayland: no global coordinates; the caller maps window coordinates itself
+        CTX["rel"], CTX["origin"] = True, (0, 0)
+    else:
+        CTX["rel"] = _window_relative(w)
+        c = _env_rect("ATSPI_CONTENT") or _env_rect("ATSPI_GEOM") or (0, 0, 0, 0)
+        CTX["origin"] = (c[0], c[1])
+    tag = {"coords": "window"} if window_only else {}
     if mode == "tree":
         query, role = (sys.argv[4:] + ["", ""])[:2]
         out, count = [], [0, BUDGET]
@@ -182,30 +415,37 @@ def main():
             out = [x[2] for x in out[:LIMIT]]
         else:
             walk(w, [], out, count)
-        print(json.dumps({"window": w.name or "", "items": out, "total": count[0]}, ensure_ascii=False))
+        print(json.dumps({"window": sanitize(w.name), "items": out, "total": count[0], **tag}, ensure_ascii=False))
+        return
+    req = request(mode) if mode != "text" else ({"path": sys.argv[4]} if len(sys.argv) > 4 else request(mode))
+    if req.get("error"):
+        print(json.dumps({"error": req["error"]}, ensure_ascii=False))
         return
     if mode == "text":
         out = []
-        try:
-            node = resolve(w, sys.argv[4] if len(sys.argv) > 4 else "")
-        except Exception:
+        node = target(w, req) if req.get("role") else _resolve_or_none(w, req.get("path", ""))
+        if node is None:
             print(json.dumps({"error": "stale"}))
             return
-        text(node, out, set(), [SEARCH_BUDGET, 0])
-        print(json.dumps({"window": w.name or "", "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
-        return
-    path, role, name = sys.argv[4], sys.argv[5], sys.argv[6]
-    if mode == "set":
-        try:
-            node = resolve(w, path)
-            assert node.getRoleName() == role and (node.name or "")[:80] == name
-        except Exception:
-            print(json.dumps({"error": "stale"}))
-            return
-        if role == "password text":
+        if req.get("role") == "password text":
             print(json.dumps({"error": "password"}))
             return
-        want = sys.argv[7]
+        text(node, out, set(), [SEARCH_BUDGET, 0])
+        print(json.dumps({"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
+        return
+    role = req.get("role", "")
+    node = target(w, req)
+    if node is None:
+        print(json.dumps({"error": "stale"}))
+        return
+    if role == "password text":  # the server refuses too; never touch a password field from here
+        print(json.dumps({"error": "password"}))
+        return
+    if mode == "focus":
+        print(json.dumps(focus(node), ensure_ascii=False))
+        return
+    if mode == "set":
+        want = req["text"]
         try:
             ok = node.queryEditableText().setTextContents(want)
             t = node.queryText()
@@ -214,18 +454,7 @@ def main():
         except Exception as e:
             print(json.dumps({"error": f"поле не поддерживает ввод через AT-SPI: {e}"}, ensure_ascii=False))
         return
-    try:
-        node = resolve(w, path)
-        same = node is not None and node.getRoleName() == role and (node.name or "")[:80] == name
-    except Exception:
-        same = False
-    if not same:
-        print(json.dumps({"error": "stale"}))
-        return
-    if role == "password text":  # the server refuses too; never touch a password field from here
-        print(json.dumps({"error": "password"}))
-        return
-    out = {"ok": False}
+    out = {"ok": False, **tag}
     if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses
         try:
             a = node.queryAction()
@@ -241,8 +470,8 @@ def main():
         except Exception:
             pass
     try:  # fresh position for the mouse fallback, the cached one may be stale
-        e = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-        out.update(x=e.x, y=e.y, w=e.width, h=e.height)
+        x, y, ww, hh = extents(node)
+        out.update(x=x, y=y, w=ww, h=hh)
     except Exception:
         pass
     print(json.dumps(out))

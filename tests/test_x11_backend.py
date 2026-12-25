@@ -199,7 +199,7 @@ class FakePopen:
     calls = []
 
     def __init__(self, cmd, **kw):
-        assert cmd[:2] == ["xprop", "-id"] and cmd[3:] == ["_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"]
+        assert cmd[:2] == ["xprop", "-id"] and {"_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"} <= set(cmd[3:])
         FakePopen.calls.append(cmd[2])
         self.out = self.props[cmd[2]]
 
@@ -364,3 +364,37 @@ def test_doctor_reports_screenshot_at_root_origin(monkeypatch):
     rows = {n: (ok, note) for n, ok, note in b.doctor()}
     assert grabs == [(-1920, 0, 32, 32)]
     assert rows["снимок экрана"][0] is True
+
+
+# ---------------- pointer: no `mousemove --sync` (hangs ~15 s when the pointer is already there) ----------------
+
+def test_pointer_moves_never_use_sync(monkeypatch):
+    sent = []
+    monkeypatch.setattr(x11, "xdo", lambda *a: sent.append(a))
+    b = bare_backend()
+    b.move(10, 20)
+    b.click(10, 20)
+    b.scroll(10, 20, "down", 3)
+    assert sent == [("mousemove", "10", "20"),
+                    ("mousemove", "10", "20", "click", "--repeat", "1", "--delay", "80", "1"),
+                    ("mousemove", "10", "20", "click", "--repeat", "3", "--delay", "30", "5")]
+
+
+# ---------------- clipboard: plain text before HTML ----------------
+
+@pytest.mark.parametrize("targets,want", [
+    ("TARGETS\ntext/html\nUTF8_STRING\nSTRING\n", "UTF8_STRING"),
+    ("TARGETS\ntext/html\nSTRING\n", "STRING"),
+    ("TARGETS\ntext/html\n", "text/html"),
+    ("TARGETS\ntext/html\nimage/png\nUTF8_STRING\n", "image/png"),
+])
+def test_clip_get_prefers_plain_text_over_html(monkeypatch, targets, want):
+    monkeypatch.setattr(x11, "run", lambda *cmd, **kw: targets)
+    asked = []
+
+    def fake_run(cmd, **kw):
+        asked.append(cmd[-1])
+        return types.SimpleNamespace(returncode=0, stdout=b"data")
+    monkeypatch.setattr(x11.subprocess, "run", fake_run)
+    assert X11Backend._clip_get() == (want, b"data")
+    assert asked == [want]

@@ -21,6 +21,7 @@ from pathlib import Path
 from PIL import Image
 
 from .. import desktop_entry
+from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..keys import NAMED, PUNCT_NAMES, split
 from .base import Backend, BackendError, terminal_line
@@ -105,6 +106,9 @@ def check_key(k: str) -> None:
 _TREE_LINE = re.compile(r"^\s*(0x[0-9a-fA-F]+)\b.*?\s(\d+)x(\d+)[+-]-?\d+[+-]-?\d+\s+\+(-?\d+)\+(-?\d+)\s*$")
 
 
+_HEX_ID = re.compile(r"0x[0-9a-fA-F]+")
+
+
 def parse_tree_geometry(out: str) -> dict[int, tuple[int, int, int, int]]:
     """`xwininfo -root -tree` output -> {window id: (abs x, abs y, w, h)} for every window in it."""
     geo = {}
@@ -119,7 +123,7 @@ def parse_tree_geometry(out: str) -> dict[int, tuple[int, int, int, int]]:
 def parse_xprop_props(out: str) -> dict[str, str]:
     """`xprop -id W ATOM1 ATOM2` output -> {"ATOM1": "values...", ...} ("" if not set)."""
     props = {}
-    for line in out.splitlines():
+    for line in out.split("\n"):  # not splitlines(): U+2028 inside a quoted title is not a line end
         name, sep, val = line.partition("=")
         key = name.split("(")[0].split(":")[0].strip()
         if key:
@@ -127,10 +131,87 @@ def parse_xprop_props(out: str) -> dict[str, str]:
     return props
 
 
+_XPROP_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_ESC = {"n": b"\n", "t": b"\t", "r": b"\r"}
+
+
+def xprop_strings(val: str) -> list[str]:
+    """Quoted strings of an xprop value -> text. xprop escapes '"', '\\' and control chars, and in
+    a non-UTF-8 locale prints UTF-8 bytes as octal escapes (\\320\\237): rebuild the bytes, decode."""
+    res = []
+    for m in _XPROP_STR.finditer(val):
+        s, buf, i = m.group(1), bytearray(), 0
+        while i < len(s):
+            c = s[i]
+            if c != "\\" or i + 1 >= len(s):
+                buf += c.encode()
+                i += 1
+                continue
+            octal = re.match(r"[0-7]{1,3}", s[i + 1:])
+            if octal:
+                buf.append(int(octal.group(), 8) & 0xFF)
+                i += 1 + len(octal.group())
+            else:
+                buf += _ESC.get(s[i + 1], s[i + 1].encode())
+                i += 2
+        res.append(buf.decode(errors="replace"))
+    return res
+
+
+A11Y_ENV = {"ACCESSIBILITY_ENABLED": "1", "GNOME_ACCESSIBILITY": "1"}
+
+
 def spawn(*cmd: str) -> None:
-    """Start a GUI program fully detached: inherited pipes would make our calls hang."""
+    """Start a GUI program fully detached (inherited pipes would make our calls hang), without a
+    shell, with accessibility switched on in its environment (gtk-launch passes it through)."""
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+                     start_new_session=True, env={**os.environ, **A11Y_ENV})
+
+
+def _procs() -> list[tuple[str, str]]:
+    """(comm, argv[0]) of every process we can see."""
+    out = []
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            comm = (d / "comm").read_text().strip()
+            argv0 = (d / "cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
+        except OSError:
+            continue
+        out.append((comm, argv0))
+    return out
+
+
+_SUFFIX = re.compile(r"-(stable|beta|unstable|dev|browser|bin)$")
+
+
+def chromium_running(program: str, procs: list[tuple[str, str]]) -> bool:
+    """Is this Chromium-like program already running? Wrappers name the real binary differently
+    (google-chrome-stable -> chrome, brave-browser -> brave), so compare the stripped names."""
+    base = os.path.basename(program).lower()
+    names = {base}
+    while _SUFFIX.search(base):
+        base = _SUFFIX.sub("", base)
+        names.add(base)
+    if base.startswith("google-"):
+        names.add(base[len("google-"):])
+    names.discard("")
+    return any(comm.lower()[:15] in {n[:15] for n in names} or os.path.basename(a0).lower() in names
+               for comm, a0 in procs)
+
+
+RESTART_NOTE = (". Браузер уже был запущен: новое окно открылось в старом процессе, и флаг доступности"
+                " веб-страниц не применился. Чтобы страницы были видны через дерево доступности,"
+                " перезапусти браузер полностью: закрой все его окна и запусти снова.")
+
+
+_ATOMS = ("_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_CLASS", "_NET_WM_NAME", "WM_NAME")
+
+
+def class_and_title(props: dict[str, str]) -> tuple[str | None, str | None]:
+    """("instance.Class", title) from xprop properties; None where a property is missing."""
+    classes = xprop_strings(props.get("WM_CLASS", ""))
+    names = xprop_strings(props.get("_NET_WM_NAME", "")) or xprop_strings(props.get("WM_NAME", ""))
+    return (".".join(classes) if classes else None), (names[0] if names else None)
 
 
 class _XSSInfo(ctypes.Structure):
@@ -163,6 +244,9 @@ def _idle_reader():
 class X11Backend(Backend):
     name = "x11"
     doctor_covers_screenshot = True
+    doctor_covers_takeover = True  # doctor() reports the libXss idle detector
+    cursor_is_real = True  # xdotool getmouselocation reads the real pointer
+    active_is_known = True  # _NET_ACTIVE_WINDOW via xdotool getactivewindow
 
     def __init__(self) -> None:
         x11_env()
@@ -188,7 +272,7 @@ class X11Backend(Backend):
 
     # ---------------- input ----------------
     def move(self, x: int, y: int) -> None:
-        xdo("mousemove", "--sync", str(x), str(y))
+        xdo("mousemove", str(x), str(y))
 
     def click(self, x, y, button="left", clicks=1, modifiers=None) -> None:
         b = {"left": "1", "middle": "2", "right": "3"}.get(button)
@@ -199,7 +283,7 @@ class X11Backend(Backend):
             for m in modifiers or []:
                 xdo("keydown", X_KEYS.get(m, m))
                 pressed.append(X_KEYS.get(m, m))
-            xdo("mousemove", "--sync", str(x), str(y), "click", "--repeat", str(max(1, min(clicks, 3))),
+            xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(clicks, 3))),
                 "--delay", "80", b)
         finally:
             for m in reversed(pressed):
@@ -213,7 +297,7 @@ class X11Backend(Backend):
         b = {"up": "4", "down": "5", "left": "6", "right": "7"}.get(direction)
         if b is None:
             raise BackendError("direction: up, down, left или right")
-        xdo("mousemove", "--sync", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
+        xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
 
     def keys(self, combos: list[str]) -> None:
         for c in combos:  # validate first so nothing half-happens
@@ -236,7 +320,9 @@ class X11Backend(Backend):
             targets = run("xclip", "-selection", selection, "-o", "-t", "TARGETS", timeout=2).split()
         except BackendError:
             return None
-        for t in ("image/png", "text/html", "UTF8_STRING", "STRING"):
+        # Plain text before HTML: an HTML-only restore would paste markup into plain-text fields
+        # (rich formatting of a copied fragment is lost on restore, plain text survives).
+        for t in ("image/png", "UTF8_STRING", "STRING", "text/html"):
             if t in targets:
                 try:
                     p = subprocess.run(["xclip", "-selection", selection, "-o", "-t", t], capture_output=True, timeout=3)
@@ -301,11 +387,11 @@ class X11Backend(Backend):
 
     @staticmethod
     def _props_all(wids: list[str]) -> dict[str, dict[str, str]]:
-        """_NET_WM_WINDOW_TYPE and _NET_WM_STATE of every window: one xprop each, run in parallel."""
+        """Type, state, class and title of every window: one xprop each, run in parallel."""
         procs = {}
         for wid in wids:
             try:
-                procs[wid] = subprocess.Popen(["xprop", "-id", wid, "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"],
+                procs[wid] = subprocess.Popen(["xprop", "-id", wid, *_ATOMS],
                                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                               stderr=subprocess.DEVNULL)
             except FileNotFoundError:
@@ -342,8 +428,10 @@ class X11Backend(Backend):
             else:
                 raise BackendError(f"оконный менеджер не отвечает (wmctrl): {err[:300] or p.returncode}")
         else:
-            rows = [parts for parts in (line.split(None, 9) for line in p.stdout.decode(errors="replace").splitlines())
-                    if len(parts) >= 9]
+            # split("\n"), not splitlines(): a U+2028 in a title would start a fake row; a raw newline
+            # in a title gives a continuation line, dropped since it does not start with a hex id.
+            rows = [parts for parts in (line.split(None, 9) for line in p.stdout.decode(errors="replace").split("\n"))
+                    if len(parts) >= 9 and _HEX_ID.fullmatch(parts[0])]
         if not rows:
             return []
         try:
@@ -359,7 +447,11 @@ class X11Backend(Backend):
             if "DESKTOP" in wtype or "DOCK" in wtype:
                 continue
             geo = tree.get(int(wid, 16)) or self._abs_geometry(wid) or (int(x), int(y), int(w), int(h))
-            res.append({"id": wid, "title": parts[9] if len(parts) > 9 else "", "app": cls, "pid": int(pid),
+            # Class and title from xprop: a WM_CLASS with spaces shifts the columns of the wmctrl line.
+            # The wmctrl text is only a fallback when xprop gave nothing (timeout).
+            xcls, xtitle = class_and_title(pr)
+            title = xtitle if xtitle is not None else (parts[9] if len(parts) > 9 else "")
+            res.append({"id": wid, "title": sanitize(title), "app": sanitize(xcls or cls), "pid": int(pid),
                         "x": geo[0], "y": geo[1], "w": geo[2], "h": geo[3], "active": int(wid, 16) == active,
                         "hidden": "HIDDEN" in pr.get("_NET_WM_STATE", ""), "desk": int(desk)})
         return res
@@ -377,18 +469,15 @@ class X11Backend(Backend):
             info = run("xprop", "-id", wid, "_NET_WM_DESKTOP", "_NET_WM_PID", "WM_CLASS", "_NET_WM_NAME", "WM_NAME",
                        timeout=3, check=False)
             vals: dict[str, str] = {}
-            for line in info.splitlines():
+            for line in info.split("\n"):
                 name, sep, val = line.partition("=")
                 if sep:
                     vals[name.split("(")[0].strip()] = val.strip()
             def num(key: str, default: str, vals: dict = vals) -> str:
                 v = vals.get(key, "")
                 return v if v.lstrip("-").isdigit() else default
-            classes = [c.strip().strip('"') for c in vals.get("WM_CLASS", "").split(",") if c.strip()]
-            cls = ".".join(classes) if classes else "N/A"
-            title = vals.get("_NET_WM_NAME") or vals.get("WM_NAME") or ""
-            if title.startswith('"') and title.endswith('"'):
-                title = title[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape", "replace")
+            xcls, title = class_and_title(vals)
+            cls, title = xcls or "N/A", title or ""
             desk = vals.get("_NET_WM_DESKTOP", "0")
             desk = str(int(desk) - 2**32) if desk.isdigit() and int(desk) >= 2**31 else num("_NET_WM_DESKTOP", "0")
             rows.append([wid, desk, num("_NET_WM_PID", "0"), "0", "0", "0", "0", cls, "-", title])
@@ -426,22 +515,30 @@ class X11Backend(Backend):
             if argv and not (is_chromium_like(target) or is_chromium_like(desktop_entry.desktop_program(argv))):
                 argv = None
             if argv:
+                running = chromium_running(argv[0], _procs())
                 spawn(*argv, "--force-renderer-accessibility")
-                return f"запущено {target} с доступностью веб-страниц"
+                return f"запущено {target} с доступностью веб-страниц" + (RESTART_NOTE if running else "")
             spawn("gtk-launch", target)
             more = f" (ещё похожие: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
             return f"запущено {target}.desktop{more}"
         if shutil.which(app):
             extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
+            running = bool(extra) and chromium_running(app, _procs())
             spawn(app, *extra)
-            return f"запущена программа {app}"
+            return f"запущена программа {app}" + (RESTART_NOTE if running else "")
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
 
     # ---------------- accessibility ----------------
-    def _atspi(self, w: dict, *args: str) -> dict:
-        env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
+    def _atspi(self, w: dict, *args: str, req: dict | None = None) -> dict:
+        """Run atspi.py: argv MODE PID TITLE [PATH ROLE NAME REF]; text only as stdin JSON (never
+        argv: `ps` shows argv). stdin is always given: inheriting ours would let the helper read
+        the MCP stream."""
+        left, right, top, bottom = self._frame_extents(w["id"]) if w.get("id") else (0, 0, 0, 0)
+        env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}',
+                   ATSPI_CONTENT=f'{w["x"] + left},{w["y"] + top},{w["w"] - left - right},{w["h"] - top - bottom}')
         try:
             p = subprocess.run([self._sys_py, "-I", str(atspi_path()), args[0], str(w["pid"]), w["title"], *args[1:]],
+                               input=json.dumps(req or {}, ensure_ascii=False).encode(),
                                capture_output=True, timeout=30, env=env)
         except subprocess.TimeoutExpired:
             raise BackendError("дерево доступности не ответило за 30 с")
@@ -449,6 +546,20 @@ class X11Backend(Backend):
             return json.loads(p.stdout.decode())
         except json.JSONDecodeError:
             raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'пустой ответ'}")
+
+    @staticmethod
+    def _frame_extents(wid: str) -> tuple[int, int, int, int]:
+        """_GTK_FRAME_EXTENTS (left, right, top, bottom): the CSD shadow inside the X window."""
+        try:
+            out = run("xprop", "-id", wid, "_GTK_FRAME_EXTENTS", timeout=2, check=False)
+        except BackendError:
+            return 0, 0, 0, 0
+        vals = [v.strip() for v in out.partition("=")[2].split(",")]
+        return tuple(int(v) for v in vals) if len(vals) == 4 and all(v.isdigit() for v in vals) else (0, 0, 0, 0)
+
+    @staticmethod
+    def _item_args(item: dict) -> tuple[str, ...]:
+        return tuple(str(item.get(k) or "") for k in ("path", "role", "name", "ref"))
 
     def a11y_tree(self, window, query="", role=""):
         r = self._atspi(window, "tree", query, role)
@@ -459,12 +570,17 @@ class X11Backend(Backend):
     def a11y_act(self, window, item):
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "act", item["path"], item["role"], item["name"])
+        return self._atspi(window, "act", *self._item_args(item))
 
     def a11y_set_text(self, window, item, text):
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "set", item["path"], item["role"], item["name"], text)
+        return self._atspi(window, "set", *self._item_args(item), req={"text": text})
+
+    def a11y_focus(self, window, item):
+        if item.get("role") == "password text":
+            return {"error": "password"}
+        return self._atspi(window, "focus", *self._item_args(item))
 
     def a11y_text(self, window):
         r = self._atspi(window, "text")
@@ -473,10 +589,58 @@ class X11Backend(Backend):
         return r.get("text", "")
 
     # ---------------- misc ----------------
+    def release_all(self) -> None:
+        """Release mouse buttons 1-3 and every modifier; each step on its own, errors ignored."""
+        for cmd in [("mouseup", b) for b in "123"] + [("keyup", k) for k in ("ctrl", "alt", "shift", "super")]:
+            try:
+                subprocess.run(["xdotool", *cmd], capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         return self._idle() if self._idle else None
 
-    def doctor(self):
+    def _a11y_enabled(self) -> tuple[bool | None, str]:
+        """org.a11y.Status IsEnabled on the session bus (the AT-SPI switch toolkits look at)."""
+        try:
+            p = subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+                                "--method", "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled"],
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
+        except FileNotFoundError:
+            return None, "нет gdbus: не проверено (sudo apt install libglib2.0-bin)"
+        except subprocess.TimeoutExpired:
+            return False, "шина доступности не ответила за 5 с"
+        out = (getattr(p, "stdout", b"") or b"").decode(errors="replace")
+        if p.returncode != 0:
+            return False, "нет шины доступности org.a11y.Bus: установи at-spi2-core и перезайди в сеанс"
+        if "true" in out:
+            return True, "включено"
+        return False, ("выключено: gsettings set org.gnome.desktop.interface toolkit-accessibility true, "
+                       "затем перезапусти приложения")
+
+    def _probe_mouse(self) -> tuple[bool, str]:
+        """Move the pointer 10 px and back, reading the position each time. Moves the real mouse."""
+        try:
+            x, y = self.cursor()
+            root = self.monitors()[0]
+            tx = x + 10 if x + 10 < root["left"] + root["width"] else x - 10
+            try:
+                self.move(tx, y)
+                time.sleep(0.1)
+                got = self.cursor()
+            finally:
+                self.move(x, y)
+            if got == (tx, y):
+                return True, "указатель сдвинулся на 10 px и вернулся"
+            return False, f"указатель не сдвинулся: ждали {(tx, y)}, получили {got}"
+        except Exception as e:
+            return False, f"проверка мыши не удалась: {e}"
+
+    def doctor(self, probe_mouse: bool | None = None):
+        """[(check, ok, detail)], ok True/False, or None when not verified. probe_mouse moves the real
+        pointer (10 px and back); by default only when env DESKTOP_DOCTOR_PROBE=1."""
+        if probe_mouse is None:
+            probe_mouse = os.environ.get("DESKTOP_DOCTOR_PROBE") == "1"
         rows = [("сеанс X11", bool(os.environ.get("DISPLAY")),
                  f'DISPLAY={os.environ.get("DISPLAY")}, XDG_SESSION_TYPE={os.environ.get("XDG_SESSION_TYPE")}')]
         for tool, pkg in (("xdotool", "xdotool"), ("xclip", "xclip"), ("wmctrl", "wmctrl"), ("xprop", "x11-utils"),
@@ -489,6 +653,10 @@ class X11Backend(Backend):
             rows.append(("снимок экрана", img.size == (32, 32), f"mss, проверен снимок {img.width}x{img.height}"))
         except Exception as e:
             rows.append(("снимок экрана", False, f"mss не снимает экран: {e}"))
+        if probe_mouse:
+            rows.append(("мышь (xdotool)", *self._probe_mouse()))
+        else:
+            rows.append(("мышь (xdotool)", None, "не проверено: проверка двигает указатель, включи DESKTOP_DOCTOR_PROBE=1"))
         rows.append(("детектор человека (libXss)", self._idle is not None,
                      "работает" if self._idle else "нет libXss: пауза при вмешательстве не сработает"))
         try:
@@ -496,4 +664,5 @@ class X11Backend(Backend):
             rows.append(("AT-SPI (pyatspi)", p.returncode == 0, self._sys_py if p.returncode == 0 else "sudo apt install python3-pyatspi"))
         except Exception as e:
             rows.append(("AT-SPI (pyatspi)", False, str(e)))
+        rows.append(("AT-SPI включено (org.a11y.Status IsEnabled)", *self._a11y_enabled()))
         return rows
