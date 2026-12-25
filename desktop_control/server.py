@@ -1277,6 +1277,67 @@ def batch(actions: list[dict], look: bool = True):
     return text
 
 
+WAIT_FOR_POLL = 0.3  # how often wait_for looks again
+
+
+def in_region(it: dict, region: tuple[int, int, int, int] | None) -> bool:
+    """Whether the center of element `it` (real pixels) lies in region (left, top, w, h)."""
+    if region is None:
+        return True
+    if it.get("w", 0) <= 0:
+        return False
+    cx, cy = it["x"] + it["w"] / 2, it["y"] + it["h"] / 2
+    return region[0] <= cx < region[0] + region[2] and region[1] <= cy < region[1] + region[3]
+
+
+@tool(READ)
+def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
+             x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None) -> str:
+    """Wait until an element appears, instead of guessing with wait + screenshot. Looks in the
+    accessibility tree like ui_find (text: part of the name, role: e.g. "push button"); when text
+    is given and the tree has no match, also reads the screen (or the region x0,y0,x1,y1) with OCR.
+    window: id or title/app part, empty = active window. timeout: 0-30 s. Returns the numbered
+    matches, ready for ui_click, or "not found". Stops if the human takes over."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_WAIT:
+        raise BackendError(f"wait_for: timeout must be 0 to {MAX_WAIT:g} s, not {timeout!r}")
+    if not text and not role:
+        raise BackendError("wait_for: give text or role (or both)")
+    region = None
+    if None not in (x0, y0, x1, y1):
+        (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
+        region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    t0, napped, tree_error = time.monotonic(), 0.0, ""
+    use_ocr = bool(text) and OCR.available()
+    while True:
+        check_cancel()
+        guard()
+        elapsed = max(time.monotonic() - t0, napped)
+        try:
+            t = load_tree(window, text, role)
+            items = [i for i in t["items"] if in_region(i, region)]
+            if items:
+                if region is not None:
+                    t["items"], t["total"] = items, len(items)
+                return f"found after {elapsed:.1f} s\n" + format_tree(t)
+        except BackendError as e:
+            tree_error = str(e)
+        if use_ocr:
+            t = load_ocr(text, region)
+            if t["items"]:
+                return f"found after {elapsed:.1f} s\n" + format_tree(t)
+        _state["tree"] = None
+        elapsed = max(time.monotonic() - t0, napped)
+        if elapsed >= timeout:
+            break
+        step = min(WAIT_FOR_POLL, timeout - elapsed)
+        nap(step)
+        napped += step
+    what = " ".join(x for x in (f'"{text}"' if text else "", role) if x)
+    note = f" (accessibility tree: {tree_error})" if tree_error else ""
+    how = "accessibility tree or OCR" if use_ocr else "accessibility tree"
+    return f"{what} not found within {timeout:g} s ({how}){note}: take a screenshot to see what is there"
+
+
 @tool(READ)
 def wait(seconds: float = 1.0) -> str:
     """Wait for the UI to settle (0-30 s; more is an error, call wait again). Stops with an error
