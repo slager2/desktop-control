@@ -138,3 +138,98 @@ def test_transport_rejects_newlines_inside_a_command(monkeypatch):
     b = kde(monkeypatch)
     with pytest.raises(BackendError):
         b._dotool("click left\nkey ctrl+w")
+
+
+# ---------------- buttons, clicks, wheel ----------------
+
+def test_kde_click_double_click_and_right_click(monkeypatch):
+    b = kde(monkeypatch)
+    sent = record(monkeypatch, b)
+    b.click(960, 540, clicks=2)
+    assert sent == ["mouseto 0.500000 0.500000", "click left", "click left"]
+    sent.clear()
+    b.click(960, 540, button="right")
+    assert sent[1:] == ["click right"]
+
+
+def test_kde_modifier_click_holds_and_always_releases(monkeypatch):
+    b = kde(monkeypatch)
+    sent = []
+
+    def send(*lines):
+        sent.extend(lines)
+        if lines[0].startswith("click"):
+            raise BackendError("boom")
+    monkeypatch.setattr(b, "_dotool", send)
+    with pytest.raises(BackendError):
+        b.click(10, 10, modifiers=["ctrl", "shift"])
+    assert sent[1] == "keydown k:29 k:42"
+    assert sent[-1] == "keyup k:42 k:29"  # released despite the failed click
+
+
+def test_unknown_modifier_or_button_raises_before_anything_is_sent(monkeypatch):
+    b = kde(monkeypatch)
+    sent = record(monkeypatch, b)
+    with pytest.raises(BackendError):
+        b.click(10, 10, modifiers=["hyper"])
+    with pytest.raises(BackendError):
+        b.click(10, 10, button="back")
+    with pytest.raises(BackendError):
+        b.button("back", True)
+    assert sent == []
+
+
+def test_kde_button_down_up_for_drag(monkeypatch):
+    b = kde(monkeypatch)
+    sent = record(monkeypatch, b)
+    b.button("left", True)
+    b.button("left", False)
+    b.button("middle", True)
+    assert sent == ["buttondown left", "buttonup left", "buttondown middle"]
+
+
+@pytest.mark.parametrize("direction,line", [("up", "wheel 1"), ("down", "wheel -1"),
+                                            ("left", "hwheel -1"), ("right", "hwheel 1")])
+def test_kde_scroll_sign_convention(monkeypatch, direction, line):
+    # dotool 1.6: `wheel N` writes REL_WHEEL = N (evdev: positive scrolls up), `hwheel N` writes
+    # REL_HWHEEL = N (positive scrolls right). Verify live on KDE: see the report checklist.
+    b = kde(monkeypatch)
+    sent = record(monkeypatch, b)
+    b.scroll(960, 540, direction, 3)
+    assert sent == ["mouseto 0.500000 0.500000"] + [line] * 3
+
+
+def test_sway_with_dotool_uses_it_for_buttons_and_wheel_but_moves_natively(monkeypatch):
+    b = make(monkeypatch, "sway")
+    b._mon_cache = (float("inf"), ROOT)
+    monkeypatch.setattr(b, "_has", lambda tool: tool == "dotool")
+    monkeypatch.setattr(wl.time, "sleep", lambda s: None)
+    runs = []
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: runs.append(cmd) or b"")
+    sent = record(monkeypatch, b)
+    b.scroll(100, 100, "down", 2)
+    b.button("left", True)
+    b.click(5, 5, modifiers=["ctrl"])
+    assert all(c[:4] == ("swaymsg", "seat", "-", "cursor") and c[4] == "set" for c in runs)
+    assert sent == ["wheel -1", "wheel -1", "buttondown left", "keydown k:29", "click left", "keyup k:29"]
+
+
+def test_sway_without_dotool_keeps_seat_cursor_buttons(monkeypatch):
+    b = make(monkeypatch, "sway")
+    b._mon_cache = (float("inf"), ROOT)
+    monkeypatch.setattr(wl.time, "sleep", lambda s: None)
+    runs = []
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: runs.append(cmd) or b"")
+    b.scroll(100, 100, "up", 1)
+    assert ("swaymsg", "seat", "-", "cursor", "press", "button4") in runs
+
+
+def test_hyprland_with_dotool_clicks_through_it(monkeypatch):
+    b = make(monkeypatch, "hyprland")
+    monkeypatch.setattr(b, "_has", lambda tool: tool == "dotool")
+    monkeypatch.setattr(wl.time, "sleep", lambda s: None)
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: b"ok" if cmd[1] == "dispatch" else b"5,5")
+    monkeypatch.setattr(b, "_ydo_checked", lambda *a: pytest.fail("ydotool used although dotool exists"))
+    sent = record(monkeypatch, b)
+    b.click(5, 5)
+    assert sent == ["click left"]

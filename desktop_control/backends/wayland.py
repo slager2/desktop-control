@@ -701,6 +701,10 @@ class WaylandBackend(Backend):
         codes = [EVDEV[m] for m in mods if m in EVDEV]
         if not codes:
             return
+        if self._has("dotool"):  # k:CODE is unambiguous on any layout; press in order, release reversed
+            order = codes if down else list(reversed(codes))
+            self._dotool(("keydown " if down else "keyup ") + " ".join(f"k:{c}" for c in order))
+            return
         if self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x не умеет держать модификаторы: поставь ydotool >= 1.0")
         self._ydo_checked("key", *[f"{c}:{1 if down else 0}" for c in (codes if down else reversed(codes))])
@@ -709,7 +713,11 @@ class WaylandBackend(Backend):
         idx = {"left": 0, "right": 1, "middle": 2}.get(button)
         if idx is None:
             raise BackendError("button: left, right или middle")
-        if self.compositor == "sway":
+        if self._has("dotool"):
+            self._dotool(f"button{'down' if down else 'up'} {button}")
+        elif self.compositor == "kde":
+            raise self._no_dotool()
+        elif self.compositor == "sway":
             self._run("swaymsg", "seat", "-", "cursor", "press" if down else "release", f"button{(1, 3, 2)[idx]}")
         elif self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x не умеет держать кнопку мыши (drag): поставь ydotool >= 1.0")
@@ -730,7 +738,11 @@ class WaylandBackend(Backend):
             if mods:
                 self._hold(mods, True)
                 held = True
-            for i in range(max(1, min(clicks, 3))):
+            n = max(1, min(clicks, 3))
+            if self._has("dotool"):  # one write: dotool spaces clicks by 30 ms, a sure double click
+                self._dotool(*[f"click {button}"] * n)
+                n = 0
+            for i in range(n):
                 if i:
                     time.sleep(0.08)
                 if self.compositor == "sway":
@@ -753,6 +765,12 @@ class WaylandBackend(Backend):
             raise BackendError("direction: up, down, left или right")
         self.move(x, y)
         n = max(1, min(amount, 30))
+        if self._has("dotool"):
+            # dotool 1.6 writes `wheel N` as REL_WHEEL = N and `hwheel N` as REL_HWHEEL = N: by the
+            # evdev convention positive is up / right. (Read from dotool's source, not yet seen live.)
+            line = {"up": "wheel 1", "down": "wheel -1", "left": "hwheel -1", "right": "hwheel 1"}[direction]
+            self._dotool(*[line] * n)
+            return
         if self.compositor == "sway":  # sway maps button4..7 to wheel axis events
             b = {"up": "button4", "down": "button5", "left": "button6", "right": "button7"}[direction]
             for _ in range(n):
