@@ -63,6 +63,7 @@ from urllib.parse import unquote, urlparse
 from PIL import Image
 
 from .. import desktop_entry
+from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
 from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
@@ -1037,6 +1038,10 @@ class WaylandBackend(Backend):
 
     # ---------------- windows ----------------
     def windows(self) -> list[dict]:
+        """Open windows. Titles and app names are free text from other programs: sanitized."""
+        return [{**w, "title": sanitize(w["title"]), "app": sanitize(w["app"])} for w in self._windows()]
+
+    def _windows(self) -> list[dict]:
         if self.compositor == "sway":
             return parse_sway_tree(self._json("swaymsg", "-r", "-t", "get_tree"))
         if self.compositor == "hyprland":
@@ -1309,7 +1314,12 @@ class WaylandBackend(Backend):
 
     def terminal_paste_combo(self) -> str | None:
         try:
-            app = next((w["app"] for w in self.windows() if w["active"]), "").casefold()
+            if self.compositor == "kde" and self._has("kdotool"):  # two calls, not the whole list
+                k = lambda *a: self._run("kdotool", *a, timeout=5, check=False).decode().strip()  # noqa: E731
+                wid = k("getactivewindow")
+                app = k("getwindowclassname", wid).casefold() if wid else ""
+            else:
+                app = next((w["app"] for w in self.windows() if w["active"]), "").casefold()
         except BackendError:
             return None
         if any(t in app for t in LEGACY_TERMINALS):

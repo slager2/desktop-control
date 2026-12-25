@@ -98,3 +98,22 @@ def test_cheap_frames_on_other_backends():
     assert windows.WindowsBackend.cheap_frames is True
     assert macos.MacBackend.cheap_frames is True
     assert wl.WaylandBackend.doctor_covers_screenshot is True
+
+
+def test_kde_terminal_check_asks_only_for_the_active_window(monkeypatch):
+    b, _ = _shots(monkeypatch, "kde", {"kdotool"})
+    calls = []
+
+    def run(*cmd, **k):
+        calls.append(cmd)
+        return {"getactivewindow": b"{w1}\n", "getwindowclassname": b"org.kde.konsole\n"}[cmd[1]]
+    monkeypatch.setattr(b, "_run", run)
+    assert b.terminal_paste_combo() == "ctrl+shift+v"
+    assert calls == [("kdotool", "getactivewindow"), ("kdotool", "getwindowclassname", "{w1}")]
+
+
+def test_window_titles_are_sanitized(monkeypatch):
+    b, _ = _shots(monkeypatch, "sway", {"grim"})
+    monkeypatch.setattr(b, "_windows", lambda: [{"id": 1, "title": "a\nb\x1b[31m", "app": "x\ny", "active": True}])
+    w = b.windows()[0]
+    assert "\n" not in w["title"] + w["app"] and "\x1b" not in w["title"]
