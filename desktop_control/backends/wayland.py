@@ -1080,7 +1080,7 @@ class WaylandBackend(Backend):
     def a11y_act(self, window: dict, item: dict) -> dict:
         if item.get("role") == "password text":
             return {"error": "password"}
-        r = self._atspi(window, "act", item["path"], item["role"], item["name"])
+        r = self._atspi(window, "act", item["path"], item["role"], item["name"], item.get("ref", ""))
         if not r.get("ok") and "x" in r:
             r = _fix_items([r], window)[0]
             r.setdefault("x", 0)
@@ -1092,7 +1092,19 @@ class WaylandBackend(Backend):
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "set", item["path"], item["role"], item["name"], text)
+        return self._atspi(window, "set", item["path"], item["role"], item["name"], text, item.get("ref", ""))
+
+    def a11y_focus(self, window: dict, item: dict) -> dict:
+        """Focus the element through the helper's "focus" mode (it compares path, role, name and
+        ref, grabs focus and reads STATE_FOCUSED back): {"ok": True} only when confirmed."""
+        if item.get("role") == "password text":
+            return {"error": "password"}
+        r = self._atspi(window, "focus", item["path"], item["role"], item["name"], item.get("ref", ""))
+        if r.get("error"):
+            return r
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error") or "элемент не подтвердил фокус"}
+        return {"ok": True}
 
     def a11y_text(self, window: dict) -> str:
         r = self._atspi(window, "text")

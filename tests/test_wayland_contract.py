@@ -65,3 +65,56 @@ def test_release_all_survives_anything(monkeypatch):
     b = make(monkeypatch, "kde")
     monkeypatch.setattr(b, "_has", lambda tool: (_ for _ in ()).throw(RuntimeError("weird")))
     b.release_all()
+
+
+# ---------------- AT-SPI: focus and ref ----------------
+
+WIN = {"id": "1", "title": "Form", "pid": 42, "x": 0, "y": 0, "w": 800, "h": 600}
+ITEM = {"path": "0/3/1", "role": "entry", "name": "Поиск", "ref": "/org/a11y/atspi/accessible/77"}
+
+
+def helper(monkeypatch, b, reply):
+    calls = []
+    monkeypatch.setattr(b, "_atspi", lambda w, *args: calls.append(args) or dict(reply))
+    return calls
+
+
+def test_a11y_focus_calls_helper_focus_mode_with_ref(monkeypatch):
+    b = make(monkeypatch, "kde")
+    calls = helper(monkeypatch, b, {"ok": True})
+    assert b.a11y_focus(WIN, ITEM) == {"ok": True}
+    assert calls == [("focus", "0/3/1", "entry", "Поиск", "/org/a11y/atspi/accessible/77")]
+
+
+def test_a11y_focus_failure_and_stale(monkeypatch):
+    b = make(monkeypatch, "kde")
+    helper(monkeypatch, b, {"ok": False})
+    r = b.a11y_focus(WIN, ITEM)
+    assert r["ok"] is False and r["error"]
+    helper(monkeypatch, b, {"error": "stale"})
+    assert b.a11y_focus(WIN, ITEM) == {"error": "stale"}
+
+
+def test_a11y_focus_without_ref_and_never_on_password(monkeypatch):
+    b = make(monkeypatch, "kde")
+    calls = helper(monkeypatch, b, {"ok": True})
+    b.a11y_focus(WIN, {k: v for k, v in ITEM.items() if k != "ref"})
+    assert calls == [("focus", "0/3/1", "entry", "Поиск", "")]
+    assert b.a11y_focus(WIN, dict(ITEM, role="password text")) == {"error": "password"}
+
+
+def test_act_and_set_pass_ref_last(monkeypatch):
+    b = make(monkeypatch, "kde")
+    calls = helper(monkeypatch, b, {"ok": True})
+    b.a11y_act(WIN, ITEM)
+    b.a11y_set_text(WIN, ITEM, "текст")
+    assert calls == [("act", "0/3/1", "entry", "Поиск", "/org/a11y/atspi/accessible/77"),
+                     ("set", "0/3/1", "entry", "Поиск", "текст", "/org/a11y/atspi/accessible/77")]
+
+
+def test_tree_keeps_ref_from_helper(monkeypatch):
+    b = make(monkeypatch, "kde")
+    helper(monkeypatch, b, {"window": "Form", "total": 1, "items": [
+        {"path": "0/1", "role": "push button", "name": "OK", "states": [], "x": 10, "y": 10, "w": 50, "h": 20,
+         "ref": "/org/a11y/atspi/accessible/5"}]})
+    assert b.a11y_tree(WIN)["items"][0]["ref"] == "/org/a11y/atspi/accessible/5"
