@@ -1,8 +1,8 @@
 """The X11 backend passes the element in argv (PATH ROLE NAME REF) and any text as JSON on stdin:
-text typed into a field must never show up in `ps` (argv is world-readable)."""
+text typed into a field must never show up in `ps` (argv is world-readable). The helper runs as a
+persistent worker now, so the request is captured at the client call (argv, stdin, env)."""
 import json
 import sys
-import types
 
 from desktop_control.backends import x11
 from desktop_control.backends.x11 import X11Backend
@@ -14,10 +14,11 @@ ITEM = {"path": "0.1", "role": "entry", "name": "Поле", "ref": "/org/a11y/at
 def capture(monkeypatch, reply=b'{"ok": true, "value": "v", "match": true}'):
     calls = []
 
-    def fake_run(cmd, **kw):
-        calls.append((cmd, kw))
-        return types.SimpleNamespace(returncode=0, stdout=reply, stderr=b"")
-    monkeypatch.setattr(x11.subprocess, "run", fake_run)
+    def fake_call(argv, stdin, env, timeout):
+        # the shape the one-shot helper used to get: [python, -I, atspi.py, *argv] and kw input/env
+        calls.append((["python", "-I", "atspi.py", *argv], {"input": json.dumps(stdin), "env": env}))
+        return json.loads(reply)
+    monkeypatch.setattr(x11, "atspi_call", fake_call)
     monkeypatch.setattr(X11Backend, "_frame_extents", staticmethod(lambda wid: (0, 0, 0, 0)), raising=False)
     b = X11Backend.__new__(X11Backend)
     b._sys_py = sys.executable

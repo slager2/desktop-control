@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
-import json
 import os
 import re
 import shutil
@@ -30,6 +29,7 @@ from PIL import Image
 from .. import desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
+from ..atspi_client import call as atspi_call
 from ..keys import NAMED, PUNCT_NAMES, split
 from . import xlib
 from .base import Backend, BackendError, terminal_line
@@ -749,18 +749,11 @@ class X11Backend(Backend):
         argv: `ps` shows argv). stdin is always given: inheriting ours would let the helper read
         the MCP stream."""
         left, right, top, bottom = self._frame_extents(w["id"]) if w.get("id") else (0, 0, 0, 0)
-        env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}',
-                   ATSPI_CONTENT=f'{w["x"] + left},{w["y"] + top},{w["w"] - left - right},{w["h"] - top - bottom}')
-        try:
-            p = subprocess.run([self._sys_py, "-I", str(atspi_path()), args[0], str(w["pid"]), w["title"], *args[1:]],
-                               input=json.dumps(req or {}, ensure_ascii=False).encode(),
-                               capture_output=True, timeout=30, env=env)
-        except subprocess.TimeoutExpired:
-            raise BackendError("the accessibility tree did not respond within 30 s")
-        try:
-            return json.loads(p.stdout.decode())
-        except json.JSONDecodeError:
-            raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'empty reply'}")
+        env = {"ATSPI_GEOM": f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}',
+               "ATSPI_CONTENT": f'{w["x"] + left},{w["y"] + top},{w["w"] - left - right},{w["h"] - top - bottom}'}
+        # One long-lived helper process (JSON lines) instead of a fresh python per call (~85 ms
+        # -> ~6 ms per tree); one-shot fallback on timeout. Secrets travel in the stdin field.
+        return atspi_call([args[0], str(w["pid"]), w["title"], *args[1:]], req or {}, env, 30)
 
     @staticmethod
     def _frame_extents(wid: str) -> tuple[int, int, int, int]:
