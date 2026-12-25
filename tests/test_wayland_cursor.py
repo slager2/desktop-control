@@ -102,3 +102,42 @@ def test_unreadable_pointer_after_move_is_an_error_not_a_guess(monkeypatch):
     with pytest.raises(BackendError):
         b.click(100, 100)
     assert not any(ln.startswith("click") for ln in sent)
+
+
+def test_one_kdotool_call_per_check_and_no_settle_sleep_after_a_verified_move(monkeypatch):
+    calls = {"n": 0}
+
+    def pointer():
+        calls["n"] += 1
+        return "X=960\nY=540\n"
+    b, sent, clock = kde(monkeypatch, pointer)
+    assert b.cursor_is_real  # the probe: one call, cached
+    calls["n"] = 0
+    b.click(960, 540)
+    assert calls["n"] == 1  # the pointer was already there: exactly one read
+    assert clock.t == 0  # verified position: no blind sleep before the click
+    assert sent == ["mouseto 0.500000 0.500000", "click left"]
+    calls["n"] = 0
+    b.cursor()
+    assert calls["n"] == 1
+
+
+def test_waiting_for_the_pointer_reads_it_once_per_poll(monkeypatch):
+    answers = iter(["X=0\nY=0\n"] * 3 + ["X=960\nY=540\n"])
+    seen = []
+
+    def pointer():
+        seen.append(clock_ref[0].t)
+        return next(answers, "X=960\nY=540\n")
+    clock_ref = []
+    b, sent, clock = kde(monkeypatch, pointer)
+    clock_ref.append(clock)
+    b._cursor_real = True  # skip the probe
+    b.move(960, 540)
+    assert len(seen) == 4 and len(set(seen)) == 4  # one read per 20 ms poll, never two at once
+
+
+def test_unverified_click_keeps_its_short_settle(monkeypatch):
+    b, sent, clock = kde(monkeypatch, lambda: "X=1\nY=1\n", tools=("dotool",))  # no kdotool: blind
+    b.click(960, 540)
+    assert 0 < clock.t <= 0.05 and sent[-1] == "click left"

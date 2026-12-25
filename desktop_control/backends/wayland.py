@@ -844,7 +844,8 @@ class WaylandBackend(Backend):
         if bad:
             raise BackendError(f"unknown modifiers: {bad}")
         self.move(x, y)
-        time.sleep(0.03)
+        if not self.cursor_is_real:  # a verified move already saw the pointer arrive: no blind wait
+            time.sleep(0.03)
         held = holder = None
         try:
             if mods and self._use_wtype_holder():

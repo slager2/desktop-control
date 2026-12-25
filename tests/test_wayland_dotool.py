@@ -233,3 +233,17 @@ def test_hyprland_with_dotool_clicks_through_it(monkeypatch):
     sent = record(monkeypatch, b)
     b.click(5, 5)
     assert sent == ["click left"]
+
+
+def test_own_dotool_sleeps_only_once_for_device_creation(monkeypatch):
+    b = kde(monkeypatch)
+    monkeypatch.setattr(b, "_dotoold_pipe", lambda: None)
+    sleeps = []
+    monkeypatch.setattr(wl.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: FakeProc())
+    b._dotool("mouseto 0.1 0.1")
+    assert sleeps == [wl.DOTOOL_INIT_DELAY]
+    for _ in range(20):
+        b._dotool("mouseto 0.5 0.5", "click left")
+        b.scroll(960, 540, "down", 3)
+    assert sleeps == [wl.DOTOOL_INIT_DELAY]  # no per-command sleep afterwards
