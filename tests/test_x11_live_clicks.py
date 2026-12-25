@@ -37,6 +37,38 @@ root.mainloop()
 '''
 
 
+GTK_COUNTER = r'''
+import json, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+w = Gtk.Window(title="dc-click-counter")
+w.set_default_size(300, 200)
+w.move(150, 150)
+w.set_keep_above(True)
+area = Gtk.EventBox()
+area.connect("button-press-event", lambda *a: print("PRESS", flush=True) if a[1].type == 4 else None)
+w.add(area)
+w.connect("destroy", Gtk.main_quit)
+def report():
+    win = area.get_window()
+    _, x, y = win.get_origin()
+    a = area.get_allocation()
+    print(json.dumps({"x": x, "y": y, "w": a.width, "h": a.height}), flush=True)
+    return False
+w.show_all()
+GLib.timeout_add(400, report)
+GLib.timeout_add(30000, Gtk.main_quit)
+Gtk.main()
+'''
+
+
+def _gtk_python() -> str | None:
+    py = "/usr/bin/python3"
+    ok = subprocess.run([py, "-c", "import gi; gi.require_version('Gtk', '3.0')"],
+                        capture_output=True, timeout=20).returncode == 0
+    return py if ok else None
+
+
 def _tk_python() -> str | None:
     for py in (sys.executable, "/usr/bin/python3"):
         if subprocess.run([py, "-c", "import tkinter"], capture_output=True, timeout=20).returncode == 0:
@@ -47,11 +79,13 @@ def _tk_python() -> str | None:
 def test_three_clicks_at_one_point_are_fast_and_all_arrive(tmp_path):
     from desktop_control.backends.x11 import X11Backend
 
-    py = _tk_python()
+    py, src = _tk_python(), COUNTER
     if py is None:
-        pytest.skip("no tkinter")
+        py, src = _gtk_python(), GTK_COUNTER  # GDK_BUTTON_PRESS (4) only: double/triple events aren't presses
+    if py is None:
+        pytest.skip("neither tkinter nor GTK 3")
     script = tmp_path / "counter.py"
-    script.write_text(COUNTER)
+    script.write_text(src)
     p = subprocess.Popen([py, str(script)], stdout=subprocess.PIPE, text=True)
     try:
         geo = json.loads(p.stdout.readline())
