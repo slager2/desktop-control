@@ -33,6 +33,9 @@ Known limits:
   register its virtual devices (DOTOOL_INIT_DELAY, env DESKTOP_DOTOOL_DELAY, default 0.5 s, paid
   once), and a long-lived process also keeps a pressed button pressed between calls (drag): a
   dotool per call would destroy its device, and with it the held button.
+- KDE windows: kdotool lists them; "hidden" (minimized) comes from org.kde.KWin.getWindowInfo over
+  gdbus/qdbus6/qdbus, since KWin keeps a minimized window's geometry. Without that D-Bus call hidden
+  is None (unknown). Untitled plasmashell windows (panels, desktop) are dropped.
 - AT-SPI extents on Wayland are often window-relative (GTK4, some Qt) or 0: see _fix_items().
 - GNOME without the Window Calls extension is the weakest path: windows come from AT-SPI frames,
   whose geometry is frequently 0,0, and focusing relies on AT-SPI grabFocus.
@@ -43,6 +46,7 @@ import ast
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -197,6 +201,22 @@ def dotool_mouseto(x: int, y: int, root: dict) -> str:
 
 
 # ---- pure parsers (unit-testable on fabricated JSON) ----
+
+def parse_kwin_info(text: str) -> dict:
+    """org.kde.KWin.getWindowInfo output -> {key: bool|str}. Understands gdbus
+    ("({'minimized': <false>, 'caption': <'x'>},)") and qdbus ("minimized: false") forms;
+    only booleans are converted, the rest stays text."""
+    out: dict = {}
+    for key, val in re.findall(r"'(\w+)': <([^>]*)>", text):
+        out[key] = {"true": True, "false": False}.get(val, val.strip("'"))
+    if not out:
+        for ln in text.splitlines():
+            key, sep, val = ln.partition(":")
+            if sep and re.fullmatch(r"\w+", key.strip()):
+                val = val.strip()
+                out[key.strip()] = {"true": True, "false": False}.get(val, val)
+    return out
+
 
 def parse_kdotool_mouse(text: str) -> tuple[int, int]:
     """`kdotool getmouselocation --shell` ("X=..", "Y=..", ...) -> (x, y); ValueError if absent."""
@@ -429,6 +449,8 @@ class WaylandBackend(Backend):
             None if self.compositor == "kde" else False)
         self._ydo_legacy: bool | None = None
         self._dotool_proc: subprocess.Popen | None = None
+        self._kwin_dbus: bool | None = None  # does org.kde.KWin.getWindowInfo answer?
+        self._gnome_ext_ok: bool | None = None
         self._dotool_err: list[str] = []
 
     # ---------------- process helpers ----------------
@@ -938,11 +960,52 @@ class WaylandBackend(Backend):
                 return ws
         return self._atspi_windows()
 
+    @property
+    def active_is_known(self) -> bool:
+        """Does windows() mark the active window reliably? sway/Hyprland IPC and kdotool
+        getactivewindow do; the GNOME Window Calls extension does; AT-SPI STATE_ACTIVE does not."""
+        if self.compositor in ("sway", "hyprland"):
+            return True
+        if self.compositor == "kde":
+            return self._has("kdotool")
+        if self.compositor == "gnome":
+            if self._gnome_ext_ok is None:
+                self._gnome_ext_ok = self._gnome_ext("List") is not None
+            return self._gnome_ext_ok
+        return False
+
+    def _kwin_info(self, wid: str) -> dict | None:
+        """KWin's own window info (has "minimized"), or None when no D-Bus tool answers."""
+        if self._kwin_dbus is False:
+            return None
+        cmds = []
+        if self._has("gdbus"):
+            cmds.append(("gdbus", "call", "--session", "--dest", "org.kde.KWin", "--object-path", "/KWin",
+                         "--method", "org.kde.KWin.getWindowInfo", wid))
+        cmds += [(q, "org.kde.KWin", "/KWin", "org.kde.KWin.getWindowInfo", wid)
+                 for q in ("qdbus6", "qdbus") if self._has(q)]
+        for cmd in cmds:
+            try:
+                info = parse_kwin_info(self._run(*cmd, timeout=3).decode(errors="replace"))
+            except BackendError:
+                continue
+            if "minimized" in info:
+                self._kwin_dbus = True
+                return info
+        if self._kwin_dbus is None:
+            self._kwin_dbus = False  # don't pay for failing calls on every window
+        return None
+
     def _kde_windows(self) -> list[dict]:
+        """kdotool has no minimized flag and KWin keeps a minimized window's geometry, so
+        "hidden" comes from org.kde.KWin.getWindowInfo; without it hidden is None (unknown)."""
         k = lambda *a: self._run("kdotool", *a, timeout=5, check=False).decode().strip()  # noqa: E731
         active = k("getactivewindow")
         res = []
         for wid in k("search", "--limit", "200", ".*").split():
+            title, app = k("getwindowname", wid), k("getwindowclassname", wid)
+            if not title and "plasmashell" in app.lower():
+                continue  # panels, desktop, OSDs
             geo = {}
             for line in k("getwindowgeometry", wid).splitlines():
                 key, _, val = line.strip().partition(":")
@@ -953,9 +1016,10 @@ class WaylandBackend(Backend):
             except ValueError:
                 x = y = w = h = 0
             pid = k("getwindowpid", wid)
-            res.append({"id": wid, "title": k("getwindowname", wid), "app": k("getwindowclassname", wid),
+            info = self._kwin_info(wid)
+            res.append({"id": wid, "title": title, "app": app,
                         "pid": int(pid) if pid.isdigit() else 0, "x": x, "y": y, "w": w, "h": h,
-                        "active": wid == active, "hidden": w <= 0, "desk": 0})
+                        "active": wid == active, "hidden": info["minimized"] if info else None, "desk": 0})
         return res
 
     def _gnome_ext(self, method: str, *args: str) -> str | None:
