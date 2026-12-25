@@ -19,6 +19,7 @@ per-pixel loops.
 """
 from __future__ import annotations
 
+import functools
 import time
 import weakref
 from dataclasses import dataclass, replace
@@ -32,8 +33,9 @@ POLL_S = 0.02  # poll period
 CELL_MEAN = 10  # a cell whose mean |delta| is above this changed
 PIXEL_DELTA = 16  # a small-frame pixel whose |delta| is above this changed
 PIXEL_FRACTION = 0.0005  # phase 1: more than this share of changed pixels means "changed"
-CELL_PIXELS = 3  # phase 1: ... as does a cell with this many changed pixels (a digit of a label)
-FIRST_PIXEL_DELTA = 8  # phase 1 counts a pixel as changed above this |delta| (sensitive)
+CELL_PIXELS = 1  # phase 1: ... as does a cell with this many changed pixels (a digit of a label)
+FIRST_PIXEL_DELTA = 6  # phase 1 counts a pixel as changed above this |delta| (sensitive: screens
+# have no sensor noise, and a label digit 1 -> 2 at 11-14 px averages to deltas of 6-23 here)
 MOVE_CELL_MEAN = 6  # phase 2: a cell is moving above this mean |delta| ...
 MOVE_CELL_SHARE = 26  # ... or when more than ~10% of its pixels changed (255 = all)
 NOISY_CELLS = 4  # phase 2 ignores up to this many moving cells (a caret spans 1-3)
@@ -127,11 +129,24 @@ class _Diff:
             return True
         if max(self.mean, default=0) > CELL_MEAN:
             return True
-        bins = self.d.point(_BIN_FIRST)
-        if bins.histogram()[255] > PIXEL_FRACTION * self.size[0] * self.size[1]:
+        if self.first_npix > PIXEL_FRACTION * self.size[0] * self.size[1]:
             return True
-        share = CELL_PIXELS * 255 / (CELL * CELL) - 0.5  # reduce() rounds the cell's share
-        return max(bins.reduce(CELL).tobytes(), default=0) >= share
+        return max(self.first_share, default=0) >= self.FIRST_SHARE
+
+    FIRST_SHARE = CELL_PIXELS * 255 / (CELL * CELL) - 0.5  # reduce() rounds a cell's share
+
+    @functools.cached_property
+    def _first(self) -> tuple[int, bytes]:
+        bins = self.d.point(_BIN_FIRST)
+        return bins.histogram()[255], bins.reduce(CELL).tobytes()
+
+    @property
+    def first_npix(self) -> int:
+        return self._first[0]
+
+    @property
+    def first_share(self) -> bytes:
+        return self._first[1]
 
     def moving(self) -> bool:  # phase 2, soft
         if self.all:
@@ -139,8 +154,10 @@ class _Diff:
         n = sum(1 for m, s in zip(self.mean, self.share) if m > MOVE_CELL_MEAN or s >= MOVE_CELL_SHARE)
         return n > NOISY_CELLS
 
-    def cells(self, mean: int) -> list[int]:
-        return [i for i, (m, s) in enumerate(zip(self.mean, self.share)) if m > mean or s > 0]
+    def cells(self) -> list[int]:
+        """Cells changed by the phase 1 measure (the changed area)."""
+        return [i for i, (m, s) in enumerate(zip(self.mean, self.first_share))
+                if m > CELL_MEAN or s >= self.FIRST_SHARE]
 
 
 def noise_mask(a: Image.Image, b: Image.Image) -> Image.Image | None:
@@ -149,7 +166,7 @@ def noise_mask(a: Image.Image, b: Image.Image) -> Image.Image | None:
     if a.size != b.size:
         return None
     d = _Diff(a, b, None)
-    bad = [i for i, (m, s) in enumerate(zip(d.mean, d.share)) if m > NOISE_CELL_MEAN or s > 0]
+    bad = [i for i, (m, s) in enumerate(zip(d.mean, d.first_share)) if m > NOISE_CELL_MEAN or s >= d.FIRST_SHARE]
     if not bad:
         return None
     cells = Image.new("L", (d.cw, d.ch), 255)
@@ -165,7 +182,7 @@ def noise_mask(a: Image.Image, b: Image.Image) -> Image.Image | None:
 def _bbox(d: _Diff, full: tuple[int, int]) -> tuple[int, int, int, int] | None:
     if d.all:
         return 0, 0, full[0], full[1]
-    idx = d.cells(CELL_MEAN)
+    idx = d.cells()
     if not idx:
         return None
     xs, ys = [i % d.cw for i in idx], [i // d.cw for i in idx]

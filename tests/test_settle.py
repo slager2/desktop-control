@@ -1,6 +1,7 @@
 """wait_for_settle (desktop_control/settle.py) with fake frames and a fake clock: no display."""
 from __future__ import annotations
 
+import pytest
 from PIL import Image, ImageDraw
 
 from desktop_control import settle as S
@@ -190,3 +191,22 @@ def test_a_digit_of_a_label_changing_is_noticed():
     assert r.changed and r.bbox is not None
     x0, y0, x1, y1 = r.bbox
     assert x1 - x0 <= 128 and y1 - y0 <= 96  # a few 32 px cells around the digit
+
+
+@pytest.mark.parametrize("size", [11, 12, 13, 14])
+@pytest.mark.parametrize("x", [420, 421, 422, 423])
+def test_every_label_digit_step_is_noticed(size, x):
+    import os
+
+    from PIL import ImageFont
+    path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    if not os.path.exists(path):
+        pytest.skip("DejaVuSans not installed")
+    f = ImageFont.truetype(path, size)
+
+    def label(t):
+        img = Image.new("RGB", (1920, 1080), (246, 245, 244))
+        ImageDraw.Draw(img).text((x, 228), t, fill=(46, 52, 54), font=f)
+        return S.small(img)
+    for i in range(10):
+        assert S._Diff(label(f"count {i}"), label(f"count {i + 1}"), None).changed(), (size, x, i)
