@@ -199,7 +199,7 @@ class FakePopen:
     calls = []
 
     def __init__(self, cmd, **kw):
-        assert cmd[:2] == ["xprop", "-id"] and cmd[3:] == ["_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"]
+        assert cmd[:2] == ["xprop", "-id"] and {"_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"} <= set(cmd[3:])
         FakePopen.calls.append(cmd[2])
         self.out = self.props[cmd[2]]
 

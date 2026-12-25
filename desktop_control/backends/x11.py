@@ -131,10 +131,47 @@ def parse_xprop_props(out: str) -> dict[str, str]:
     return props
 
 
+_XPROP_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_ESC = {"n": b"\n", "t": b"\t", "r": b"\r"}
+
+
+def xprop_strings(val: str) -> list[str]:
+    """Quoted strings of an xprop value -> text. xprop escapes '"', '\\' and control chars, and in
+    a non-UTF-8 locale prints UTF-8 bytes as octal escapes (\\320\\237): rebuild the bytes, decode."""
+    res = []
+    for m in _XPROP_STR.finditer(val):
+        s, buf, i = m.group(1), bytearray(), 0
+        while i < len(s):
+            c = s[i]
+            if c != "\\" or i + 1 >= len(s):
+                buf += c.encode()
+                i += 1
+                continue
+            octal = re.match(r"[0-7]{1,3}", s[i + 1:])
+            if octal:
+                buf.append(int(octal.group(), 8) & 0xFF)
+                i += 1 + len(octal.group())
+            else:
+                buf += _ESC.get(s[i + 1], s[i + 1].encode())
+                i += 2
+        res.append(buf.decode(errors="replace"))
+    return res
+
+
 def spawn(*cmd: str) -> None:
     """Start a GUI program fully detached: inherited pipes would make our calls hang."""
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
+
+
+_ATOMS = ("_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_CLASS", "_NET_WM_NAME", "WM_NAME")
+
+
+def class_and_title(props: dict[str, str]) -> tuple[str | None, str | None]:
+    """("instance.Class", title) from xprop properties; None where a property is missing."""
+    classes = xprop_strings(props.get("WM_CLASS", ""))
+    names = xprop_strings(props.get("_NET_WM_NAME", "")) or xprop_strings(props.get("WM_NAME", ""))
+    return (".".join(classes) if classes else None), (names[0] if names else None)
 
 
 class _XSSInfo(ctypes.Structure):
@@ -307,11 +344,11 @@ class X11Backend(Backend):
 
     @staticmethod
     def _props_all(wids: list[str]) -> dict[str, dict[str, str]]:
-        """_NET_WM_WINDOW_TYPE and _NET_WM_STATE of every window: one xprop each, run in parallel."""
+        """Type, state, class and title of every window: one xprop each, run in parallel."""
         procs = {}
         for wid in wids:
             try:
-                procs[wid] = subprocess.Popen(["xprop", "-id", wid, "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"],
+                procs[wid] = subprocess.Popen(["xprop", "-id", wid, *_ATOMS],
                                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                               stderr=subprocess.DEVNULL)
             except FileNotFoundError:
@@ -367,7 +404,11 @@ class X11Backend(Backend):
             if "DESKTOP" in wtype or "DOCK" in wtype:
                 continue
             geo = tree.get(int(wid, 16)) or self._abs_geometry(wid) or (int(x), int(y), int(w), int(h))
-            res.append({"id": wid, "title": sanitize(parts[9] if len(parts) > 9 else ""), "app": cls, "pid": int(pid),
+            # Class and title from xprop: a WM_CLASS with spaces shifts the columns of the wmctrl line.
+            # The wmctrl text is only a fallback when xprop gave nothing (timeout).
+            xcls, xtitle = class_and_title(pr)
+            title = xtitle if xtitle is not None else (parts[9] if len(parts) > 9 else "")
+            res.append({"id": wid, "title": sanitize(title), "app": sanitize(xcls or cls), "pid": int(pid),
                         "x": geo[0], "y": geo[1], "w": geo[2], "h": geo[3], "active": int(wid, 16) == active,
                         "hidden": "HIDDEN" in pr.get("_NET_WM_STATE", ""), "desk": int(desk)})
         return res
@@ -385,18 +426,15 @@ class X11Backend(Backend):
             info = run("xprop", "-id", wid, "_NET_WM_DESKTOP", "_NET_WM_PID", "WM_CLASS", "_NET_WM_NAME", "WM_NAME",
                        timeout=3, check=False)
             vals: dict[str, str] = {}
-            for line in info.splitlines():
+            for line in info.split("\n"):
                 name, sep, val = line.partition("=")
                 if sep:
                     vals[name.split("(")[0].strip()] = val.strip()
             def num(key: str, default: str, vals: dict = vals) -> str:
                 v = vals.get(key, "")
                 return v if v.lstrip("-").isdigit() else default
-            classes = [c.strip().strip('"') for c in vals.get("WM_CLASS", "").split(",") if c.strip()]
-            cls = ".".join(classes) if classes else "N/A"
-            title = vals.get("_NET_WM_NAME") or vals.get("WM_NAME") or ""
-            if title.startswith('"') and title.endswith('"'):
-                title = title[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape", "replace")
+            xcls, title = class_and_title(vals)
+            cls, title = xcls or "N/A", title or ""
             desk = vals.get("_NET_WM_DESKTOP", "0")
             desk = str(int(desk) - 2**32) if desk.isdigit() and int(desk) >= 2**31 else num("_NET_WM_DESKTOP", "0")
             rows.append([wid, desk, num("_NET_WM_PID", "0"), "0", "0", "0", "0", cls, "-", title])
