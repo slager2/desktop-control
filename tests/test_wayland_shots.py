@@ -1,4 +1,4 @@
-"""Region screenshots on Wayland. All mocked."""
+"""Region screenshots and the cheap_frames flag on Wayland. All mocked."""
 from __future__ import annotations
 
 import io
@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 from test_wayland import make, no_real_processes  # noqa: F401  (autouse fixture)
 
+from desktop_control.backends import wayland as wl
 from desktop_control.backends.base import BackendError
 
 ROOT = [{"left": 0, "top": 0, "width": 3840, "height": 2160}] * 2
@@ -68,3 +69,32 @@ def test_region_grim_used_once_grim_proved_itself_on_gnome(monkeypatch):
     b._shot_method = "grim"
     b.grab(5, 5, 50, 50)
     assert calls == [("grim", "-t", "png", "-g", "5,5 50x50", "-")]
+
+
+@pytest.mark.parametrize("compositor,tools,cheap", [
+    ("sway", {"grim"}, True),
+    ("hyprland", {"grim"}, True),
+    ("river", {"grim"}, True),
+    ("kde", {"spectacle", "grim"}, False),
+    ("gnome", {"gdbus", "grim"}, False),
+    ("gnome", set(), False),  # portal
+    ("river", set(), False),  # no grim: portal
+])
+def test_cheap_frames_by_compositor_and_method(monkeypatch, compositor, tools, cheap):
+    b, _ = _shots(monkeypatch, compositor, tools)
+    assert b.cheap_frames is cheap
+
+
+def test_cheap_frames_follows_the_method_that_worked(monkeypatch):
+    b, _ = _shots(monkeypatch, "sway", {"grim"})
+    b._shot_method = "portal"  # grim broke, the portal took over
+    assert b.cheap_frames is False
+    b._shot_method = "grim"
+    assert b.cheap_frames is True
+
+
+def test_cheap_frames_on_other_backends():
+    from desktop_control.backends import macos, windows
+    assert windows.WindowsBackend.cheap_frames is True
+    assert macos.MacBackend.cheap_frames is True
+    assert wl.WaylandBackend.doctor_covers_screenshot is True

@@ -320,6 +320,7 @@ class _Api:
 class WindowsBackend(Backend):
     name = "windows"
     doctor_covers_screenshot = True  # doctor() grabs 32x32 through mss
+    cheap_frames = True  # a grab is a fast, silent mss call: the server may poll frames to settle
     doctor_covers_takeover = True  # doctor() reports "human detector" (GetLastInputInfo)
     cursor_is_real = True  # GetCursorPos
     active_is_known = True  # GetForegroundWindow

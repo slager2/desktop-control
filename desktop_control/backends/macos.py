@@ -211,6 +211,7 @@ class MssCache:
 class MacBackend(Backend):
     name = "macos"
     doctor_covers_screenshot = True  # doctor() checks Screen Recording and grabs 32x32
+    cheap_frames = True  # a grab is a fast, silent mss call: the server may poll frames to settle
     doctor_covers_takeover = True  # doctor() reports "human detector" (CGEventSource idle time)
     cursor_is_real = True  # CGEventGetLocation
 

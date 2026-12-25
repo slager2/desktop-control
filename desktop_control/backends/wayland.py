@@ -625,6 +625,15 @@ class WaylandBackend(Backend):
         return full.crop((x0, y0, x0 + width, y0 + height))
 
     @property
+    def cheap_frames(self) -> bool:
+        """Is grabbing a frame fast and silent? Only grim (wlr-screencopy) is. The portal may show
+        a permission dialog, and spectacle / gnome-shell / gnome-screenshot spawn a process and
+        write a PNG file per frame, so the server skips settle polling (repeated grabs) and uses a
+        short fixed sleep instead. Follows the method in use, or the one that would be tried first."""
+        method = self._shot_method or (self._shot_methods()[:1] or [None])[0]
+        return method == "grim"
+
+    @property
     def cursor_is_real(self) -> bool:
         """Does cursor() read the real pointer? KDE: only if `kdotool getmouselocation` answers."""
         if self._cursor_real is None:
