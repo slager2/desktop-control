@@ -145,17 +145,31 @@ def batch_groups(groups: list[tuple], limit: int = BATCH) -> list[list]:
     return batches
 
 
-def resolve_vk(name: str, scan) -> tuple[int, bool]:
+# US-layout virtual keys of punctuation: (VK_OEM_*, needs shift). Used for shortcuts with ctrl/alt,
+# so "ctrl+slash" is the same physical key on every layout, as letters and digits already are.
+_US_OEM = {"=": 0xBB, "-": 0xBD, ",": 0xBC, ".": 0xBE, "/": 0xBF, ";": 0xBA, "'": 0xDE, "`": 0xC0,
+           "[": 0xDB, "]": 0xDD, "\\": 0xDC}
+_US_SHIFTED = {"+": "=", "_": "-", "<": ",", ">": ".", "?": "/", ":": ";", '"': "'", "~": "`", "{": "[",
+               "}": "]", "|": "\\", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+               "*": "8", "(": "9", ")": "0"}
+US_PUNCT_VK = {**{c: (vk, False) for c, vk in _US_OEM.items()},
+               **{c: (_US_OEM.get(b) or ord(b), True) for c, b in _US_SHIFTED.items()}}
+
+
+def resolve_vk(name: str, scan, shortcut: bool = False) -> tuple[int, bool]:
     """Canonical key name -> (virtual key, needs shift). scan(ch) is VkKeyScanExW for the current
     layout: returns a short, -1 if the char is not on the layout, bit 0x100 = shift.
     Letters and digits use the fixed VK_A..Z / VK_0..9 codes (layout independent) and never add
     shift: "ctrl+L" means ctrl+l, not ctrl+shift+l.
 
-    Layout caveat: punctuation is looked up in the foreground window's keyboard layout. On a
-    non-US layout (Russian, for one) a character may sit on another physical key than on US
-    ("ctrl+period" presses the key that types "." there, which on ЙЦУКЕН is the US "/" key), and
-    characters missing from the layout ("[", "`", "~" on Russian) raise BackendError instead of
-    pressing a wrong key. Switch the layout to English for such shortcuts, or use type_text."""
+    Punctuation:
+    - shortcut=True (the combo holds ctrl or alt): the US key from US_PUNCT_VK, whatever the layout.
+      Shortcuts are bound to physical keys, so "ctrl+slash" on a Russian layout is the same key as
+      on US (the one that types "." there), like letters.
+    - shortcut=False (plain key or only shift): looked up in the foreground window's layout with
+      VkKeyScan, since the intent is the character. On a non-US layout a character may sit on another
+      key than on US, and characters missing from the layout ("[", "`", "~" on Russian) raise
+      BackendError instead of pressing a wrong key: switch the layout or use type_text."""
     if name in VK:
         return VK[name], False
     ch = PUNCT_CHAR.get(name, name)
@@ -163,6 +177,8 @@ def resolve_vk(name: str, scan) -> tuple[int, bool]:
         raise BackendError(f"неизвестная клавиша «{name}»")
     if ch.isascii() and ch.isalnum():
         return ord(ch.upper()), False
+    if shortcut and ch in US_PUNCT_VK:
+        return US_PUNCT_VK[ch]
     r = scan(ch)
     if r is None or r == -1 or (r & 0xFF) == 0xFF:
         raise BackendError(f"символа «{ch}» (клавиша «{name}») нет в текущей раскладке клавиатуры: "
@@ -356,12 +372,12 @@ class WindowsBackend(Backend):
             self._send([self._mouse(spec[0], data=spec[1] * WHEEL_DELTA)])
             time.sleep(0.02)
 
-    def _vk(self, name: str) -> tuple[int, bool]:
-        """Canonical key name -> (virtual key, needs shift), punctuation via the foreground layout."""
+    def _vk(self, name: str, shortcut: bool = False) -> tuple[int, bool]:
+        """Canonical key name -> (virtual key, needs shift); see resolve_vk for punctuation."""
         def scan(ch: str) -> int:
             tid = self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None)
             return self.api.VkKeyScanExW(ch, self.api.GetKeyboardLayout(tid))
-        return resolve_vk(name, scan)
+        return resolve_vk(name, scan, shortcut)
 
     def keys(self, combos: list[str]) -> None:
         plans = []
@@ -370,7 +386,7 @@ class WindowsBackend(Backend):
             mods = [VK[m] for m in parts[:-1] if m in MODIFIERS]
             if len(mods) != len(parts) - 1:
                 raise BackendError(f"в «{combo}» модификатор должен быть ctrl/alt/shift/super")
-            vk, shift = self._vk(parts[-1])
+            vk, shift = self._vk(parts[-1], shortcut=bool({VK["ctrl"], VK["alt"]} & set(mods)))
             if shift and VK["shift"] not in mods:
                 mods.append(VK["shift"])
             plans.append((mods, vk))
@@ -846,9 +862,9 @@ class WindowsBackend(Backend):
             hkl = self.api.GetKeyboardLayout(self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None))
             lang = (hkl or 0) & 0xFFFF
             us = lang == 0x0409
-            rows.append(("раскладка", True, "английская (US): знаки в сочетаниях клавиш совпадают с US" if us else
-                         f"LANGID 0x{lang:04x}: знаки препинания в key() идут по текущей раскладке; "
-                         "каких-то символов в ней может не быть (будет ошибка) — для таких сочетаний включи английскую"))
+            rows.append(("раскладка", True, "английская (US)" if us else
+                         f"LANGID 0x{lang:04x}: сочетания с ctrl/alt жмут клавиши по US-раскладке; одиночный знак "
+                         "препинания в key() идёт по текущей раскладке (если его там нет, будет ошибка)"))
         except Exception as e:
             rows.append(("раскладка", True, f"не определена: {e}"))
         try:

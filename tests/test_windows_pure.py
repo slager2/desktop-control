@@ -271,3 +271,69 @@ def test_exe_target_keeps_ampersand(monkeypatch):
     b, started = _launch_env(monkeypatch, r"C:\Program Files\App\code.exe")
     b.launch("code a&b", accessibility=False)
     assert started and started[0][1:] == ["a&b"]
+
+
+# ---------- punctuation in shortcuts is layout independent ----------
+
+RU = {".": 0xBF, ",": 0x1BF, "/": 0x1DC, ";": 0x134, "-": 0xBD, "=": 0xBB}  # ЙЦУКЕН: "." sits on the US "/" key
+
+
+def ru_scan(ch):
+    return RU.get(ch, -1)
+
+
+@pytest.mark.parametrize("name", sorted(PUNCT_NAMES))
+def test_shortcut_punct_uses_us_keys_on_any_layout(name):
+    # with ctrl/alt every punctuation key is the US physical key, whatever the layout says
+    assert w.resolve_vk(name, ru_scan, shortcut=True) == w.resolve_vk(name, us_scan)
+
+
+def test_shortcut_punct_ignores_layout():
+    calls = []
+
+    def scan(ch):
+        calls.append(ch)
+        return -1
+    assert w.resolve_vk("slash", scan, shortcut=True) == (0xBF, False)
+    assert w.resolve_vk("bracketleft", scan, shortcut=True) == (0xDB, False)  # missing on Russian, still works
+    assert calls == []
+
+
+def test_plain_punct_still_follows_layout():
+    assert w.resolve_vk("period", ru_scan) == (0xBF, False)
+
+
+def _keys_backend(scan_table):
+    b = object.__new__(w.WindowsBackend)
+    sent = []
+
+    class Api:
+        def GetForegroundWindow(self):
+            return 1
+
+        def GetWindowThreadProcessId(self, h, p):
+            return 2
+
+        def GetKeyboardLayout(self, tid):
+            return 0x0419
+
+        def VkKeyScanExW(self, ch, hkl):
+            return scan_table.get(ch, -1)
+    b.api = Api()
+    b._key = lambda vk, up: (vk, up)
+    b._send = lambda events: sent.append(list(events))
+    return b, sent
+
+
+def test_ctrl_slash_on_russian_layout_presses_us_slash_key(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _keys_backend(RU)
+    b.keys(["ctrl+slash"])
+    assert sent == [[(0x11, False), (0xBF, False)], [(0xBF, True), (0x11, True)]]
+
+
+def test_alt_period_on_russian_layout_presses_us_period_key(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _keys_backend(RU)
+    b.keys(["alt+period"])
+    assert sent[0] == [(0x12, False), (0xBE, False)]
