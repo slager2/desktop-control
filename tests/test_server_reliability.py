@@ -280,3 +280,18 @@ def test_doctor_renders_three_states(fake, monkeypatch):
     assert "✓ ввод: ydotool" in out
     assert "? клики: не проверено вживую" in out
     assert "✗ буфер: нет wl-copy" in out
+
+
+def test_doctor_takeover_row_decided_by_flag_not_text(fake, monkeypatch):
+    fake.cursor_is_real = False  # guard is blind
+    monkeypatch.setattr(fake, "doctor", lambda: [("ввод", True, "вмешательство тут ни при чём")])
+    assert "✗ пауза при вмешательстве" in server.doctor()
+    fake.doctor_covers_takeover = True
+    assert "пауза при вмешательстве" not in server.doctor()
+
+
+def test_doctor_takeover_row_not_decided_by_backend_name(fake, monkeypatch):
+    fake.name = "wayland"
+    fake.cursor_is_real = False
+    monkeypatch.setattr(fake, "doctor", lambda: [])
+    assert "✗ пауза при вмешательстве" in server.doctor()

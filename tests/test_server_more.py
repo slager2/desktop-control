@@ -381,6 +381,7 @@ def test_doctor_row_names_do_not_matter(fake, monkeypatch):
 def test_doctor_no_duplicate_takeover_row(fake, monkeypatch, name, rows):
     fake.name = name
     fake.cursor_is_real = False
+    fake.doctor_covers_takeover = True  # the backend's own rows report takeover detection
     monkeypatch.setattr(fake, "doctor", lambda: list(rows))
     out = server.doctor()
     assert "✗ пауза при вмешательстве" not in out

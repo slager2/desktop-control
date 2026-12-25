@@ -1047,9 +1047,9 @@ def doctor() -> str:
                          f'{len(be.monitors()) - 1} монитор(а), {v["w"]}x{v["h"]}, пробный снимок {img.width}x{img.height}'))
         except Exception as e:
             rows.append(("снимок экрана", False, str(e) or type(e).__name__))
-    takeover_reported = be is not None and (
-        getattr(be, "doctor_covers_takeover", False) or be.name == "wayland"
-        or any("вмешател" in f"{n} {d}".lower() for n, _, d in rows))
+    # The backend says whether its own rows already cover takeover detection; row texts and
+    # backend names are never parsed for that (they are localized and change).
+    takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("пауза при вмешательстве", False, "бэкенд не видит ни простоя, ни реального курсора"))
     rows.append(("OCR (find_text)", OCR.available(),
