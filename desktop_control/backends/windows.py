@@ -23,7 +23,7 @@ from PIL import Image
 from ..a11y import matcher
 from ..apps import is_chromium_like
 from ..keys import MODIFIERS, PUNCT_CHAR
-from .base import Backend, BackendError
+from .base import Backend, BackendError, terminal_line
 
 # Fixed-width types so the struct layouts are right on Windows and checkable on Linux.
 DWORD, LONG, WORD, UINT = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint32
@@ -197,6 +197,16 @@ def stuck_modifiers(specs: list, sent: int) -> list[int]:
         elif not up:
             down.append(code)
     return down
+
+
+# Console hosts and terminal emulators, by executable name (lowercase). Typing "\n" there runs the line.
+TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe",
+                 "mintty.exe", "alacritty.exe", "wezterm-gui.exe"}
+
+
+def is_terminal_exe(path: str) -> bool:
+    """Full or bare executable path of the foreground window -> is it a terminal."""
+    return path.replace("/", "\\").rsplit("\\", 1)[-1].casefold() in TERMINAL_EXES
 
 
 def is_web_app(path: str) -> bool:
@@ -408,22 +418,43 @@ class WindowsBackend(Backend):
         flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0)
         return INPUT(INPUT_KEYBOARD, _INPUTUNION(ki=KEYBDINPUT(0, code, flags, 0, 0)))
 
+    def _send_specs(self, specs: list) -> None:
+        """One SendInput call for whole character groups; never leaves shift held on a short send."""
+        events = [self._spec_input(sp) for sp in specs]
+        arr = (INPUT * len(events))(*events)
+        sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+        if sent != len(events):
+            err = ctypes.get_last_error()
+            for vk in stuck_modifiers(specs, sent):  # never leave shift held
+                try:
+                    self._send([self._key(vk, True)])
+                except BackendError:
+                    pass
+            raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка {err}): "
+                               "окно запущено от администратора или открыт UAC/экран блокировки")
+
+    def _foreground_exe(self) -> str:
+        pid = DWORD(0)
+        self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), ctypes.byref(pid))
+        return self._exe(pid.value) if pid.value else ""
+
     def type_text(self, text: str) -> None:
         # KEYEVENTF_UNICODE per UTF-16 unit: any script, emoji (surrogate pairs), no clipboard.
         # "\n" is Shift+Enter (see NEWLINE_GROUP). Batches hold whole characters only.
-        for specs in batch_groups(char_groups(text)):
-            events = [self._spec_input(s) for s in specs]
-            arr = (INPUT * len(events))(*events)
-            sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
-            if sent != len(events):
-                err = ctypes.get_last_error()
-                for vk in stuck_modifiers(specs, sent):  # never leave shift held
-                    try:
-                        self._send([self._key(vk, True)])
-                    except BackendError:
-                        pass
-                raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка {err}): "
-                                   "окно запущено от администратора или открыт UAC/экран блокировки")
+        # In a terminal a newline runs the line: the same rule as on Linux (base.terminal_line), only
+        # one trailing "\n" is allowed and it becomes a plain Return; more lines raise BackendError.
+        press_return = False
+        try:
+            terminal = is_terminal_exe(self._foreground_exe())
+        except Exception:
+            terminal = False
+        if terminal:
+            text, press_return = terminal_line(text)
+        groups = char_groups(text)
+        if press_return:
+            groups.append((("vk", VK_RETURN, False), ("vk", VK_RETURN, True)))
+        for specs in batch_groups(groups):
+            self._send_specs(specs)
             time.sleep(0.005)
 
     # ================= windows & apps =================

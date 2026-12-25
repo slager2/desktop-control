@@ -337,3 +337,48 @@ def test_alt_period_on_russian_layout_presses_us_period_key(monkeypatch):
     b, sent = _keys_backend(RU)
     b.keys(["alt+period"])
     assert sent[0] == [(0x12, False), (0xBE, False)]
+
+
+# ---------- terminals: a newline would run the command ----------
+
+@pytest.mark.parametrize("exe, term", [
+    (r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\WindowsTerminal.exe", True),
+    (r"C:\Windows\System32\conhost.exe", True), (r"C:\Windows\System32\cmd.exe", True),
+    (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", True), (r"C:\Program Files\PowerShell\7\pwsh.exe", True),
+    (r"C:\x\wt.exe", True), (r"C:\Git\usr\bin\mintty.exe", True), (r"C:\x\Alacritty.exe", True),
+    (r"C:\x\wezterm-gui.exe", True), (r"C:\Windows\notepad.exe", False), ("", False),
+])
+def test_is_terminal_exe(exe, term):
+    assert w.is_terminal_exe(exe) is term
+
+
+def _typing_backend(exe):
+    b = object.__new__(w.WindowsBackend)
+    sent = []
+    b._foreground_exe = lambda: exe
+    b._send_specs = lambda specs: sent.extend(specs)
+    return b, sent
+
+
+def test_multiline_text_in_terminal_is_refused(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _typing_backend(r"C:\Windows\System32\cmd.exe")
+    with pytest.raises(BackendError, match="терминал"):
+        b.type_text("echo 1\nrm -rf x")
+    assert sent == []
+
+
+def test_one_trailing_newline_in_terminal_is_plain_return(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _typing_backend(r"C:\Program Files\PowerShell\7\pwsh.exe")
+    b.type_text("dir\n")
+    assert ("vk", w.VK_SHIFT, False) not in sent  # Return, not Shift+Enter
+    assert sent[-2:] == [("vk", w.VK_RETURN, False), ("vk", w.VK_RETURN, True)]
+    assert [c for k, c, up in sent if k == "unicode" and not up] == [ord(c) for c in "dir"]
+
+
+def test_newline_outside_terminal_is_still_shift_enter(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _typing_backend(r"C:\Windows\notepad.exe")
+    b.type_text("a\nb")
+    assert list(w.NEWLINE_GROUP) == sent[2:6]
