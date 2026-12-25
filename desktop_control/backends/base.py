@@ -126,6 +126,24 @@ class Backend(ABC):
         raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     # ---- misc ----
+    # Set by the server: paste_settle(cap_s) returns as soon as the screen reacted to a paste
+    # (the target app has read the clipboard), or after cap_s. Backends that paste through the
+    # clipboard call wait_after_paste() instead of a blind sleep before restoring the clipboard.
+    paste_settle = None
+
+    def wait_after_paste(self, cap_s: float = 0.6) -> None:
+        """Wait until the pasted text was consumed (early) or cap_s passed; then the clipboard
+        may be restored. Falls back to a plain sleep when the server installed no hook."""
+        import time
+        hook = self.paste_settle
+        if hook is None:
+            time.sleep(cap_s)
+            return
+        try:
+            hook(cap_s)
+        except Exception:
+            time.sleep(cap_s)
+
     def release_all(self) -> None:
         """Release every mouse button and modifier this backend may hold (called on shutdown,
         e.g. SIGTERM during a drag). Must never raise."""
