@@ -147,3 +147,32 @@ def test_render_never_draws_on_the_settle_frame(fake):
     fake.pos = (100, 100)
     server.render(marks=[{"x": 10, "y": 10, "w": 50, "h": 20, "name": "a", "role": "push button"}], img=f)
     assert f.getextrema() == ((40, 40), (40, 40), (40, 40))
+
+
+def test_slow_frames_are_never_polled(fake, monkeypatch):
+    """cheap_frames False (GNOME portal, spectacle): no captures around an action, a fixed sleep."""
+    slept = []
+    monkeypatch.setattr(server.time, "sleep", slept.append)
+    fake.cheap_frames = False
+    out = server.click(10, 10)
+    server.key("Tab")
+    assert not [c for c in fake.calls if c[0] == "grab"]
+    assert "screen change not checked" in out and "did not change" not in out
+    assert server.SLOW_FRAMES_SETTLE in slept
+
+
+def test_slow_frames_look_takes_exactly_one_screenshot(fake):
+    fake.cheap_frames = False
+    server.click(10, 10, look=True)
+    assert len([c for c in fake.calls if c[0] == "grab"]) == 1
+    fake.calls.clear()
+    server.batch([{"tool": "click", "x": 10, "y": 10}, {"tool": "key", "combo": "Tab"}])
+    assert len([c for c in fake.calls if c[0] == "grab"]) == 1
+
+
+def test_slow_frames_paste_waits_the_full_cap(fake, monkeypatch):
+    slept = []
+    monkeypatch.setattr(server.time, "sleep", slept.append)
+    fake.cheap_frames = False
+    fake.wait_after_paste(0.6)
+    assert slept == [0.6] and not [c for c in fake.calls if c[0] == "grab"]

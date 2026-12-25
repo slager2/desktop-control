@@ -51,6 +51,7 @@ TEXT_ROLES = {"entry", "text", "password text"}
 BUTTONS = ("left", "right", "middle")
 BATCH_LOOK = S.Profile(0, 70, 400, skip_first=True)  # quiet wait before batch's final picture
 NOISE_GAP = 0.025  # seconds between the two before-frames (background-noise mask)
+SLOW_FRAMES_SETTLE = 0.35  # seconds: the fixed wait when frames are too costly to poll
 MAX_BATCH = 50  # actions in one batch
 MAX_REPEAT = 50  # key(repeat=...)
 MAX_WAIT = 30.0  # wait(seconds=...)
@@ -439,6 +440,12 @@ _settle_clock = time.monotonic
 _settle_sleep = time.sleep
 
 
+def cheap_frames() -> bool:
+    """Whether the settle loop may poll frames. False where a capture is slow or can show a dialog
+    (XDG portal, spectacle): then actions wait a fixed time and the change check is skipped."""
+    return bool(getattr(backend(), "cheap_frames", True))
+
+
 def settle_profile(kind: str) -> S.Profile:
     """The settle profile of an action; inside batch shorter, except a window switch (the next
     step must land in the new window)."""
@@ -455,7 +462,7 @@ def before(kind: str = "click") -> None:
     only waits for quiet afterwards)."""
     guard()
     _state["kind"], _state["before"], _state["noise"] = kind, None, None
-    if settle_profile(kind).skip_first:
+    if settle_profile(kind).skip_first or not cheap_frames():
         return
     try:
         t0 = _settle_clock()
@@ -471,7 +478,10 @@ def before(kind: str = "click") -> None:
 
 def settle(profile: S.Profile) -> S.Result | None:
     """Wait for the screen to react and settle (see settle.py); None if no frame could be
-    grabbed (then a plain sleep of first_ms stood in)."""
+    grabbed (then a plain sleep of first_ms stood in) or frames are not cheap (a fixed sleep)."""
+    if not cheap_frames():
+        time.sleep(min(SLOW_FRAMES_SETTLE, profile.max_ms / 1000))
+        return None
     try:
         b = _state["before"]
         if b is None:
@@ -491,6 +501,9 @@ def settle(profile: S.Profile) -> S.Result | None:
 def paste_settle(cap_s: float) -> None:
     """Backend hook (Backend.paste_settle): return once the screen reacted to a paste and went
     quiet, at most cap_s. Compares with the latest frame seen (the action's before-frame)."""
+    if not cheap_frames():
+        time.sleep(cap_s)
+        return
     p = dataclasses.replace(S.PROFILES["type_text"], max_ms=max(1, round(cap_s * 1000)))
     b = _state.get("frame")
     if b is None:
@@ -502,7 +515,7 @@ def paste_settle(cap_s: float) -> None:
 
 def change_note(r: S.Result | None) -> str:
     if r is None:
-        return ""
+        return " (screen change not checked: look to verify)"
     if not r.changed:
         return " (screen did not change: check whether it worked)"
     note = "" if r.settled else " (screen still changing: animation or loading)"

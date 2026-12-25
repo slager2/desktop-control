@@ -131,6 +131,10 @@ class Backend(ABC):
     # clipboard call wait_after_paste() instead of a blind sleep before restoring the clipboard.
     paste_settle = None
 
+    # Whether grabbing a frame is fast and silent. False (XDG portal, spectacle): the server does
+    # not poll frames around actions; it waits a fixed time and says the change was not checked.
+    cheap_frames = True
+
     def wait_after_paste(self, cap_s: float = 0.6) -> None:
         """Wait until the pasted text was consumed (early) or cap_s passed; then the clipboard
         may be restored. Falls back to a plain sleep when the server installed no hook."""
