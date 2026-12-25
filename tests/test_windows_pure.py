@@ -454,3 +454,53 @@ def test_a11y_focus_setfocus_error_is_failure(monkeypatch):
 
 def test_a11y_focus_stale(monkeypatch):
     assert _focus_backend(monkeypatch, None).a11y_focus({}, {"path": "1"}) == {"error": "stale"}
+
+
+# ---------- flags and doctor ----------
+
+def test_capability_flags():
+    assert w.WindowsBackend.doctor_covers_takeover is True  # doctor has a "детектор человека" row
+    assert w.WindowsBackend.cursor_is_real is True  # GetCursorPos
+    assert w.WindowsBackend.active_is_known is True  # GetForegroundWindow
+
+
+def _doctor_rows(monkeypatch, idle=1000, layout_fails=False):
+    from types import SimpleNamespace
+
+    from PIL import Image
+    b = object.__new__(w.WindowsBackend)
+    b.dpi_note = "per-monitor v2"
+
+    class Api:
+        user32 = SimpleNamespace()  # no DPI functions: the DPI check cannot run
+
+        def GetForegroundWindow(self):
+            return 1
+
+        def GetWindowThreadProcessId(self, h, p):
+            return 2
+
+        def GetKeyboardLayout(self, tid):
+            if layout_fails:
+                raise OSError("no layout")
+            return 0x0409
+    b.api = Api()
+    monkeypatch.setattr(w.sys, "getwindowsversion", lambda: SimpleNamespace(major=10, build=22631), raising=False)
+    b.monitors = lambda: [{"left": 0, "top": 0, "width": 100, "height": 100}] * 2
+    b.grab = lambda *a: Image.new("RGB", (32, 32))
+    b._run_uia = lambda fn, timeout=30: True
+    b._uia = lambda: True
+    b.idle_ms = lambda: idle
+    return {name: (ok, detail) for name, ok, detail in b.doctor()}
+
+
+def test_doctor_unverified_rows_are_none(monkeypatch):
+    rows = _doctor_rows(monkeypatch, layout_fails=True)
+    assert rows["DPI awareness"][0] is None  # could not check, not a failure
+    assert rows["раскладка"][0] is None
+    assert all(ok in (True, False, None) for ok, _ in rows.values())
+
+
+def test_doctor_takeover_row(monkeypatch):
+    assert _doctor_rows(monkeypatch)["детектор человека"][0] is True
+    assert _doctor_rows(monkeypatch, idle=None)["детектор человека"][0] is False

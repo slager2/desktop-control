@@ -269,6 +269,9 @@ class _Api:
 class WindowsBackend(Backend):
     name = "windows"
     doctor_covers_screenshot = True  # doctor() grabs 32x32 through mss
+    doctor_covers_takeover = True  # doctor() reports "детектор человека" (GetLastInputInfo)
+    cursor_is_real = True  # GetCursorPos
+    active_is_known = True  # GetForegroundWindow
 
     def __init__(self):
         if sys.platform != "win32":
@@ -900,7 +903,8 @@ class WindowsBackend(Backend):
     def terminal_paste_combo(self) -> str | None:
         return None  # type_text sends Unicode keystrokes, terminals included
 
-    def doctor(self) -> list[tuple[str, bool, str]]:
+    def doctor(self) -> list[tuple[str, bool | None, str]]:
+        """ok is True (works), False (broken) or None (could not be checked)."""
         rows = []
         ver = sys.getwindowsversion()
         rows.append(("Windows", ver.major >= 10, f"{platform.platform()} (build {ver.build})"))
@@ -913,7 +917,7 @@ class WindowsBackend(Backend):
                                                      1: "system aware: на мониторах с другим масштабом координаты съедут",
                                                      2: f"per-monitor ({self.dpi_note})"}.get(aw, str(aw))))
         except (OSError, AttributeError) as e:
-            rows.append(("DPI awareness", False, str(e)))
+            rows.append(("DPI awareness", None, f"не проверено: {e}"))
         try:
             ms = self.monitors()
             img = self.grab(ms[0]["left"], ms[0]["top"], 32, 32)  # a real grab, not just the monitor list
@@ -930,7 +934,7 @@ class WindowsBackend(Backend):
                          f"LANGID 0x{lang:04x}: сочетания с ctrl/alt жмут клавиши по US-раскладке; одиночный знак "
                          "препинания в key() идёт по текущей раскладке (если его там нет, будет ошибка)"))
         except Exception as e:
-            rows.append(("раскладка", True, f"не определена: {e}"))
+            rows.append(("раскладка", None, f"не определена: {e}"))
         try:
             self._run_uia(lambda: self._uia() and True, timeout=20)
             rows.append(("UI Automation (comtypes)", True, "работает"))
