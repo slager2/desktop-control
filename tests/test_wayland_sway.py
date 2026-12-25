@@ -198,15 +198,13 @@ def test_sway_items_in_window_coords_get_the_content_origin(monkeypatch):
     win, = wl.parse_sway_tree(TREE)
     envs = []
 
-    class P:
-        returncode = 0
-        stderr = b""
-        stdout = (b'{"window": "gedit", "total": 1, "coords": "window", "items": '
-                  b'[{"path": "0/1", "role": "push button", "name": "Open", "states": [], '
-                  b'"x": 10, "y": 5, "w": 60, "h": 24, "ref": "/a/1"}]}')
+    reply = {"window": "gedit", "total": 1, "coords": "window", "items": [
+        {"path": "0/1", "role": "push button", "name": "Open", "states": [],
+         "x": 10, "y": 5, "w": 60, "h": 24, "ref": "/a/1"}]}
     monkeypatch.setattr(wl, "_atspi_path", lambda: type("X", (), {"exists": lambda self: True,
                                                                      "__str__": lambda self: "atspi.py"})())
-    monkeypatch.setattr(wl.subprocess, "run", lambda cmd, **k: envs.append(k["env"]) or P())
+    # the helper now runs as a persistent worker: capture the per-request env at the client
+    monkeypatch.setattr(wl, "atspi_call", lambda argv, stdin, env, timeout: envs.append(env) or dict(reply))
     item, = b.a11y_tree(win)["items"]
     assert envs[0]["ATSPI_COORDS"] == "window"
     assert (item["x"], item["y"]) == (112, 83)  # not 110,55: that lands on the title bar / neighbour

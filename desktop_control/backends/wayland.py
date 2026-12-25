@@ -64,6 +64,7 @@ from PIL import Image
 
 from .. import desktop_entry
 from ..apps import is_chromium_like
+from ..atspi_client import call as atspi_call
 from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
 from .base import Backend, BackendError, terminal_line, text_plan
 
@@ -1224,23 +1225,14 @@ class WaylandBackend(Backend):
         script = _atspi_path()
         if not script.exists():
             raise BackendError("atspi.py not found")
-        env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
+        env = {"ATSPI_GEOM": f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}'}
         if self.compositor == "sway" and "cx" in w:
             # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
             # A helper that honours it answers with "coords": "window"; an older one ignores it.
             env["ATSPI_COORDS"] = "window"
-        try:
-            p = subprocess.run([SYS_PY, "-I", str(script), args[0], str(w.get("pid", 0)), w.get("title", ""), *args[1:]],
-                               input=json.dumps(stdin or {}, ensure_ascii=False).encode(),
-                               capture_output=True, timeout=30, env=env)
-        except subprocess.TimeoutExpired:
-            raise BackendError("the accessibility tree did not respond within 30 s (page too large?)")
-        except FileNotFoundError:
-            raise BackendError(f"no {SYS_PY} with pyatspi ({INSTALL['pyatspi']})")
-        try:
-            return json.loads(p.stdout.decode())
-        except json.JSONDecodeError:
-            raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'empty reply'}")
+        # One long-lived helper process (JSON lines) instead of a fresh python per call; it falls
+        # back to a one-shot run on timeout. Secrets (the set text) travel in the stdin field.
+        return atspi_call([args[0], str(w.get("pid", 0)), w.get("title", ""), *args[1:]], stdin or {}, env, 30)
 
     def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
         r = self._atspi(window, "tree", query, role)
