@@ -7,6 +7,8 @@ actions pause until `resume`.
 """
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import functools
 import hashlib
 import importlib.util
@@ -15,6 +17,7 @@ import io
 import math
 import os
 import re
+import threading
 import time
 import types
 import typing
@@ -75,6 +78,66 @@ _FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": 
 _state: dict = dict(_FRESH)
 
 
+class Cancelled(BackendError):
+    """The client cancelled the tool call (notifications/cancelled)."""
+
+
+# Tool work runs on ONE dedicated thread, strictly one call at a time: the event loop stays free
+# to read notifications/cancelled, and backends that keep per-thread state (COM on Windows) always
+# see the same thread. The tool logic itself stays synchronous.
+_worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="desktop-tool")
+_NEVER = threading.Event()  # the cancel flag of direct (non-MCP) calls: never set
+_cancel = _NEVER  # the cancel flag of the call running on the worker now
+
+
+def cancelled() -> bool:
+    return _cancel.is_set()
+
+
+def check_cancel() -> None:
+    if _cancel.is_set():
+        raise Cancelled("отменено клиентом")
+
+
+def release_input() -> None:
+    """Let go of every mouse button and modifier, if a backend is up (never raises)."""
+    if _backend is None:
+        return
+    try:
+        _backend.release_all()
+    except Exception:
+        pass
+
+
+def mcp_wrapper(call):
+    """The async face of a tool for FastMCP: same signature (functools.wraps, so the generated
+    JSON schema is unchanged), work done on the worker thread. On cancellation the call's flag
+    is set (batch and wait stop at the next check) and, once the step in progress has finished,
+    every held button and modifier is released."""
+    @functools.wraps(call)
+    async def run(*args, **kwargs):
+        flag = threading.Event()
+
+        def job():
+            global _cancel
+            _cancel = flag
+            try:
+                check_cancel()  # cancelled while queued
+                return call(*args, **kwargs)
+            finally:
+                _cancel = _NEVER
+
+        fut = _worker.submit(job)
+        try:
+            return await asyncio.wrap_future(fut)
+        except BaseException:
+            if not fut.done():
+                flag.set()
+                _worker.submit(release_input)
+            raise
+    return run
+
+
 def tool(annotations: ToolAnnotations):
     """Register a tool with FastMCP and return a plain callable with the same name, signature and
     docstring (tests and batch call it directly). Every call, read-only ones too, is noted for the
@@ -85,7 +148,7 @@ def tool(annotations: ToolAnnotations):
             note_call()
             return fn(*args, **kwargs)
 
-        mcp.tool(annotations=annotations)(call)
+        mcp.tool(annotations=annotations)(mcp_wrapper(call))
         return call
     return deco
 
@@ -1089,6 +1152,9 @@ def batch(actions: list[dict], look: bool = True):
         for n, a in enumerate(actions, 1):
             a = dict(a)
             name = a.pop("tool", None)
+            if cancelled():
+                log.append(f"{n}. отменено клиентом, остальные шаги не выполнены")
+                break
             try:
                 if name == "wait":
                     nap(float(a.get("seconds", 1)))
@@ -1124,12 +1190,20 @@ def wait(seconds: float = 1.0) -> str:
 GUARD_POLL = 0.3  # how often a wait checks for the human
 
 
+NAP_SLICE = 0.1  # how often a wait checks for cancellation
+
+
 def nap(seconds: float) -> None:
-    """Sleep in small slices, checking for a human takeover between them (raises BackendError)."""
-    for _ in range(math.ceil(seconds / GUARD_POLL)):
-        time.sleep(min(GUARD_POLL, seconds))
-        seconds -= GUARD_POLL
-        guard()
+    """Sleep in small slices: stop on cancellation (Cancelled) and, every GUARD_POLL seconds, on a
+    human takeover (BackendError)."""
+    per_guard = max(1, round(GUARD_POLL / NAP_SLICE))
+    for i in range(1, math.ceil(seconds / NAP_SLICE) + 1):
+        check_cancel()
+        time.sleep(min(NAP_SLICE, seconds))
+        seconds -= NAP_SLICE
+        check_cancel()
+        if i % per_guard == 0 or seconds <= 0:
+            guard()
 
 
 def check_wait(seconds, cap: float, where: str = "") -> None:
