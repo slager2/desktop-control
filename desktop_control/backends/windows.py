@@ -23,7 +23,7 @@ from PIL import Image
 from ..a11y import matcher
 from ..apps import is_chromium_like
 from ..keys import MODIFIERS, PUNCT_CHAR
-from .base import Backend, BackendError
+from .base import Backend, BackendError, terminal_line
 
 # Fixed-width types so the struct layouts are right on Windows and checkable on Linux.
 DWORD, LONG, WORD, UINT = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint32
@@ -81,6 +81,11 @@ VK.update({f"F{i}": 0x6F + i for i in range(1, 25)})
 EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5D, 0x2C}
 VK_SHIFT, VK_RETURN, VK_TAB = 0x10, 0x0D, 0x09
 BATCH = 64  # SendInput events per call: some apps drop input from huge bursts
+
+# CreateProcess runs .cmd/.bat through cmd.exe, which re-parses the whole command line: "&" there
+# starts a second command. list2cmdline does not quote these, so such arguments are refused.
+CMD_SCRIPT_EXT = (".cmd", ".bat")
+CMD_METACHARS = set("&|<>^%")
 
 SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 
@@ -140,17 +145,31 @@ def batch_groups(groups: list[tuple], limit: int = BATCH) -> list[list]:
     return batches
 
 
-def resolve_vk(name: str, scan) -> tuple[int, bool]:
+# US-layout virtual keys of punctuation: (VK_OEM_*, needs shift). Used for shortcuts with ctrl/alt,
+# so "ctrl+slash" is the same physical key on every layout, as letters and digits already are.
+_US_OEM = {"=": 0xBB, "-": 0xBD, ",": 0xBC, ".": 0xBE, "/": 0xBF, ";": 0xBA, "'": 0xDE, "`": 0xC0,
+           "[": 0xDB, "]": 0xDD, "\\": 0xDC}
+_US_SHIFTED = {"+": "=", "_": "-", "<": ",", ">": ".", "?": "/", ":": ";", '"': "'", "~": "`", "{": "[",
+               "}": "]", "|": "\\", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+               "*": "8", "(": "9", ")": "0"}
+US_PUNCT_VK = {**{c: (vk, False) for c, vk in _US_OEM.items()},
+               **{c: (_US_OEM.get(b) or ord(b), True) for c, b in _US_SHIFTED.items()}}
+
+
+def resolve_vk(name: str, scan, shortcut: bool = False) -> tuple[int, bool]:
     """Canonical key name -> (virtual key, needs shift). scan(ch) is VkKeyScanExW for the current
     layout: returns a short, -1 if the char is not on the layout, bit 0x100 = shift.
     Letters and digits use the fixed VK_A..Z / VK_0..9 codes (layout independent) and never add
     shift: "ctrl+L" means ctrl+l, not ctrl+shift+l.
 
-    Layout caveat: punctuation is looked up in the foreground window's keyboard layout. On a
-    non-US layout (Russian, for one) a character may sit on another physical key than on US
-    ("ctrl+period" presses the key that types "." there, which on ЙЦУКЕН is the US "/" key), and
-    characters missing from the layout ("[", "`", "~" on Russian) raise BackendError instead of
-    pressing a wrong key. Switch the layout to English for such shortcuts, or use type_text."""
+    Punctuation:
+    - shortcut=True (the combo holds ctrl or alt): the US key from US_PUNCT_VK, whatever the layout.
+      Shortcuts are bound to physical keys, so "ctrl+slash" on a Russian layout is the same key as
+      on US (the one that types "." there), like letters.
+    - shortcut=False (plain key or only shift): looked up in the foreground window's layout with
+      VkKeyScan, since the intent is the character. On a non-US layout a character may sit on another
+      key than on US, and characters missing from the layout ("[", "`", "~" on Russian) raise
+      BackendError instead of pressing a wrong key: switch the layout or use type_text."""
     if name in VK:
         return VK[name], False
     ch = PUNCT_CHAR.get(name, name)
@@ -158,6 +177,8 @@ def resolve_vk(name: str, scan) -> tuple[int, bool]:
         raise BackendError(f"неизвестная клавиша «{name}»")
     if ch.isascii() and ch.isalnum():
         return ord(ch.upper()), False
+    if shortcut and ch in US_PUNCT_VK:
+        return US_PUNCT_VK[ch]
     r = scan(ch)
     if r is None or r == -1 or (r & 0xFF) == 0xFF:
         raise BackendError(f"символа «{ch}» (клавиша «{name}») нет в текущей раскладке клавиатуры: "
@@ -176,6 +197,25 @@ def stuck_modifiers(specs: list, sent: int) -> list[int]:
         elif not up:
             down.append(code)
     return down
+
+
+# Console hosts and terminal emulators, by executable name (lowercase). Typing "\n" there runs the line.
+TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe",
+                 "mintty.exe", "alacritty.exe", "wezterm-gui.exe"}
+
+
+def monitor_dict(m) -> dict:
+    """One mss monitor -> {"left","top","width","height"}. mss 9/10 give dicts; a mapping without
+    keys() or an object with attributes is accepted too, so dict(m) cannot break on a new mss."""
+    try:
+        return {k: int(m[k]) for k in ("left", "top", "width", "height")}
+    except (TypeError, KeyError):
+        return {k: int(getattr(m, k)) for k in ("left", "top", "width", "height")}
+
+
+def is_terminal_exe(path: str) -> bool:
+    """Full or bare executable path of the foreground window -> is it a terminal."""
+    return path.replace("/", "\\").rsplit("\\", 1)[-1].casefold() in TERMINAL_EXES
 
 
 def is_web_app(path: str) -> bool:
@@ -238,6 +278,9 @@ class _Api:
 class WindowsBackend(Backend):
     name = "windows"
     doctor_covers_screenshot = True  # doctor() grabs 32x32 through mss
+    doctor_covers_takeover = True  # doctor() reports "детектор человека" (GetLastInputInfo)
+    cursor_is_real = True  # GetCursorPos
+    active_is_known = True  # GetForegroundWindow
 
     def __init__(self):
         if sys.platform != "win32":
@@ -270,7 +313,7 @@ class WindowsBackend(Backend):
     def monitors(self) -> list[dict]:
         import mss
         with (getattr(mss, "MSS", None) or mss.mss)() as s:
-            return [dict(m) for m in s.monitors]
+            return [monitor_dict(m) for m in s.monitors]
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
         import mss
@@ -351,12 +394,12 @@ class WindowsBackend(Backend):
             self._send([self._mouse(spec[0], data=spec[1] * WHEEL_DELTA)])
             time.sleep(0.02)
 
-    def _vk(self, name: str) -> tuple[int, bool]:
-        """Canonical key name -> (virtual key, needs shift), punctuation via the foreground layout."""
+    def _vk(self, name: str, shortcut: bool = False) -> tuple[int, bool]:
+        """Canonical key name -> (virtual key, needs shift); see resolve_vk for punctuation."""
         def scan(ch: str) -> int:
             tid = self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None)
             return self.api.VkKeyScanExW(ch, self.api.GetKeyboardLayout(tid))
-        return resolve_vk(name, scan)
+        return resolve_vk(name, scan, shortcut)
 
     def keys(self, combos: list[str]) -> None:
         plans = []
@@ -365,7 +408,7 @@ class WindowsBackend(Backend):
             mods = [VK[m] for m in parts[:-1] if m in MODIFIERS]
             if len(mods) != len(parts) - 1:
                 raise BackendError(f"в «{combo}» модификатор должен быть ctrl/alt/shift/super")
-            vk, shift = self._vk(parts[-1])
+            vk, shift = self._vk(parts[-1], shortcut=bool({VK["ctrl"], VK["alt"]} & set(mods)))
             if shift and VK["shift"] not in mods:
                 mods.append(VK["shift"])
             plans.append((mods, vk))
@@ -387,22 +430,43 @@ class WindowsBackend(Backend):
         flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0)
         return INPUT(INPUT_KEYBOARD, _INPUTUNION(ki=KEYBDINPUT(0, code, flags, 0, 0)))
 
+    def _send_specs(self, specs: list) -> None:
+        """One SendInput call for whole character groups; never leaves shift held on a short send."""
+        events = [self._spec_input(sp) for sp in specs]
+        arr = (INPUT * len(events))(*events)
+        sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+        if sent != len(events):
+            err = ctypes.get_last_error()
+            for vk in stuck_modifiers(specs, sent):  # never leave shift held
+                try:
+                    self._send([self._key(vk, True)])
+                except BackendError:
+                    pass
+            raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка {err}): "
+                               "окно запущено от администратора или открыт UAC/экран блокировки")
+
+    def _foreground_exe(self) -> str:
+        pid = DWORD(0)
+        self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), ctypes.byref(pid))
+        return self._exe(pid.value) if pid.value else ""
+
     def type_text(self, text: str) -> None:
         # KEYEVENTF_UNICODE per UTF-16 unit: any script, emoji (surrogate pairs), no clipboard.
         # "\n" is Shift+Enter (see NEWLINE_GROUP). Batches hold whole characters only.
-        for specs in batch_groups(char_groups(text)):
-            events = [self._spec_input(s) for s in specs]
-            arr = (INPUT * len(events))(*events)
-            sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
-            if sent != len(events):
-                err = ctypes.get_last_error()
-                for vk in stuck_modifiers(specs, sent):  # never leave shift held
-                    try:
-                        self._send([self._key(vk, True)])
-                    except BackendError:
-                        pass
-                raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка {err}): "
-                                   "окно запущено от администратора или открыт UAC/экран блокировки")
+        # In a terminal a newline runs the line: the same rule as on Linux (base.terminal_line), only
+        # one trailing "\n" is allowed and it becomes a plain Return; more lines raise BackendError.
+        press_return = False
+        try:
+            terminal = is_terminal_exe(self._foreground_exe())
+        except Exception:
+            terminal = False
+        if terminal:
+            text, press_return = terminal_line(text)
+        groups = char_groups(text)
+        if press_return:
+            groups.append((("vk", VK_RETURN, False), ("vk", VK_RETURN, True)))
+        for specs in batch_groups(groups):
+            self._send_specs(specs)
             time.sleep(0.005)
 
     # ================= windows & apps =================
@@ -425,7 +489,10 @@ class WindowsBackend(Backend):
 
     def _is_app_window(self, hwnd: int) -> bool:
         a = self.api
-        if not a.IsWindowVisible(hwnd) or a.GetWindow(hwnd, 4) or a.GetWindowTextLengthW(hwnd) <= 0:  # GW_OWNER
+        # Owned windows are kept: "Save As" and other dialogs are owned by their main window and must
+        # be listable and focusable. Owned palettes and popups are dropped by the tool-window and
+        # cloaked checks below (and most have no title).
+        if not a.IsWindowVisible(hwnd) or a.GetWindowTextLengthW(hwnd) <= 0:
             return False
         ex = a.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF  # GWL_EXSTYLE
         if ex & 0x80 and not ex & 0x40000:  # WS_EX_TOOLWINDOW without WS_EX_APPWINDOW
@@ -532,6 +599,11 @@ class WindowsBackend(Backend):
         if not found:
             raise BackendError(f"приложение «{app}» не найдено ни в App Paths, ни в PATH, ни в меню Пуск")
         path, how = found
+        if path.lower().endswith(CMD_SCRIPT_EXT):
+            bad = [a for a in args if CMD_METACHARS & set(a)]
+            if bad:
+                raise BackendError(f"{os.path.basename(path)} запускается через cmd.exe, а аргумент «{bad[0]}» содержит "
+                                   "& | < > ^ или %: cmd выполнил бы его как команду. Убери эти символы из аргументов")
         if accessibility and is_web_app(path):
             args.append("--force-renderer-accessibility")
         if path.lower().endswith(".lnk"):  # ShellExecute resolves the shortcut; no cmd.exe involved
@@ -780,6 +852,27 @@ class WindowsBackend(Backend):
             return {"ok": True, "value": got, "match": got == text}
         return self._run_uia(work, timeout=20)
 
+    def a11y_focus(self, window: dict, item: dict) -> dict:
+        """UIA SetFocus, then HasKeyboardFocus must read True (polled briefly: focus moves async)."""
+        def work():
+            self._uia()
+            el, _ = self._resolve(window, item)
+            if el is None:
+                return {"error": "stale"}
+            try:
+                el.SetFocus()
+            except Exception as e:
+                return {"ok": False, "error": f"UI Automation не смог поставить фокус: {e}"}
+            for _ in range(10):
+                try:
+                    if el.CurrentHasKeyboardFocus:
+                        return {"ok": True}
+                except Exception:
+                    pass
+                time.sleep(0.03)
+            return {"ok": False, "error": "фокус не подтвердился: элемент не сообщает HasKeyboardFocus после SetFocus"}
+        return self._run_uia(work, timeout=20)
+
     def a11y_text(self, window: dict) -> str:
         def work():
             out, seen, size = [], set(), [0]
@@ -798,6 +891,18 @@ class WindowsBackend(Backend):
 
     # ================= misc =================
 
+    def release_all(self) -> None:
+        """Mouse up for every button and key up for every modifier (left and right variants), one
+        SendInput each so one refusal (UAC, secure desktop) does not keep the rest held. Never raises."""
+        makers = [lambda up=up: self._mouse(up) for _, up in BUTTON_FLAGS.values()]
+        makers += [lambda vk=vk: self._key(vk, True)  # shift/ctrl/alt (generic, left, right), win L+R
+                   for vk in (0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C)]
+        for make in makers:
+            try:
+                self._send([make()])
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
         if not self.api.GetLastInputInfo(ctypes.byref(info)):
@@ -807,7 +912,8 @@ class WindowsBackend(Backend):
     def terminal_paste_combo(self) -> str | None:
         return None  # type_text sends Unicode keystrokes, terminals included
 
-    def doctor(self) -> list[tuple[str, bool, str]]:
+    def doctor(self) -> list[tuple[str, bool | None, str]]:
+        """ok is True (works), False (broken) or None (could not be checked)."""
         rows = []
         ver = sys.getwindowsversion()
         rows.append(("Windows", ver.major >= 10, f"{platform.platform()} (build {ver.build})"))
@@ -820,7 +926,7 @@ class WindowsBackend(Backend):
                                                      1: "system aware: на мониторах с другим масштабом координаты съедут",
                                                      2: f"per-monitor ({self.dpi_note})"}.get(aw, str(aw))))
         except (OSError, AttributeError) as e:
-            rows.append(("DPI awareness", False, str(e)))
+            rows.append(("DPI awareness", None, f"не проверено: {e}"))
         try:
             ms = self.monitors()
             img = self.grab(ms[0]["left"], ms[0]["top"], 32, 32)  # a real grab, not just the monitor list
@@ -833,11 +939,11 @@ class WindowsBackend(Backend):
             hkl = self.api.GetKeyboardLayout(self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None))
             lang = (hkl or 0) & 0xFFFF
             us = lang == 0x0409
-            rows.append(("раскладка", True, "английская (US): знаки в сочетаниях клавиш совпадают с US" if us else
-                         f"LANGID 0x{lang:04x}: знаки препинания в key() идут по текущей раскладке; "
-                         "каких-то символов в ней может не быть (будет ошибка) — для таких сочетаний включи английскую"))
+            rows.append(("раскладка", True, "английская (US)" if us else
+                         f"LANGID 0x{lang:04x}: сочетания с ctrl/alt жмут клавиши по US-раскладке; одиночный знак "
+                         "препинания в key() идёт по текущей раскладке (если его там нет, будет ошибка)"))
         except Exception as e:
-            rows.append(("раскладка", True, f"не определена: {e}"))
+            rows.append(("раскладка", None, f"не определена: {e}"))
         try:
             self._run_uia(lambda: self._uia() and True, timeout=20)
             rows.append(("UI Automation (comtypes)", True, "работает"))

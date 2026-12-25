@@ -191,3 +191,378 @@ def test_scroll_clamps_amount(monkeypatch):
 
 def test_doctor_covers_screenshot():
     assert w.WindowsBackend.doctor_covers_screenshot is True
+
+
+# ---------- window filter ----------
+
+class FakeWinApi:
+    """Just enough of _Api for _is_app_window: one window with configurable traits."""
+
+    def __init__(self, owner=0, exstyle=0, cloaked=0, cls="#32770", title_len=7):
+        self.owner, self.exstyle, self.cloaked_v, self.cls, self.title_len = owner, exstyle, cloaked, cls, title_len
+
+    def IsWindowVisible(self, h):
+        return 1
+
+    def GetWindow(self, h, cmd):
+        return self.owner if cmd == 4 else 0
+
+    def GetWindowTextLengthW(self, h):
+        return self.title_len
+
+    def GetWindowLongW(self, h, idx):
+        return self.exstyle
+
+    def DwmGetWindowAttribute(self, h, attr, ptr, size):
+        if attr == 14:
+            w.ctypes.cast(ptr, w.ctypes.POINTER(w.DWORD))[0] = self.cloaked_v
+            return 0
+        return 1
+
+    def GetClassNameW(self, h, buf, n):
+        buf.value = self.cls
+        return len(self.cls)
+
+
+def _backend_with(api):
+    b = object.__new__(w.WindowsBackend)
+    b.api = api
+    return b
+
+
+def test_owned_dialog_is_listed():
+    # "Save As" is owned by the editor window: it must be visible to list_windows/focus_window
+    assert _backend_with(FakeWinApi(owner=0x1234))._is_app_window(0x5678) is True
+
+
+def test_owned_tool_palette_and_cloaked_are_dropped():
+    assert _backend_with(FakeWinApi(owner=0x1234, exstyle=0x80))._is_app_window(1) is False  # WS_EX_TOOLWINDOW
+    assert _backend_with(FakeWinApi(cloaked=1))._is_app_window(1) is False
+    assert _backend_with(FakeWinApi(title_len=0))._is_app_window(1) is False
+    assert _backend_with(FakeWinApi(cls="Progman"))._is_app_window(1) is False
+
+
+# ---------- launch: .cmd/.bat go through cmd.exe ----------
+
+def _launch_env(monkeypatch, path):
+    b = object.__new__(w.WindowsBackend)
+    started = []
+    monkeypatch.setattr(w.WindowsBackend, "_find_app", staticmethod(lambda n: (path, "PATH") if n == "code" else None))
+    monkeypatch.setattr(w.subprocess, "Popen", lambda args, **kw: started.append(args))
+    return b, started
+
+
+@pytest.mark.parametrize("arg", ["a&calc", "x|y", "<in", ">out", "a^b", "%PATH%"])
+def test_cmd_target_refuses_shell_metachars(monkeypatch, arg):
+    b, started = _launch_env(monkeypatch, r"C:\VS Code\bin\code.cmd")
+    with pytest.raises(BackendError, match="cmd"):
+        b.launch(f"code {arg}")
+    assert started == []
+
+
+def test_bat_target_with_plain_args_starts(monkeypatch):
+    b, started = _launch_env(monkeypatch, r"C:\tools\code.BAT")
+    b.launch("code --new-window C:\\work", accessibility=False)
+    assert started and started[0][1:] == ["--new-window", "C:\\work"]
+
+
+def test_exe_target_keeps_ampersand(monkeypatch):
+    # CreateProcess on an .exe does not parse "&": no need to refuse it
+    b, started = _launch_env(monkeypatch, r"C:\Program Files\App\code.exe")
+    b.launch("code a&b", accessibility=False)
+    assert started and started[0][1:] == ["a&b"]
+
+
+# ---------- punctuation in shortcuts is layout independent ----------
+
+RU = {".": 0xBF, ",": 0x1BF, "/": 0x1DC, ";": 0x134, "-": 0xBD, "=": 0xBB}  # ЙЦУКЕН: "." sits on the US "/" key
+
+
+def ru_scan(ch):
+    return RU.get(ch, -1)
+
+
+@pytest.mark.parametrize("name", sorted(PUNCT_NAMES))
+def test_shortcut_punct_uses_us_keys_on_any_layout(name):
+    # with ctrl/alt every punctuation key is the US physical key, whatever the layout says
+    assert w.resolve_vk(name, ru_scan, shortcut=True) == w.resolve_vk(name, us_scan)
+
+
+def test_shortcut_punct_ignores_layout():
+    calls = []
+
+    def scan(ch):
+        calls.append(ch)
+        return -1
+    assert w.resolve_vk("slash", scan, shortcut=True) == (0xBF, False)
+    assert w.resolve_vk("bracketleft", scan, shortcut=True) == (0xDB, False)  # missing on Russian, still works
+    assert calls == []
+
+
+def test_plain_punct_still_follows_layout():
+    assert w.resolve_vk("period", ru_scan) == (0xBF, False)
+
+
+def _keys_backend(scan_table):
+    b = object.__new__(w.WindowsBackend)
+    sent = []
+
+    class Api:
+        def GetForegroundWindow(self):
+            return 1
+
+        def GetWindowThreadProcessId(self, h, p):
+            return 2
+
+        def GetKeyboardLayout(self, tid):
+            return 0x0419
+
+        def VkKeyScanExW(self, ch, hkl):
+            return scan_table.get(ch, -1)
+    b.api = Api()
+    b._key = lambda vk, up: (vk, up)
+    b._send = lambda events: sent.append(list(events))
+    return b, sent
+
+
+def test_ctrl_slash_on_russian_layout_presses_us_slash_key(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _keys_backend(RU)
+    b.keys(["ctrl+slash"])
+    assert sent == [[(0x11, False), (0xBF, False)], [(0xBF, True), (0x11, True)]]
+
+
+def test_alt_period_on_russian_layout_presses_us_period_key(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _keys_backend(RU)
+    b.keys(["alt+period"])
+    assert sent[0] == [(0x12, False), (0xBE, False)]
+
+
+# ---------- terminals: a newline would run the command ----------
+
+@pytest.mark.parametrize("exe, term", [
+    (r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\WindowsTerminal.exe", True),
+    (r"C:\Windows\System32\conhost.exe", True), (r"C:\Windows\System32\cmd.exe", True),
+    (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", True), (r"C:\Program Files\PowerShell\7\pwsh.exe", True),
+    (r"C:\x\wt.exe", True), (r"C:\Git\usr\bin\mintty.exe", True), (r"C:\x\Alacritty.exe", True),
+    (r"C:\x\wezterm-gui.exe", True), (r"C:\Windows\notepad.exe", False), ("", False),
+])
+def test_is_terminal_exe(exe, term):
+    assert w.is_terminal_exe(exe) is term
+
+
+def _typing_backend(exe):
+    b = object.__new__(w.WindowsBackend)
+    sent = []
+    b._foreground_exe = lambda: exe
+    b._send_specs = lambda specs: sent.extend(specs)
+    return b, sent
+
+
+def test_multiline_text_in_terminal_is_refused(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _typing_backend(r"C:\Windows\System32\cmd.exe")
+    with pytest.raises(BackendError, match="терминал"):
+        b.type_text("echo 1\nrm -rf x")
+    assert sent == []
+
+
+def test_one_trailing_newline_in_terminal_is_plain_return(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _typing_backend(r"C:\Program Files\PowerShell\7\pwsh.exe")
+    b.type_text("dir\n")
+    assert ("vk", w.VK_SHIFT, False) not in sent  # Return, not Shift+Enter
+    assert sent[-2:] == [("vk", w.VK_RETURN, False), ("vk", w.VK_RETURN, True)]
+    assert [c for k, c, up in sent if k == "unicode" and not up] == [ord(c) for c in "dir"]
+
+
+def test_newline_outside_terminal_is_still_shift_enter(monkeypatch):
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b, sent = _typing_backend(r"C:\Windows\notepad.exe")
+    b.type_text("a\nb")
+    assert list(w.NEWLINE_GROUP) == sent[2:6]
+
+
+# ---------- release_all ----------
+
+def test_release_all_releases_buttons_and_modifiers_and_never_raises():
+    b = object.__new__(w.WindowsBackend)
+    calls = []
+
+    def send(events):
+        calls.append(events[0])
+        if len(calls) == 1:
+            raise BackendError("UAC")  # the first failure must not stop the rest
+        return 1
+    b._send = send
+    b._key = lambda vk, up: ("key", vk, up)
+    b._mouse = lambda flags, *a, **k: ("mouse", flags)
+    b.release_all()
+    keys = {c[1] for c in calls if c[0] == "key"}
+    assert {0x10, 0x11, 0x12, 0x5B} <= keys and all(c[2] for c in calls if c[0] == "key")
+    assert {("mouse", w.BUTTON_FLAGS[x][1]) for x in ("left", "right", "middle")} <= set(calls)
+
+
+def test_release_all_survives_any_exception():
+    b = object.__new__(w.WindowsBackend)
+    b._send = lambda events: (_ for _ in ()).throw(OSError("boom"))
+    b._key = lambda vk, up: vk
+    b._mouse = lambda flags, *a, **k: flags
+    b.release_all()
+
+
+# ---------- a11y_focus ----------
+
+class FakeEl:
+    def __init__(self, takes_focus=True, raises=False):
+        self.takes_focus, self.raises, self.focus_calls = takes_focus, raises, 0
+        self.CurrentHasKeyboardFocus = False
+
+    def SetFocus(self):
+        self.focus_calls += 1
+        if self.raises:
+            raise OSError("E_FAIL")
+        if self.takes_focus:
+            self.CurrentHasKeyboardFocus = True
+
+
+def _focus_backend(monkeypatch, el):
+    b = object.__new__(w.WindowsBackend)
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    b._run_uia = lambda fn, timeout=30: fn()
+    b._uia = lambda: (None, None, None)
+    b._resolve = lambda window, item: (el, {"role": "entry", "name": "q"}) if el else (None, None)
+    return b
+
+
+def test_a11y_focus_ok_only_when_confirmed(monkeypatch):
+    el = FakeEl()
+    assert _focus_backend(monkeypatch, el).a11y_focus({}, {"path": "1"}) == {"ok": True}
+    assert el.focus_calls == 1
+
+
+def test_a11y_focus_not_confirmed_is_failure(monkeypatch):
+    r = _focus_backend(monkeypatch, FakeEl(takes_focus=False)).a11y_focus({}, {"path": "1"})
+    assert r["ok"] is False and r["error"]
+
+
+def test_a11y_focus_setfocus_error_is_failure(monkeypatch):
+    r = _focus_backend(monkeypatch, FakeEl(raises=True)).a11y_focus({}, {"path": "1"})
+    assert r["ok"] is False and "E_FAIL" in r["error"]
+
+
+def test_a11y_focus_stale(monkeypatch):
+    assert _focus_backend(monkeypatch, None).a11y_focus({}, {"path": "1"}) == {"error": "stale"}
+
+
+# ---------- flags and doctor ----------
+
+def test_capability_flags():
+    assert w.WindowsBackend.doctor_covers_takeover is True  # doctor has a "детектор человека" row
+    assert w.WindowsBackend.cursor_is_real is True  # GetCursorPos
+    assert w.WindowsBackend.active_is_known is True  # GetForegroundWindow
+
+
+def _doctor_rows(monkeypatch, idle=1000, layout_fails=False):
+    from types import SimpleNamespace
+
+    from PIL import Image
+    b = object.__new__(w.WindowsBackend)
+    b.dpi_note = "per-monitor v2"
+
+    class Api:
+        user32 = SimpleNamespace()  # no DPI functions: the DPI check cannot run
+
+        def GetForegroundWindow(self):
+            return 1
+
+        def GetWindowThreadProcessId(self, h, p):
+            return 2
+
+        def GetKeyboardLayout(self, tid):
+            if layout_fails:
+                raise OSError("no layout")
+            return 0x0409
+    b.api = Api()
+    monkeypatch.setattr(w.sys, "getwindowsversion", lambda: SimpleNamespace(major=10, build=22631), raising=False)
+    b.monitors = lambda: [{"left": 0, "top": 0, "width": 100, "height": 100}] * 2
+    b.grab = lambda *a: Image.new("RGB", (32, 32))
+    b._run_uia = lambda fn, timeout=30: True
+    b._uia = lambda: True
+    b.idle_ms = lambda: idle
+    return {name: (ok, detail) for name, ok, detail in b.doctor()}
+
+
+def test_doctor_unverified_rows_are_none(monkeypatch):
+    rows = _doctor_rows(monkeypatch, layout_fails=True)
+    assert rows["DPI awareness"][0] is None  # could not check, not a failure
+    assert rows["раскладка"][0] is None
+    assert all(ok in (True, False, None) for ok, _ in rows.values())
+
+
+def test_doctor_takeover_row(monkeypatch):
+    assert _doctor_rows(monkeypatch)["детектор человека"][0] is True
+    assert _doctor_rows(monkeypatch, idle=None)["детектор человека"][0] is False
+
+
+# ---------- mss compatibility ----------
+
+class _GetItemOnly:
+    """A monitor that supports m["left"] but not dict(m) (no keys()), like a future mss type."""
+
+    def __init__(self, **kw):
+        self._kw = kw
+
+    def __getitem__(self, k):
+        return self._kw[k]
+
+
+class _AttrOnly:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def fake_mss(monkeypatch, monitors):
+    import sys
+    import types
+
+    class Ctx:
+        def __init__(self, *a, **k):
+            self.monitors = monitors
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    mod = types.ModuleType("mss")
+    mod.MSS = Ctx
+    monkeypatch.setitem(sys.modules, "mss", mod)
+
+
+MON = dict(left=-1920, top=0, width=3840, height=1080)
+
+
+@pytest.mark.parametrize("kind", [dict, _GetItemOnly, _AttrOnly])
+def test_windows_monitors_accepts_any_mss_monitor_type(monkeypatch, kind):
+    fake_mss(monkeypatch, [kind(**MON), kind(**{**MON, "left": 0, "width": 1920})])
+    b = object.__new__(w.WindowsBackend)
+    mons = b.monitors()
+    assert mons[0] == MON and mons[1]["width"] == 1920
+    assert all(set(m) == {"left", "top", "width", "height"} for m in mons)
+
+
+def test_mss_major_version_is_pinned():
+    import pathlib
+    import re
+    text = (pathlib.Path(__file__).parent.parent / "pyproject.toml").read_text()
+    assert re.search(r'"mss>=9,\s*<11"', text)
+
+
+def test_install_ps1_prints_bypass_hint_first():
+    import pathlib
+    lines = (pathlib.Path(__file__).parent.parent / "install.ps1").read_text(encoding="utf-8").splitlines()
+    first_cmd = next(i for i, ln in enumerate(lines) if ln.strip() and not ln.lstrip().startswith("#"))
+    assert lines[first_cmd].startswith("Write-Host")
+    assert "powershell -ExecutionPolicy Bypass -File install.ps1" in lines[first_cmd]

@@ -21,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=1.9,<2",
-    "mss>=9",
+    "mss>=9,<11",  # backends read monitors as dicts; check a new major before allowing it
     "pillow>=9",
 ]
 
@@ -67,6 +67,7 @@ testpaths = ["tests"]
 markers = [
     "live: drives the real desktop; runs only with DESKTOP_LIVE=1",
     "ocr: needs the OCR model; runs only with DESKTOP_OCR=1",
+    "wayland: live test for a Wayland session (headless sway in CI); used together with live",
 ]
 
 [tool.ruff]

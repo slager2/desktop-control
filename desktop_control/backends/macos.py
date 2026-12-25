@@ -111,6 +111,11 @@ ROLE_MAP = {
 SUBROLE_MAP = {"AXSecureTextField": "password text", "AXTabButton": "page tab", "AXOutlineRow": "tree item",
                "AXSwitch": "check box", "AXToggle": "toggle button", "AXSearchField": "entry"}
 TEXT_ROLES = {"entry", "password text", "text"}
+# AXError codes (HIServices/AXError.h)
+AX_ERR_INVALID_ELEMENT = -25202
+AX_ERR_CANNOT_COMPLETE = -25204  # also what a messaging timeout returns: the action may have run
+AX_ERR_ACTION_UNSUPPORTED = -25206
+UNKNOWN_RESULT_MSG = "результат неизвестен: нажатие могло сработать, проверь screenshot"
 PASSWORD_MSG = "это поле пароля: его заполняет человек"  # a11y_act; a11y_set_text uses the contract's "password"
 CHILD_NAMED = {"push button", "link", "list item", "table cell", "tree item", "menu item", "page tab", "check box",
                "radio button"}
@@ -133,9 +138,28 @@ def _s(v) -> str:
     return str(v) if isinstance(v, str) else ""
 
 
+def monitor_dict(m) -> dict:
+    """One mss monitor -> {"left","top","width","height"}. mss 9/10 give dicts; a mapping without
+    keys() or an object with attributes is accepted too, so dict(m) cannot break on a new mss."""
+    try:
+        return {k: int(m[k]) for k in ("left", "top", "width", "height")}
+    except (TypeError, KeyError):
+        return {k: int(getattr(m, k)) for k in ("left", "top", "width", "height")}
+
+
 class MacBackend(Backend):
     name = "macos"
     doctor_covers_screenshot = True  # doctor() checks Screen Recording and grabs 32x32
+    doctor_covers_takeover = True  # doctor() reports "детектор человека" (CGEventSource idle time)
+    cursor_is_real = True  # CGEventGetLocation
+
+    @property
+    def active_is_known(self) -> bool:
+        """With Accessibility the active window is the app's AXFocusedWindow; without it, a guess."""
+        try:
+            return bool(self.AS.AXIsProcessTrusted())
+        except Exception:
+            return False
 
     def __init__(self) -> None:
         try:
@@ -203,7 +227,7 @@ class MacBackend(Backend):
 
     def monitors(self) -> list[dict]:
         with self._mss() as m:
-            mons = [dict(x) for x in m.monitors]
+            mons = [monitor_dict(x) for x in m.monitors]
         out = []
         for mon in mons:
             l, t, w, h = self._px(mon["left"], mon["top"], mon["width"], mon["height"])
@@ -618,6 +642,7 @@ class MacBackend(Backend):
             raise
         except Exception as e:
             raise BackendError(f"не удалось активировать приложение: {e}") from e
+        w = None
         if self.AS.AXIsProcessTrusted():
             try:
                 ax_app, w = self._ax_window(window)
@@ -626,8 +651,16 @@ class MacBackend(Backend):
                 self._set(w, "AXMain", True)
                 self._set(ax_app, "AXFrontmost", True)
             except BackendError:
-                pass
-        time.sleep(0.15)
+                w = None
+        # activateWithOptions_ only asks: macOS 14+ may refuse (focus stealing prevention). Confirm that
+        # the app is frontmost and, when AX sees the window, that it is the main/focused one.
+        for _ in range(20):
+            time.sleep(0.05)
+            if self._front_pid() == pid and (w is None or self._get(w, "AXMain") or self._get(w, "AXFocused")):
+                return
+        if self._front_pid() != pid:
+            raise BackendError("macOS не перевёл приложение на передний план (активация отклонена); кликни по окну")
+        raise BackendError("приложение активно, но на переднем плане другое его окно; кликни по нужному окну")
 
     # ================= launch =================
     def _find_app(self, name: str) -> str | None:
@@ -858,10 +891,20 @@ class MacBackend(Backend):
                 if names and action not in names:
                     continue
                 try:
-                    if self.AS.AXUIElementPerformAction(node, action) == 0:
-                        return {"ok": True, "action": action}
+                    err = self.AS.AXUIElementPerformAction(node, action)
                 except Exception:
-                    pass
+                    return {"error": UNKNOWN_RESULT_MSG}  # the call may have reached the app
+                if err == 0:
+                    return {"ok": True, "action": action}
+                if err == AX_ERR_ACTION_UNSUPPORTED:
+                    continue  # this action does not exist here: nothing happened, try the next
+                if err == AX_ERR_INVALID_ELEMENT:
+                    return {"error": "stale"}
+                if err == AX_ERR_CANNOT_COMPLETE:
+                    return {"error": UNKNOWN_RESULT_MSG}
+                # Any other failure of an action the element has: a mouse click could press it twice.
+                return {"error": f"{action} вернул ошибку AX {err}: нажатие не подтверждено, проверь screenshot"}
+        # Only here: the element has no press action at all, so a mouse click is the only way.
         return {"ok": False, **self._bounds(node)}
 
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
@@ -879,6 +922,20 @@ class MacBackend(Backend):
         time.sleep(0.05)
         got = _s(self._get(node, "AXValue"))
         return {"ok": True, "value": got, "match": got == text}
+
+    def a11y_focus(self, window: dict, item: dict) -> dict:
+        """Set AXFocused=true, then read it back (polled briefly): {"ok": True} only when confirmed."""
+        node = self._resolve_safe(window, item)
+        if node is None:
+            return {"error": "stale"}
+        err = self._set(node, "AXFocused", True)
+        for _ in range(10):
+            time.sleep(0.03)
+            if self._get(node, "AXFocused"):  # CFBoolean comes back as bool (or NSNumber)
+                return {"ok": True}
+        if err != 0:
+            return {"ok": False, "error": f"элемент не принял фокус через AX (код {err})"}
+        return {"ok": False, "error": "фокус не подтвердился: AXFocused остался false"}
 
     def a11y_text(self, window: dict) -> str:
         _, win = self._ax_window(window)
@@ -910,6 +967,29 @@ class MacBackend(Backend):
         return "\n".join(out)[:TEXT_LIMIT]
 
     # ================= misc =================
+    def release_all(self) -> None:
+        """Mouse up for every button and key up for every modifier (left and right), each posted on
+        its own so one failure does not keep the rest held. Never raises."""
+        self._held = None
+        try:
+            Q = self.Q
+            loc = Q.CGEventGetLocation(Q.CGEventCreate(None))
+            p = (loc.x, loc.y)
+        except Exception:
+            return
+        makers = [lambda t=t, btn=btn: Q.CGEventCreateMouseEvent(None, t, p, btn)
+                  for t, btn in ((getattr(Q, "kCGEventLeftMouseUp", 2), getattr(Q, "kCGMouseButtonLeft", 0)),
+                                 (getattr(Q, "kCGEventRightMouseUp", 4), getattr(Q, "kCGMouseButtonRight", 1)),
+                                 (getattr(Q, "kCGEventOtherMouseUp", 26), getattr(Q, "kCGMouseButtonCenter", 2)))]
+        # MOD_KEY holds the left keycodes; 0x3E/0x3D/0x3C/0x36 are right ctrl/alt/shift/cmd
+        makers += [lambda c=c: Q.CGEventCreateKeyboardEvent(None, c, False)
+                   for c in [*MOD_KEY.values(), 0x3E, 0x3D, 0x3C, 0x36]]
+        for make in makers:
+            try:
+                self._post(make(), 0)
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         Q = self.Q
         try:
@@ -923,24 +1003,26 @@ class MacBackend(Backend):
         pid = self._front_pid()
         return "super+v" if pid and self._bundle(pid)[0] in TERMINAL_IDS else None
 
-    def doctor(self) -> list[tuple[str, bool, str]]:
+    def doctor(self) -> list[tuple[str, bool | None, str]]:
+        """ok is True (works), False (broken) or None (could not be checked)."""
         import platform
         term = os.environ.get("TERM_PROGRAM", "") or "терминал"
         where = f"(включи {term}, в котором запущен Claude Code, затем перезапусти его)"
         rows = [("macOS", True, platform.mac_ver()[0] or "?")]
         try:
             ok = bool(self.AS.AXIsProcessTrusted())
-        except Exception:
-            ok = False
-        rows.append(("Accessibility", ok, "разрешено" if ok else
-                     f"System Settings → Privacy & Security → Accessibility {where}"))
+            rows.append(("Accessibility", ok, "разрешено" if ok else
+                         f"System Settings → Privacy & Security → Accessibility {where}"))
+        except Exception as e:
+            rows.append(("Accessibility", None, f"не проверено ({e}); если клики не работают: "
+                         f"System Settings → Privacy & Security → Accessibility {where}"))
         try:
             rec = bool(self.Q.CGPreflightScreenCaptureAccess())
-        except Exception:
-            rec = False
-        rows.append(("Screen Recording", rec, "разрешено" if rec else
-                     f"System Settings → Privacy & Security → Screen Recording {where}; "
-                     "без него снимки показывают только обои, а у окон нет заголовков"))
+            rows.append(("Screen Recording", rec, "разрешено" if rec else
+                         f"System Settings → Privacy & Security → Screen Recording {where}; "
+                         "без него снимки показывают только обои, а у окон нет заголовков"))
+        except Exception as e:
+            rows.append(("Screen Recording", None, f"не проверено ({e}); смотри строку «снимок экрана»"))
         try:
             infos = [i for i in self._cg_windows(self.Q.kCGWindowListOptionOnScreenOnly)
                      if int(i.get("kCGWindowLayer", 1)) == 0 and int(i.get("kCGWindowOwnerPID", 0)) != os.getpid()]
@@ -949,7 +1031,7 @@ class MacBackend(Backend):
                          f"{named} из {len(infos)} с заголовком" + ("" if named or not infos else
                          " — нужен Screen Recording (заголовки возьмутся из AX, если есть Accessibility)")))
         except Exception as e:
-            rows.append(("заголовки окон", False, str(e)))
+            rows.append(("заголовки окон", None, f"не проверено: {e}"))
         try:
             mons = self.monitors()
             img = self.grab(mons[0]["left"], mons[0]["top"], 32, 32)  # a real grab, not just the display list

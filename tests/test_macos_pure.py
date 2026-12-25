@@ -109,3 +109,267 @@ def test_scroll_clamps_amount(monkeypatch):
 
 def test_doctor_covers_screenshot():
     assert m.MacBackend.doctor_covers_screenshot is True
+
+
+# ---------- focus must be confirmed ----------
+
+class FakeRunningApp:
+    def __init__(self):
+        self.activated = 0
+
+    def isHidden(self):
+        return False
+
+    def unhide(self):
+        pass
+
+    def activateWithOptions_(self, opts):
+        self.activated += 1
+        return True
+
+
+def _focus_backend(monkeypatch, front_pid, trusted=False, main=True):
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    app = FakeRunningApp()
+    b.AppKit = SimpleNamespace(NSRunningApplication=SimpleNamespace(
+        runningApplicationWithProcessIdentifier_=lambda pid: app))
+    b.AS = SimpleNamespace(AXIsProcessTrusted=lambda: trusted, AXUIElementPerformAction=lambda el, a: 0)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    b._front_pid = lambda: front_pid
+    b._ax_window = lambda win: ("app", "win")
+    b._set = lambda el, attr, v: 0
+    b._get = lambda el, attr: main if attr in ("AXMain", "AXFocused") else None
+    return b, app
+
+
+WIN = {"id": "7", "pid": 42, "title": "doc", "x": 0, "y": 0, "w": 100, "h": 100}
+
+
+def test_focus_refused_by_system_raises(monkeypatch):
+    b, app = _focus_backend(monkeypatch, front_pid=1)  # another app stays frontmost
+    with pytest.raises(BackendError):
+        b.focus(WIN)
+    assert app.activated == 1
+
+
+def test_focus_confirmed_returns(monkeypatch):
+    b, _ = _focus_backend(monkeypatch, front_pid=42)
+    b.focus(WIN)
+
+
+def test_focus_other_window_of_same_app_raises(monkeypatch):
+    b, _ = _focus_backend(monkeypatch, front_pid=42, trusted=True, main=False)
+    with pytest.raises(BackendError):
+        b.focus(WIN)
+
+
+def test_focus_trusted_and_main_returns(monkeypatch):
+    b, _ = _focus_backend(monkeypatch, front_pid=42, trusted=True, main=True)
+    b.focus(WIN)
+
+
+# ---------- a11y_act: no blind mouse fallback after an AX error ----------
+
+def _act_backend(names, results):
+    """results: action -> AX error code (or an Exception to raise)."""
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    performed = []
+
+    def perform(node, action):
+        performed.append(action)
+        r = results.get(action, 0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    b.AS = SimpleNamespace(AXUIElementCopyActionNames=lambda node, _: (0, names),
+                           AXUIElementPerformAction=perform)
+    b._resolve_safe = lambda window, item: "node"
+    b._secure = lambda node: False
+    b._bounds = lambda node: {"x": 1, "y": 2, "w": 30, "h": 10}
+    return b, performed
+
+
+ITEM = {"role": "push button", "name": "OK", "path": "0"}
+
+
+def test_press_ok():
+    b, _ = _act_backend(["AXPress"], {})
+    assert b.a11y_act({}, ITEM) == {"ok": True, "action": "AXPress"}
+
+
+@pytest.mark.parametrize("result", [m.AX_ERR_CANNOT_COMPLETE, TimeoutError("AX timeout")])
+def test_press_result_unknown_has_no_mouse_fallback(result):
+    b, performed = _act_backend(["AXPress", "AXConfirm"], {"AXPress": result})
+    r = b.a11y_act({}, ITEM)
+    assert r == {"error": "результат неизвестен: нажатие могло сработать, проверь screenshot"}
+    assert performed == ["AXPress"]  # no second action either: it could press twice
+
+
+def test_press_other_error_has_no_mouse_fallback():
+    b, _ = _act_backend(["AXPress"], {"AXPress": -25200})
+    r = b.a11y_act({}, ITEM)
+    assert "error" in r and "ok" not in r and "x" not in r
+
+
+def test_no_press_action_gives_bounds_for_mouse():
+    b, performed = _act_backend(["AXShowMenu"], {})
+    assert b.a11y_act({}, ITEM) == {"ok": False, "x": 1, "y": 2, "w": 30, "h": 10}
+    assert performed == []
+
+
+def test_unsupported_action_falls_through_to_bounds():
+    b, _ = _act_backend([], {"AXPress": m.AX_ERR_ACTION_UNSUPPORTED, "AXConfirm": m.AX_ERR_ACTION_UNSUPPORTED,
+                             "AXPick": m.AX_ERR_ACTION_UNSUPPORTED})
+    assert b.a11y_act({}, ITEM)["ok"] is False
+
+
+def test_invalid_element_is_stale():
+    b, _ = _act_backend(["AXPress"], {"AXPress": m.AX_ERR_INVALID_ELEMENT})
+    assert b.a11y_act({}, ITEM) == {"error": "stale"}
+
+
+# ---------- a11y_focus ----------
+
+def _mac_focus(monkeypatch, node="node", set_err=0, reads=(True,)):
+    b = object.__new__(m.MacBackend)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    sets, it = [], iter(list(reads) + [reads[-1]] * 20)
+    b._resolve_safe = lambda window, item: node
+    b._set = lambda el, attr, v: sets.append((attr, v)) or set_err
+    b._get = lambda el, attr: next(it) if attr == "AXFocused" else None
+    return b, sets
+
+
+def test_mac_a11y_focus_confirmed(monkeypatch):
+    b, sets = _mac_focus(monkeypatch)
+    assert b.a11y_focus({}, {"path": "0"}) == {"ok": True}
+    assert sets == [("AXFocused", True)]
+
+
+def test_mac_a11y_focus_read_back_false(monkeypatch):
+    b, _ = _mac_focus(monkeypatch, reads=(False,))
+    r = b.a11y_focus({}, {"path": "0"})
+    assert r["ok"] is False and r["error"]
+
+
+def test_mac_a11y_focus_set_refused(monkeypatch):
+    b, _ = _mac_focus(monkeypatch, set_err=-25205, reads=(False,))
+    r = b.a11y_focus({}, {"path": "0"})
+    assert r["ok"] is False and "-25205" in r["error"]
+
+
+def test_mac_a11y_focus_stale(monkeypatch):
+    b, _ = _mac_focus(monkeypatch, node=None)
+    assert b.a11y_focus({}, {"path": "0"}) == {"error": "stale"}
+
+
+# ---------- release_all ----------
+
+def test_mac_release_all(monkeypatch):
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    b._held = "left"
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    Q = SimpleNamespace(kCGEventLeftMouseUp=2, kCGEventRightMouseUp=4, kCGEventOtherMouseUp=26,
+                        kCGMouseButtonLeft=0, kCGMouseButtonRight=1, kCGMouseButtonCenter=2,
+                        CGEventCreate=lambda src: "ev", CGEventGetLocation=lambda ev: SimpleNamespace(x=5, y=6),
+                        CGEventCreateMouseEvent=lambda src, t, p, btn: ("mouse", t, btn),
+                        CGEventCreateKeyboardEvent=lambda src, code, down: ("key", code, down))
+    b.Q = Q
+    posted = []
+
+    def post(ev, flags=None):
+        posted.append(ev)
+        if len(posted) == 1:
+            raise BackendError("no permission")  # one failure does not stop the rest
+    b._post = post
+    b.release_all()
+    assert b._held is None
+    assert {("mouse", 2, 0), ("mouse", 4, 1), ("mouse", 26, 2)} <= set(posted)
+    assert {("key", c, False) for c in m.MOD_KEY.values()} <= set(posted)
+
+
+def test_mac_release_all_never_raises():
+    b = object.__new__(m.MacBackend)
+    b._held = None
+    b.release_all()  # no Quartz at all: still silent
+
+
+# ---------- flags and doctor ----------
+
+def _mac_flags_backend(trusted):
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    b.AS = SimpleNamespace(AXIsProcessTrusted=trusted)
+    return b
+
+
+def test_mac_capability_flags():
+    assert m.MacBackend.doctor_covers_takeover is True
+    assert m.MacBackend.cursor_is_real is True  # CGEventGetLocation
+    # without Accessibility the active window is a guess (frontmost app's first on-screen window)
+    assert _mac_flags_backend(lambda: True).active_is_known is True
+    assert _mac_flags_backend(lambda: False).active_is_known is False
+    assert _mac_flags_backend(lambda: 1 / 0).active_is_known is False
+
+
+def test_mac_doctor_unverifiable_rows_are_none(monkeypatch):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    def boom(*a):
+        raise AttributeError("missing on this macOS")
+    b = object.__new__(m.MacBackend)
+    b.AS = SimpleNamespace(AXIsProcessTrusted=boom)
+    b.Q = SimpleNamespace(CGPreflightScreenCaptureAccess=boom, kCGWindowListOptionOnScreenOnly=1)
+    b._cg_windows = boom
+    b.monitors = lambda: [{"left": 0, "top": 0, "width": 10, "height": 10}] * 2
+    b.grab = lambda *a: Image.new("RGB", (32, 32))
+    b._scale = lambda: 1.0
+    b.idle_ms = lambda: 5
+    rows = {n: ok for n, ok, _ in b.doctor()}
+    assert rows["Accessibility"] is None
+    assert rows["Screen Recording"] is None
+    assert rows["заголовки окон"] is None
+    assert rows["снимок экрана"] is True and rows["детектор человека"] is True
+
+
+# ---------- mss compatibility ----------
+
+class _GetItemOnly:
+    """A monitor that supports m["left"] but not dict(m) (no keys()), like a future mss type."""
+
+    def __init__(self, **kw):
+        self._kw = kw
+
+    def __getitem__(self, k):
+        return self._kw[k]
+
+
+class _AttrOnly:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+MON = dict(left=-1920, top=0, width=3840, height=1080)
+
+
+def test_mac_monitors_accepts_any_mss_monitor_type():
+    for kind in (dict, _GetItemOnly, _AttrOnly):
+        b = object.__new__(m.MacBackend)
+        mons_in = [kind(**MON)]
+
+        class Ctx:
+            monitors = mons_in
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        b._mss = Ctx
+        b._scale = lambda: 2.0
+        assert b.monitors() == [{"left": -3840, "top": 0, "width": 7680, "height": 2160}]
