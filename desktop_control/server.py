@@ -1026,8 +1026,9 @@ def resume() -> str:
 
 @mcp.tool(annotations=READ)
 def doctor() -> str:
-    """Check that everything this machine needs is installed and allowed."""
-    rows: list[tuple[str, bool, str]] = []
+    """Check that everything this machine needs is installed and allowed.
+    ✓ works, ? not verified (present but untested here), ✗ broken or missing."""
+    rows: list[tuple[str, bool | None, str]] = []
     be = None
     try:
         be = backend()
@@ -1054,7 +1055,15 @@ def doctor() -> str:
     rows.append(("OCR (find_text)", OCR.available(),
                  "rapidocr, модель " + os.environ.get("DESKTOP_OCR_LANG", "ESLAV") if OCR.available()
                  else 'не установлен: pip install "desktop-control[ocr]"'))
-    return "\n".join(f'{"✓" if ok else "✗"} {name}: {detail}' for name, ok, detail in rows)
+    return "\n".join(f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows)
+
+
+def doctor_mark(ok: bool | None) -> str:
+    """✓ works, ? not verified, ✗ broken. Only None means "not verified": any other falsy value is
+    a failure, so a backend can never pass off a missing check as fine."""
+    if ok is None:
+        return "?"
+    return "✓" if ok is True else "✗"
 
 
 def main() -> None:

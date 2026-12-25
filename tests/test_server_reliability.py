@@ -269,3 +269,14 @@ def test_screenshot_with_real_cursor_draws_crosshair(fake):
     out = server.screenshot()
     assert "позиция курсора неизвестна" not in text_of(out)
     assert reddish(images(out)[0]) > 10
+
+
+# ---------- 4.1 doctor: works / not verified / broken ----------
+
+def test_doctor_renders_three_states(fake, monkeypatch):
+    monkeypatch.setattr(fake, "doctor", lambda: [("ввод", True, "ydotool"), ("клики", None, "не проверено вживую"),
+                                                 ("буфер", False, "нет wl-copy")])
+    out = server.doctor()
+    assert "✓ ввод: ydotool" in out
+    assert "? клики: не проверено вживую" in out
+    assert "✗ буфер: нет wl-copy" in out
