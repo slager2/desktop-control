@@ -39,6 +39,10 @@ WATCH_SECONDS = 20  # human input this soon after our last action = takeover
 TEXT_ROLES = {"entry", "text", "password text"}
 BUTTONS = ("left", "right", "middle")
 BATCH_SETTLE = 0.15  # settle time between steps inside batch
+MAX_BATCH = 50  # actions in one batch
+MAX_REPEAT = 50  # key(repeat=...)
+MAX_WAIT = 30.0  # wait(seconds=...)
+MAX_BATCH_WAIT = 10.0  # a wait step inside batch
 NO_GUARD_NOTE = " (внимание: на этой системе пауза при вмешательстве человека не работает)"
 
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -671,16 +675,18 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
 def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
-    pgdn, cmd, win work. repeat repeats the whole sequence. Unknown names raise an error.
+    pgdn, cmd, win work. repeat (1-50) repeats the whole sequence. Unknown names raise an error.
     window: id or part of title/app name; when given, that window is brought forward first and no
     key is pressed if it does not become active (empty = the focused window)."""
+    if not 1 <= repeat <= MAX_REPEAT:
+        raise BackendError(f"repeat от 1 до {MAX_REPEAT}, не {repeat}: ничего не нажато")
     before()
     try:
         combos = K.parse(combo)
     except ValueError as e:
         raise BackendError(str(e))
     input_target(window)
-    backend().keys(combos * max(1, min(repeat, 50)))
+    backend().keys(combos * repeat)
     return after(look, f"нажато {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""))
 
 
@@ -983,15 +989,20 @@ def batch(actions: list[dict], look: bool = True):
     ui_find / find_text / screenshot(marks=True)), even after earlier steps; the list expires when
     the batch ends. Use only for steps whose outcome you are sure of; returns one screenshot at the
     end when look=True."""
+    if len(actions) > MAX_BATCH:
+        raise BackendError(f"в batch не больше {MAX_BATCH} действий, а их {len(actions)}: ничего не выполнено")
+    for n, a in enumerate(actions, 1):
+        if isinstance(a, dict) and a.get("tool") == "wait":
+            check_wait(a.get("seconds", 1), MAX_BATCH_WAIT, f"шаг {n}: ")
     log = []
     _state["batch"], _state["batch_tree"] = True, _state["tree"]
     try:
-        for n, a in enumerate(actions[:50], 1):
+        for n, a in enumerate(actions, 1):
             a = dict(a)
             name = a.pop("tool", None)
             try:
                 if name == "wait":
-                    time.sleep(max(0.0, min(float(a.get("seconds", 1)), 10.0)))
+                    time.sleep(float(a.get("seconds", 1)))
                     log.append(f"{n}. wait {a.get('seconds', 1)} с")
                     continue
                 fn = BATCHABLE.get(name)
@@ -1014,9 +1025,16 @@ def batch(actions: list[dict], look: bool = True):
 
 @mcp.tool(annotations=READ)
 def wait(seconds: float = 1.0) -> str:
-    """Wait for the UI to settle (max 30 s)."""
-    time.sleep(max(0.0, min(seconds, 30.0)))
+    """Wait for the UI to settle (0-30 s; more is an error, call wait again)."""
+    check_wait(seconds, MAX_WAIT)
+    time.sleep(seconds)
     return f"подождал {seconds} с"
+
+
+def check_wait(seconds, cap: float, where: str = "") -> None:
+    """A wait longer than `cap` is an error, never silently shortened."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= cap:
+        raise BackendError(f"{where}wait: seconds от 0 до {cap:g}, не {seconds!r}: ничего не выполнено")
 
 
 @mcp.tool(annotations=ACT)

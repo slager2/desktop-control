@@ -353,3 +353,54 @@ def test_doctor_ocr_det_of_another_generation_does_not_count(fake, monkeypatch, 
     monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
     line = next(ln for ln in server.doctor().splitlines() if "OCR модель" in ln)
     assert not line.startswith("✓")
+
+
+# ---------- 4.4 no silent clamping, batch validated before anything runs ----------
+
+def test_batch_over_50_actions_raises_before_running(fake):
+    steps = [{"tool": "click", "x": 1, "y": 1}] * 51
+    with pytest.raises(server.BackendError, match="50"):
+        server.batch(steps, look=False)
+    assert not calls(fake, "click")
+
+
+def test_batch_50_actions_run(fake):
+    server.batch([{"tool": "key", "combo": "Tab"}] * 50, look=False)
+    assert len(calls(fake, "keys")) == 50
+
+
+@pytest.mark.parametrize("repeat", [51, 0, -1])
+def test_key_repeat_out_of_range_raises(fake, repeat):
+    with pytest.raises(server.BackendError, match="repeat"):
+        server.key("Down", repeat=repeat)
+    assert not calls(fake, "keys")
+
+
+def test_key_repeat_50_is_fine(fake):
+    server.key("Down", repeat=50)
+    assert calls(fake, "keys")[-1] == ("keys", ["Down"] * 50)
+
+
+@pytest.mark.parametrize("seconds", [30.5, 600, -1])
+def test_wait_out_of_range_raises(fake, seconds):
+    with pytest.raises(server.BackendError, match="30"):
+        server.wait(seconds)
+
+
+def test_batch_wait_over_10_raises_before_running(fake):
+    with pytest.raises(server.BackendError, match="10"):
+        server.batch([{"tool": "click", "x": 1, "y": 1}, {"tool": "wait", "seconds": 11}], look=False)
+    assert not calls(fake, "click")
+
+
+def test_batch_accepts_well_typed_steps(fake):
+    out = server.batch([{"tool": "type_text", "text": "x", "enter": False, "look": True},
+                        {"tool": "wait", "seconds": 0}, {"tool": "wait", "seconds": 0.01},
+                        {"tool": "click", "x": 1, "y": 2, "modifiers": "ctrl"}], look=False)
+    assert "ОШИБКА" not in out and calls(fake, "type_text") and calls(fake, "click")
+
+
+def test_launch_failure_is_not_reported_as_started(fake):
+    fake.launch_error = "приложение «nope» не найдено"
+    with pytest.raises(server.BackendError, match="не найдено"):
+        server.launch("nope")
