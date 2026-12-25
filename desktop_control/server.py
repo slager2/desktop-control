@@ -180,6 +180,10 @@ def font(size: int):
 
 
 def draw_cursor(img: PILImage.Image) -> None:
+    """Red crosshair at the pointer, only where the backend knows the real position (a guessed
+    position drawn as fact would mislead the model)."""
+    if not getattr(backend(), "cursor_is_real", True):
+        return
     try:
         x, y = shot(*backend().cursor())
     except Exception:
@@ -498,6 +502,8 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     full = shot_size(v)
     info = (f'{backend().name}, монитор {v["monitor"]} из {len(backend().monitors()) - 1}, {v["w"]}x{v["h"]}, '
             f'снимок {full[0]}x{full[1]}')
+    if not getattr(backend(), "cursor_is_real", True):
+        info += ", позиция курсора неизвестна (на снимке не отмечена)"
     crop = None
     if None not in (x0, y0, x1, y1):
         crop = crop_box(x0, y0, x1, y1, full)

@@ -248,3 +248,24 @@ def test_launch_expires_element_numbers(fake):
     with pytest.raises(server.BackendError, match="устарели"):
         server.ui_click(1)
     assert not calls(fake, "a11y_act")
+
+
+# ---------- 2.3 no crosshair where the cursor position is a guess ----------
+
+def reddish(img):
+    return sum(1 for r, g, b in img.convert("RGB").getdata() if r > 150 and g < 100)
+
+
+def test_screenshot_without_real_cursor_draws_no_crosshair(fake):
+    from test_server_fake import images
+    fake.cursor_is_real = False
+    out = server.screenshot()
+    assert "позиция курсора неизвестна" in text_of(out)
+    assert reddish(images(out)[0]) == 0
+
+
+def test_screenshot_with_real_cursor_draws_crosshair(fake):
+    from test_server_fake import images
+    out = server.screenshot()
+    assert "позиция курсора неизвестна" not in text_of(out)
+    assert reddish(images(out)[0]) > 10
