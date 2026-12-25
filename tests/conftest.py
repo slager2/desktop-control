@@ -35,7 +35,9 @@ FAKE_W, FAKE_H = 2732, 1536
 
 
 class FakeBackend(Backend):
-    """Records every call in self.calls as (method, args...) tuples. No display needed."""
+    """Records every call in self.calls as (method, args...) tuples. No display needed.
+    Capability flags (doctor_covers_takeover, cursor_is_real, active_is_known) come from Backend;
+    tests set them on the instance."""
 
     name = "fake"
 
@@ -45,6 +47,9 @@ class FakeBackend(Backend):
         self.idle: int | None = None  # what idle_ms() returns
         self.mons: list[dict] | None = None  # monitors() override: [virtual desktop, monitor 1, ...]
         self.focus_sticks = True  # focus() really activates the window (False: the WM refuses)
+        self.focus_ok = True  # a11y_focus() confirms the element got keyboard focus
+        self.fresh_bounds: dict | None = None  # a11y_act() answer {"ok": False, x, y, w, h} instead of acting
+        self.launch_error: str | None = None  # launch() raises BackendError with this text
         self.wins = [
             {"id": "0x1", "title": "Mozilla Firefox", "app": "firefox", "pid": 11, "x": 0, "y": 0,
              "w": 1366, "h": 768, "active": True, "hidden": False, "desk": 0},
@@ -53,9 +58,9 @@ class FakeBackend(Backend):
         ]
         self.items = [
             {"path": "0/1", "role": "push button", "name": "Сохранить", "states": ["enabled"],
-             "x": 200, "y": 100, "w": 80, "h": 30},
+             "x": 200, "y": 100, "w": 80, "h": 30, "ref": "/org/a11y/1"},
             {"path": "0/2", "role": "entry", "name": "Поиск", "states": ["editable"],
-             "x": 400, "y": 100, "w": 300, "h": 30, "value": ""},
+             "x": 400, "y": 100, "w": 300, "h": 30, "value": "", "ref": "/org/a11y/2"},
         ]
 
     # screen
@@ -110,6 +115,8 @@ class FakeBackend(Backend):
 
     def launch(self, app, accessibility=True):
         self.calls.append(("launch", app, accessibility))
+        if self.launch_error:
+            raise BackendError(self.launch_error)
         return f"запущено {app}"
 
     # accessibility
@@ -121,14 +128,23 @@ class FakeBackend(Backend):
 
     def a11y_act(self, window, item):
         self.calls.append(("a11y_act", window["id"], item["path"]))
+        if self.fresh_bounds is not None:
+            return dict(self.fresh_bounds)
         return {"ok": True, "action": "press"}
 
     def a11y_set_text(self, window, item, text):
         self.calls.append(("a11y_set_text", window["id"], item["path"], text))
         return {"ok": True, "value": text, "match": True}
 
+    def a11y_focus(self, window, item):
+        self.calls.append(("a11y_focus", window["id"], item["path"]))
+        return {"ok": True} if self.focus_ok else {"ok": False, "error": "фокус не подтверждён"}
+
     def a11y_text(self, window):
         return "Привет из фейкового окна"
+
+    def release_all(self):
+        self.calls.append(("release_all",))
 
     def doctor(self):
         return [("fake backend", True, "всё на месте"), ("fake optional", False, "поставь что-нибудь")]
