@@ -31,7 +31,7 @@ def lang_type(lang_enum, name: str):
     member = getattr(lang_enum, name.upper(), None)
     if member is None or not isinstance(member, lang_enum):
         valid = ", ".join(sorted(m.name for m in lang_enum))
-        raise RuntimeError(f"DESKTOP_OCR_LANG={name!r} не поддерживается; варианты: {valid}")
+        raise RuntimeError(f"DESKTOP_OCR_LANG={name!r} is not supported; options: {valid}")
     return member
 
 
@@ -49,7 +49,7 @@ def _get():
     with _lock:
         if _engine is None:
             if not available():
-                raise RuntimeError('OCR не установлен: pip install "desktop-control[ocr]"')
+                raise RuntimeError('OCR is not installed: pip install "desktop-control[ocr]"')
             logging.getLogger("RapidOCR").setLevel(logging.ERROR)
             from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
             lang = os.environ.get("DESKTOP_OCR_LANG", "ESLAV").upper()

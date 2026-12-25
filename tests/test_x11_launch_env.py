@@ -42,11 +42,11 @@ def test_launch_running_browser_says_restart(monkeypatch, tmp_path):
     fake_apps(monkeypatch, tmp_path, {"google-chrome": "Exec=/usr/bin/google-chrome-stable %U\n"})
     monkeypatch.setattr(x11, "_procs", lambda: [("chrome", "/opt/google/chrome/chrome")])
     note = X11Backend.__new__(X11Backend).launch("google-chrome")
-    assert "перезапус" in note
+    assert "restart" in note
 
 
 def test_launch_fresh_browser_no_restart_note(monkeypatch, tmp_path):
     fake_apps(monkeypatch, tmp_path, {"google-chrome": "Exec=/usr/bin/google-chrome-stable %U\n"})
     monkeypatch.setattr(x11, "_procs", lambda: [])
     note = X11Backend.__new__(X11Backend).launch("google-chrome")
-    assert "перезапус" not in note and "доступност" in note
+    assert "restart" not in note and "accessibility" in note

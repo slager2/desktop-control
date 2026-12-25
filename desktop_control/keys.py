@@ -80,11 +80,11 @@ def parse(combo: str) -> list[str]:
     for part in combo.split():
         raw = _split_combo(part)
         if "" in raw:
-            raise ValueError(f"в «{part}» пустая клавиша между «+»")
+            raise ValueError(f'empty key between "+" in "{part}"')
         keys = [canon_key(p) for p in raw]
         mods = [k for k in keys[:-1] if k not in MODIFIERS]
         if mods:
-            raise ValueError(f"в «{part}» модификатор должен быть ctrl/alt/shift/super: {mods}")
+            raise ValueError(f'in "{part}" the modifiers must be ctrl/alt/shift/super: {mods}')
         out.append("+".join(keys))
     return out
 

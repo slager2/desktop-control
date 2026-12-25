@@ -378,7 +378,7 @@ def test_type_text_paste_path_terminal_trailing_newline_is_return(monkeypatch):
 
 def test_type_text_paste_path_terminal_refuses_multiline(monkeypatch):
     b, log, _ = _paste_backend(monkeypatch, "ctrl+shift+v")
-    with pytest.raises(BackendError, match="перевод строки"):
+    with pytest.raises(BackendError, match="newline"):
         b.type_text("ls\npwd")
     assert log == []
 
@@ -404,21 +404,21 @@ def _stub_doctor_env(monkeypatch, b, tools: set[str], run):
 
 
 def _fail_run(*cmd, **k):
-    raise BackendError(f"{cmd[0]}: нет")
+    raise BackendError(f"{cmd[0]}: missing")
 
 
 def test_doctor_gnome_never_touches_portal(monkeypatch):
     b = make(monkeypatch, "gnome")
     _stub_doctor_env(monkeypatch, b, {"wl-copy", "wl-paste"}, _fail_run)
     rows = {name: (ok, note) for name, ok, note in b.doctor()}
-    assert rows["скриншот"][0] is True and "портал" in rows["скриншот"][1]
-    assert rows["мониторы"][0] is False
-    # wl-clipboard present but no ydotool: the row must say paste cannot be pressed, not "буфер восстанавливается"
-    ok, note = rows["ввод текста"]
-    assert ok is False and "восстанавливается" not in note and "нечем нажать" in note
-    assert rows["клавиатура"][0] is False
-    assert rows["детектор человека"][0] is False and "Hyprland" in rows["детектор человека"][1]
-    assert rows["позиция курсора"][0] is False
+    assert rows["screenshot"][0] is True and "portal" in rows["screenshot"][1]
+    assert rows["monitors"][0] is False
+    # wl-clipboard present but no ydotool: the row must say paste cannot be pressed, not "the clipboard is restored"
+    ok, note = rows["text input"]
+    assert ok is False and "restored" not in note and "nothing can press paste" in note
+    assert rows["keyboard"][0] is False
+    assert rows["human detector"][0] is False and "Hyprland" in rows["human detector"][1]
+    assert rows["cursor position"][0] is False
 
 
 def test_doctor_gnome_shell_dbus_only_introspected(monkeypatch):
@@ -429,10 +429,10 @@ def test_doctor_gnome_shell_dbus_only_introspected(monkeypatch):
         calls.append(cmd)
         if cmd[:2] == ("gdbus", "introspect"):
             return b"node {}"
-        raise BackendError("нет")
+        raise BackendError("missing")
     _stub_doctor_env(monkeypatch, b, {"gdbus"}, run)
     rows = {name: (ok, note) for name, ok, note in b.doctor()}
-    assert rows["скриншот"][0] is True and "org.gnome.Shell.Screenshot" in rows["скриншот"][1]
+    assert rows["screenshot"][0] is True and "org.gnome.Shell.Screenshot" in rows["screenshot"][1]
     assert not any("org.gnome.Shell.Screenshot.Screenshot" in c for cmd in calls for c in cmd)
 
 
@@ -446,24 +446,24 @@ def test_doctor_hyprland_grim_1x1_and_takeover_row(monkeypatch):
             return _png()
         if cmd[:2] == ("hyprctl", "monitors"):
             return b'[{"x":0,"y":0,"width":1920,"height":1080,"scale":1,"transform":0}]'
-        raise BackendError("нет")
+        raise BackendError("missing")
     _stub_doctor_env(monkeypatch, b, {"grim", "hyprctl", "wtype"}, run)
     rows = {name: (ok, note) for name, ok, note in b.doctor()}
     assert ("grim", "-t", "png", "-g", "0,0 1x1", "-") in calls
-    assert rows["скриншот"][0] is True and "1x1" in rows["скриншот"][1]
-    assert rows["мониторы"] == (True, "1 шт., рабочий стол 1920x1080")
-    assert rows["движение мыши"][0] is None  # 4.1: not probed, so not a tick
-    assert rows["клики, прокрутка, drag"][0] is False  # no ydotool: clicks can't work, say so
-    ok, note = rows["детектор человека"]
-    assert ok is True and "мышь" in note and "клавиатур" in note
-    assert rows["позиция курсора"] == (True, "hyprctl cursorpos")
+    assert rows["screenshot"][0] is True and "1x1" in rows["screenshot"][1]
+    assert rows["monitors"] == (True, "1 monitor(s), desktop 1920x1080")
+    assert rows["mouse movement"][0] is None  # 4.1: not probed, so not a tick
+    assert rows["clicks, scroll, drag"][0] is False  # no ydotool: clicks can't work, say so
+    ok, note = rows["human detector"]
+    assert ok is True and "mouse" in note and "keyboard" in note
+    assert rows["cursor position"] == (True, "hyprctl cursorpos")
 
 
 def test_doctor_grim_failure_falls_back_to_next_method(monkeypatch):
     b = make(monkeypatch, "river")
     _stub_doctor_env(monkeypatch, b, {"grim"}, _fail_run)
-    ok, note = {n: (o, t) for n, o, t in b.doctor()}["скриншот"]
-    assert ok is True and "grim не сработал" in note and "портал" in note
+    ok, note = {n: (o, t) for n, o, t in b.doctor()}["screenshot"]
+    assert ok is True and "grim failed" in note and "portal" in note
 
 
 def test_doctor_grim_probe_at_first_monitor_origin(monkeypatch):
@@ -477,7 +477,7 @@ def test_doctor_grim_probe_at_first_monitor_origin(monkeypatch):
         if cmd[:2] == ("hyprctl", "monitors"):
             return (b'[{"x":-1920,"y":200,"width":1920,"height":1080,"scale":1,"transform":0},'
                     b'{"x":0,"y":0,"width":2560,"height":1440,"scale":1,"transform":0}]')
-        raise BackendError("нет")
+        raise BackendError("missing")
     _stub_doctor_env(monkeypatch, b, {"grim", "hyprctl"}, run)
     b.doctor()
     grims = [c for c in calls if c[0] == "grim"]

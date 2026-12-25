@@ -104,26 +104,26 @@ class Backend(ABC):
     def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
         """{"window": title, "items": [item...], "total": int}. With query/role: matches ranked
         best-first (exact name, prefix, substring, value). Without: visible interactive items."""
-        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+        raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     def a11y_act(self, window: dict, item: dict) -> dict:
         """Perform the element's default action. {"ok": True, "action": str} or {"ok": False, "x","y","w","h"}
         (fresh bounds for a mouse fallback) or {"error": "stale"|text}."""
-        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+        raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
         """Replace a field's text and read it back: {"ok", "value", "match"} or {"error": "stale"|"password"|text}."""
-        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+        raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     def a11y_focus(self, window: dict, item: dict) -> dict:
         """Move keyboard focus to the element and confirm it: {"ok": True} only when the element
         reports itself focused afterwards; {"ok": False, "error": text} otherwise; {"error": "stale"}
         when the element is gone. Used before pressing Enter after a11y_set_text."""
-        raise BackendError(f"{self.name}: фокус элемента не поддерживается")
+        raise BackendError(f"{self.name}: focusing an element is not supported")
 
     def a11y_text(self, window: dict) -> str:
         """Visible text of the window in reading order (<= ~6000 chars)."""
-        raise BackendError(f"{self.name}: дерево доступности не поддерживается")
+        raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     # ---- misc ----
     def release_all(self) -> None:
@@ -174,4 +174,4 @@ def terminal_line(text: str) -> tuple[str, bool]:
         return text, False
     if text.endswith("\n") and text.count("\n") == 1:
         return text[:-1], True
-    raise BackendError("в терминале перевод строки выполнит команду: отправляй по строке и жми Return через key")
+    raise BackendError("in a terminal a newline would run a command: send one line at a time and press Return with key")

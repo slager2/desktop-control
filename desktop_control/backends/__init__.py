@@ -49,4 +49,4 @@ def detect() -> Backend:
     if name == "x11":
         from .x11 import X11Backend
         return X11Backend()
-    raise BackendError(f"неизвестный DESKTOP_BACKEND={name}")
+    raise BackendError(f"unknown DESKTOP_BACKEND={name}")

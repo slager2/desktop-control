@@ -141,7 +141,7 @@ def test_key_repeat(fake):
 
 
 def test_key_bad_modifier_raises_and_sends_nothing(fake):
-    with pytest.raises(Exception, match="модификатор"):
+    with pytest.raises(Exception, match="modifier"):
         server.key("foo+l")
     assert not calls(fake, "keys")
 
@@ -210,7 +210,7 @@ def test_ui_find_without_a11y_raises_readable_error(monkeypatch):
     monkeypatch.setattr("time.sleep", lambda s: None)
     server.set_backend(NoA11yBackend())
     try:
-        with pytest.raises(Exception, match="не поддерживается|screenshot"):
+        with pytest.raises(Exception, match="not supported|screenshot"):
             server.ui_find("x")
     finally:
         server.set_backend(None)
@@ -230,7 +230,7 @@ def test_batch_runs_in_order_and_stops_on_error(fake):
         {"tool": "type_text", "text": "не должно"},
     ], look=False)
     assert [c[0] for c in fake.calls if c[0] in ("click", "type_text")] == ["click", "type_text"]
-    assert re.search(r"3\..*(ОШИБКА|ERROR|error)", text_of(out))
+    assert re.search(r"3\..*ERROR", text_of(out))
 
 
 def test_batch_rejects_non_batchable_tool(fake):

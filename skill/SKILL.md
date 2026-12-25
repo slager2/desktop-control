@@ -28,7 +28,7 @@ with a human, so be precise and brief, and stop when they take over.
    | Switch or start apps | `list_windows`, `focus_window`, `launch` |
    | Read a window without a screenshot | `read_text(window)`, and `read_text(window, offset=N)` for the rest |
 3. **Verify.** `look=True` returns a screenshot after the action. If a reply says
-   "экран не изменился", the action probably missed. Look again instead of repeating it blindly.
+   "screen did not change", the action probably missed. Look again instead of repeating it blindly.
 4. **Chain** steps you are sure of with `batch([...])`. Element numbers inside a batch refer to
    the list you had *before* the batch, and the batch stops at the first error.
 
@@ -43,8 +43,8 @@ Get fresh ones before the next `ui_click`.
 - **Human takeover.** If a tool says the human moved the mouse or used the keyboard, stop. Tell
   them what you were doing, and call `resume` only after they say so in the chat. Never call it
   on your own initiative.
-- **Errors are information, not obstacles.** "stale", "окно не стало активным", "вне снимка",
-  "Enter НЕ нажат" mean the action did not happen or was not confirmed: look again
+- **Errors are information, not obstacles.** "stale", "did not become active", "outside the screenshot",
+  "could not confirm", "Enter was NOT pressed" mean the action did not happen or was not confirmed: look again
   (`screenshot`, `ui_find`) instead of retrying blindly or working around the check.
 - **Never** type passwords, card numbers or one-time codes, and never solve CAPTCHAs. Ask the
   human to do that part. `ui_click` and `ui_set_text` refuse password fields.

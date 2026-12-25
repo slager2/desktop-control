@@ -87,7 +87,7 @@ class FakeBackend(Backend):
 
     def click(self, x, y, button="left", clicks=1, modifiers=None):
         if button not in ("left", "right", "middle"):
-            raise BackendError(f"button: left, right или middle, не {button}")
+            raise BackendError(f"button: left, right or middle, not {button}")
         self.calls.append(("click", x, y, button, clicks, list(modifiers or [])))
         self.pos = (x, y)
 
@@ -117,7 +117,7 @@ class FakeBackend(Backend):
         self.calls.append(("launch", app, accessibility))
         if self.launch_error:
             raise BackendError(self.launch_error)
-        return f"запущено {app}"
+        return f"launched {app}"
 
     # accessibility
     def a11y_tree(self, window, query="", role=""):
@@ -138,7 +138,7 @@ class FakeBackend(Backend):
 
     def a11y_focus(self, window, item):
         self.calls.append(("a11y_focus", window["id"], item["path"]))
-        return {"ok": True} if self.focus_ok else {"ok": False, "error": "фокус не подтверждён"}
+        return {"ok": True} if self.focus_ok else {"ok": False, "error": "focus not confirmed"}
 
     def a11y_text(self, window):
         return "Привет из фейкового окна"
@@ -147,12 +147,12 @@ class FakeBackend(Backend):
         self.calls.append(("release_all",))
 
     def doctor(self):
-        return [("fake backend", True, "всё на месте"), ("fake optional", False, "поставь что-нибудь")]
+        return [("fake backend", True, "all present"), ("fake optional", False, "install something")]
 
 
 class NoA11yBackend(FakeBackend):
     def a11y_tree(self, window, query="", role=""):
-        raise BackendError("fake: дерево доступности не поддерживается")
+        raise BackendError("fake: accessibility tree is not supported")
 
 
 @pytest.fixture(autouse=True)

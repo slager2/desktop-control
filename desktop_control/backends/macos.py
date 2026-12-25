@@ -76,7 +76,7 @@ def keycode_for(name: str) -> tuple[int, int]:
             return ANSI[ch], 0
         if ch in SHIFTED:
             return ANSI[SHIFTED[ch]], MOD_FLAG["shift"]
-    raise BackendError(f"неизвестная клавиша «{name}» для macOS (для текста используй type_text)")
+    raise BackendError(f'unknown key "{name}" for macOS (use type_text for text)')
 
 
 def text_plan(text: str, limit: int = UNICODE_CHUNK) -> list[tuple[str, str]]:
@@ -115,8 +115,8 @@ TEXT_ROLES = {"entry", "password text", "text"}
 AX_ERR_INVALID_ELEMENT = -25202
 AX_ERR_CANNOT_COMPLETE = -25204  # also what a messaging timeout returns: the action may have run
 AX_ERR_ACTION_UNSUPPORTED = -25206
-UNKNOWN_RESULT_MSG = "результат неизвестен: нажатие могло сработать, проверь screenshot"
-PASSWORD_MSG = "это поле пароля: его заполняет человек"  # a11y_act; a11y_set_text uses the contract's "password"
+UNKNOWN_RESULT_MSG = "result unknown: the press may have worked, check a screenshot"
+PASSWORD_MSG = "password field: the human must fill it"  # a11y_act; a11y_set_text uses the contract's "password"
 CHILD_NAMED = {"push button", "link", "list item", "table cell", "tree item", "menu item", "page tab", "check box",
                "radio button"}
 ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXFocused",
@@ -150,7 +150,7 @@ def monitor_dict(m) -> dict:
 class MacBackend(Backend):
     name = "macos"
     doctor_covers_screenshot = True  # doctor() checks Screen Recording and grabs 32x32
-    doctor_covers_takeover = True  # doctor() reports "детектор человека" (CGEventSource idle time)
+    doctor_covers_takeover = True  # doctor() reports "human detector" (CGEventSource idle time)
     cursor_is_real = True  # CGEventGetLocation
 
     @property
@@ -168,7 +168,7 @@ class MacBackend(Backend):
             import CoreFoundation as CF
             import Quartz as Q
         except ImportError as e:
-            raise BackendError(f"нет pyobjc ({e}): pip install pyobjc-framework-Quartz "
+            raise BackendError(f"pyobjc is not installed ({e}): pip install pyobjc-framework-Quartz "
                                "pyobjc-framework-ApplicationServices pyobjc-framework-Cocoa") from e
         import mss
         # Capture at the native (Retina) resolution. mss.darwin.IMAGE_OPTIONS is private: mss passes it
@@ -255,7 +255,7 @@ class MacBackend(Backend):
     # ================= input =================
     def _post(self, ev, flags: int | None = None) -> None:
         if ev is None:
-            raise BackendError("Quartz не создал событие (нет разрешения Accessibility?)")
+            raise BackendError("Quartz did not create the event (no Accessibility permission?)")
         if flags is not None:
             self.Q.CGEventSetFlags(ev, flags)
         self.Q.CGEventPost(self.Q.kCGHIDEventTap, ev)
@@ -266,7 +266,7 @@ class MacBackend(Backend):
              "right": (Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp, Q.kCGEventRightMouseDragged, Q.kCGMouseButtonRight),
              "middle": (Q.kCGEventOtherMouseDown, Q.kCGEventOtherMouseUp, Q.kCGEventOtherMouseDragged, Q.kCGMouseButtonCenter)}
         if button not in t:
-            raise BackendError("button: left, right или middle")
+            raise BackendError("button: left, right or middle")
         return t[button]
 
     def _move_pt(self, p: tuple[float, float], flags: int = 0) -> None:
@@ -286,7 +286,7 @@ class MacBackend(Backend):
         for m in modifiers or []:
             c = canon_key(m)
             if c not in MOD_FLAG:
-                raise BackendError(f"неизвестный модификатор «{m}»: ctrl/alt/shift/super")
+                raise BackendError(f'unknown modifier "{m}": ctrl/alt/shift/super')
             out.append(c)
         return out
 
@@ -335,7 +335,7 @@ class MacBackend(Backend):
         Q = self.Q
         dy, dx = {"up": (1, 0), "down": (-1, 0), "left": (0, 1), "right": (0, -1)}.get(direction, (None, None))
         if dy is None:
-            raise BackendError("direction: up, down, left или right")
+            raise BackendError("direction: up, down, left or right")
         # Same semantics as the other backends: "up" scrolls toward the top (content moves down), as a
         # physical wheel rotated away from the user without natural scrolling. The "natural scrolling"
         # setting inverts the device's deltas in the HID layer, before the event is created; synthetic
@@ -396,7 +396,7 @@ class MacBackend(Backend):
             for down in (True, False):
                 ev = Q.CGEventCreateKeyboardEvent(None, 0, down)
                 if ev is None:
-                    raise BackendError("Quartz не создал событие (нет разрешения Accessibility?)")
+                    raise BackendError("Quartz did not create the event (no Accessibility permission?)")
                 Q.CGEventSetFlags(ev, 0)
                 try:
                     Q.CGEventKeyboardSetUnicodeString(ev, n, chunk)
@@ -508,8 +508,8 @@ class MacBackend(Backend):
     def _ax_window(self, win: dict):
         AS = self.AS
         if not AS.AXIsProcessTrusted():
-            raise BackendError("нет разрешения Accessibility: System Settings → Privacy & Security → Accessibility, "
-                               "включи терминал, в котором запущен Claude Code")
+            raise BackendError("no Accessibility permission: System Settings → Privacy & Security → Accessibility, "
+                               "enable the terminal that runs Claude Code")
         app = AS.AXUIElementCreateApplication(int(win["pid"]))
         self._enable_web_a11y(int(win["pid"]), app)
         wins = list(self._get(app, "AXWindows") or [])
@@ -525,7 +525,7 @@ class MacBackend(Backend):
         if best is None or best_score > 200:
             best = self._get(app, "AXFocusedWindow") or self._get(app, "AXMainWindow") or best
         if best is None:
-            raise BackendError("окно не найдено в дереве доступности (AX) — работай по screenshot")
+            raise BackendError("window not found in the accessibility tree (AX): work from screenshots")
         return app, best
 
     # ================= windows =================
@@ -634,14 +634,14 @@ class MacBackend(Backend):
         try:
             app = self.AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
             if app is None:
-                raise BackendError(f"процесс {pid} уже завершён")
+                raise BackendError(f"process {pid} has already exited")
             if app.isHidden():
                 app.unhide()
             app.activateWithOptions_(1 << 1)  # NSApplicationActivateIgnoringOtherApps
         except BackendError:
             raise
         except Exception as e:
-            raise BackendError(f"не удалось активировать приложение: {e}") from e
+            raise BackendError(f"could not activate the app: {e}") from e
         w = None
         if self.AS.AXIsProcessTrusted():
             try:
@@ -659,8 +659,8 @@ class MacBackend(Backend):
             if self._front_pid() == pid and (w is None or self._get(w, "AXMain") or self._get(w, "AXFocused")):
                 return
         if self._front_pid() != pid:
-            raise BackendError("macOS не перевёл приложение на передний план (активация отклонена); кликни по окну")
-        raise BackendError("приложение активно, но на переднем плане другое его окно; кликни по нужному окну")
+            raise BackendError("macOS did not bring the app to the front (activation refused); click the window")
+        raise BackendError("the app is active, but another of its windows is in front; click the window you need")
 
     # ================= launch =================
     def _find_app(self, name: str) -> str | None:
@@ -678,13 +678,13 @@ class MacBackend(Backend):
     def launch(self, app: str, accessibility: bool = True) -> str:
         target = app.strip()
         if not target:
-            raise BackendError("пустое имя приложения")
+            raise BackendError("empty app name")
         if "://" in target or target.startswith(("/", "~")) or os.path.exists(target):
             path = os.path.expanduser(target)
             if path.endswith(".app") and os.path.isdir(path):
                 return self._open_app(["-a", path], path, accessibility)
             self._run_open([path])
-            return f"открыто {target}"
+            return f"opened {target}"
         bundle = self._find_app(target)
         if bundle:
             return self._open_app(["-a", bundle], bundle, accessibility)
@@ -698,10 +698,10 @@ class MacBackend(Backend):
         except BackendError as e:
             exe = shutil.which(target)
             if not exe:
-                raise BackendError(f"приложение «{target}» не найдено: {e}") from None
+                raise BackendError(f'app "{target}" not found: {e}') from None
             subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
-            return f"запущена программа {exe}"
+            return f"launched program {exe}"
 
     def _run_open(self, args: list[str]) -> None:
         try:
@@ -709,7 +709,7 @@ class MacBackend(Backend):
         except (OSError, subprocess.TimeoutExpired) as e:
             raise BackendError(f"open: {e}") from e
         if p.returncode != 0:
-            raise BackendError(p.stderr.decode(errors="replace").strip()[-300:] or f"open вернул {p.returncode}")
+            raise BackendError(p.stderr.decode(errors="replace").strip()[-300:] or f"open returned {p.returncode}")
 
     def _open_app(self, args: list[str], ident: str, accessibility: bool) -> str:
         low = ident.lower()
@@ -720,10 +720,10 @@ class MacBackend(Backend):
             web = Path(ident, "Contents/Frameworks/Electron Framework.framework").exists()
         extra = ["--args", "--force-renderer-accessibility"] if accessibility and web else []
         self._run_open(args + extra)
-        note = f"запущено {os.path.basename(ident)}"
+        note = f"launched {os.path.basename(ident)}"
         if extra:
-            note += " с --force-renderer-accessibility (если оно уже было открыто, флаг не применится; " \
-                    "дерево всё равно включается через AXManualAccessibility)"
+            note += " with --force-renderer-accessibility (if it was already open, the flag will not apply; " \
+                    "the tree is turned on through AXManualAccessibility anyway)"
         return note
 
     # ================= accessibility =================
@@ -903,7 +903,7 @@ class MacBackend(Backend):
                 if err == AX_ERR_CANNOT_COMPLETE:
                     return {"error": UNKNOWN_RESULT_MSG}
                 # Any other failure of an action the element has: a mouse click could press it twice.
-                return {"error": f"{action} вернул ошибку AX {err}: нажатие не подтверждено, проверь screenshot"}
+                return {"error": f"{action} returned AX error {err}: the press is not confirmed, check a screenshot"}
         # Only here: the element has no press action at all, so a mouse click is the only way.
         return {"ok": False, **self._bounds(node)}
 
@@ -918,7 +918,7 @@ class MacBackend(Backend):
         self._set(node, "AXFocused", True)
         err = self._set(node, "AXValue", text)
         if err != 0:
-            return {"error": f"поле не принимает ввод через AX (код {err}): кликни в него и используй type_text"}
+            return {"error": f"the field does not accept input through AX (code {err}): click it and use type_text"}
         time.sleep(0.05)
         got = _s(self._get(node, "AXValue"))
         return {"ok": True, "value": got, "match": got == text}
@@ -934,8 +934,8 @@ class MacBackend(Backend):
             if self._get(node, "AXFocused"):  # CFBoolean comes back as bool (or NSNumber)
                 return {"ok": True}
         if err != 0:
-            return {"ok": False, "error": f"элемент не принял фокус через AX (код {err})"}
-        return {"ok": False, "error": "фокус не подтвердился: AXFocused остался false"}
+            return {"ok": False, "error": f"the element did not take focus through AX (code {err})"}
+        return {"ok": False, "error": "focus not confirmed: AXFocused stayed false"}
 
     def a11y_text(self, window: dict) -> str:
         _, win = self._ax_window(window)
@@ -1006,41 +1006,41 @@ class MacBackend(Backend):
     def doctor(self) -> list[tuple[str, bool | None, str]]:
         """ok is True (works), False (broken) or None (could not be checked)."""
         import platform
-        term = os.environ.get("TERM_PROGRAM", "") or "терминал"
-        where = f"(включи {term}, в котором запущен Claude Code, затем перезапусти его)"
+        term = os.environ.get("TERM_PROGRAM", "") or "the terminal"
+        where = f"(enable {term}, which runs Claude Code, then restart it)"
         rows = [("macOS", True, platform.mac_ver()[0] or "?")]
         try:
             ok = bool(self.AS.AXIsProcessTrusted())
-            rows.append(("Accessibility", ok, "разрешено" if ok else
+            rows.append(("Accessibility", ok, "allowed" if ok else
                          f"System Settings → Privacy & Security → Accessibility {where}"))
         except Exception as e:
-            rows.append(("Accessibility", None, f"не проверено ({e}); если клики не работают: "
+            rows.append(("Accessibility", None, f"not checked ({e}); if clicks do not work: "
                          f"System Settings → Privacy & Security → Accessibility {where}"))
         try:
             rec = bool(self.Q.CGPreflightScreenCaptureAccess())
-            rows.append(("Screen Recording", rec, "разрешено" if rec else
+            rows.append(("Screen Recording", rec, "allowed" if rec else
                          f"System Settings → Privacy & Security → Screen Recording {where}; "
-                         "без него снимки показывают только обои, а у окон нет заголовков"))
+                         "without it screenshots show only the wallpaper, and windows have no titles"))
         except Exception as e:
-            rows.append(("Screen Recording", None, f"не проверено ({e}); смотри строку «снимок экрана»"))
+            rows.append(("Screen Recording", None, f'not checked ({e}); see the "screenshot" row'))
         try:
             infos = [i for i in self._cg_windows(self.Q.kCGWindowListOptionOnScreenOnly)
                      if int(i.get("kCGWindowLayer", 1)) == 0 and int(i.get("kCGWindowOwnerPID", 0)) != os.getpid()]
             named = sum(1 for i in infos if _s(i.get("kCGWindowName")))
-            rows.append(("заголовки окон", named > 0 or not infos,
-                         f"{named} из {len(infos)} с заголовком" + ("" if named or not infos else
-                         " — нужен Screen Recording (заголовки возьмутся из AX, если есть Accessibility)")))
+            rows.append(("window titles", named > 0 or not infos,
+                         f"{named} of {len(infos)} have a title" + ("" if named or not infos else
+                         ": needs Screen Recording (titles come from AX if Accessibility is allowed)")))
         except Exception as e:
-            rows.append(("заголовки окон", None, f"не проверено: {e}"))
+            rows.append(("window titles", None, f"not checked: {e}"))
         try:
             mons = self.monitors()
             img = self.grab(mons[0]["left"], mons[0]["top"], 32, 32)  # a real grab, not just the display list
             if img.size[0] < 1 or img.size[1] < 1:
-                raise BackendError("пустой снимок")
-            rows.append(("снимок экрана", True, f"{len(mons) - 1} дисплей(я), {mons[0]['width']}x{mons[0]['height']} px, "
-                                               f"масштаб {self._scale():g}"))
+                raise BackendError("empty screenshot")
+            rows.append(("screenshot", True, f"{len(mons) - 1} display(s), {mons[0]['width']}x{mons[0]['height']} px, "
+                                               f"scale {self._scale():g}"))
         except Exception as e:
-            rows.append(("снимок экрана", False, f"mss: {e}"))
+            rows.append(("screenshot", False, f"mss: {e}"))
         idle = self.idle_ms()
-        rows.append(("детектор человека", idle is not None, "работает" if idle is not None else "недоступен"))
+        rows.append(("human detector", idle is not None, "works" if idle is not None else "unavailable"))
         return rows

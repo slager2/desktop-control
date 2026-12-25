@@ -79,10 +79,10 @@ INSTALL = {  # package names: apt / dnf / pacman
     "wl-clipboard": "apt install wl-clipboard | dnf install wl-clipboard | pacman -S wl-clipboard",
     "kdotool": "cargo install kdotool (or AUR kdotool-git)",
     "pyatspi": "apt install python3-pyatspi | dnf install python3-pyatspi | pacman -S python-atspi",
-    "dotool": ("Arch: pacman -S dotool или из AUR (yay -S dotool); Debian/Ubuntu/Fedora: собери с "
-               "git.sr.ht/~geb/dotool. Затем доступ к /dev/uinput: sudo usermod -aG input $USER, "
-               "sudo modprobe uinput (навсегда: echo uinput | sudo tee /etc/modules-load.d/uinput.conf), "
-               "перезайди в сеанс. Для скорости: systemctl --user enable --now dotoold"),
+    "dotool": ("Arch: pacman -S dotool or from AUR (yay -S dotool); Debian/Ubuntu/Fedora: build from "
+               "git.sr.ht/~geb/dotool. Then give access to /dev/uinput: sudo usermod -aG input $USER, "
+               "sudo modprobe uinput (permanently: echo uinput | sudo tee /etc/modules-load.d/uinput.conf), "
+               "log in again. For speed: systemctl --user enable --now dotoold"),
 }
 POINTER_TOLERANCE = 2   # px: a move counts as done when the real pointer is this close
 POINTER_WAIT = 0.2      # s: how long move() waits for the real pointer to arrive
@@ -130,7 +130,7 @@ def keycodes(combo: str) -> list[int]:
     codes = []
     for m in mods:
         if m not in MODIFIERS:
-            raise BackendError(f"неизвестный модификатор «{m}»")
+            raise BackendError(f'unknown modifier "{m}"')
         codes.append(EVDEV[m])
     key = PUNCT_CHAR.get(key, key)  # 'plus' -> '+' (shift + KEY_EQUAL on a US layout)
     if key in EVDEV:
@@ -138,8 +138,8 @@ def keycodes(combo: str) -> list[int]:
     elif len(key) == 1 and key in CHARS:
         code, shift = CHARS[key]
     else:
-        raise BackendError(f"неизвестная клавиша «{key}»: ydotool знает латиницу, цифры, знаки US-раскладки и "
-                          "Return/Escape/Tab/F1..F24/стрелки (кириллицу вводи через type_text)")
+        raise BackendError(f'unknown key "{key}": ydotool knows Latin letters, digits, US layout symbols and '
+                          "Return/Escape/Tab/F1..F24/arrows (type Cyrillic with type_text)")
     if shift and EVDEV["shift"] not in codes:
         codes.append(EVDEV["shift"])
     return codes + [code]
@@ -156,7 +156,7 @@ def wtype_args(combo: str) -> list[str]:
     args = []
     for m in mods:
         if m not in WTYPE_MODS:
-            raise BackendError(f"неизвестный модификатор «{m}»")
+            raise BackendError(f'unknown modifier "{m}"')
         args += ["-M", WTYPE_MODS[m]]
     if key in MODIFIERS:
         args += ["-k", {"ctrl": "Control_L", "alt": "Alt_L", "shift": "Shift_L", "super": "Super_L"}[key]]
@@ -169,7 +169,7 @@ def wtype_args(combo: str) -> list[str]:
     elif len(key) == 1:
         args += [key]  # other Unicode: typed as text while the modifiers are held
     else:
-        raise BackendError(f"неизвестная клавиша «{key}»")
+        raise BackendError(f'unknown key "{key}"')
     for m in reversed(mods):
         args += ["-m", WTYPE_MODS[m]]
     return args
@@ -429,7 +429,7 @@ for app in pyatspi.Registry.getDesktop(0):
     except Exception as e:
         print(json.dumps({"error": str(e)}))
         sys.exit(0)
-print(json.dumps({"error": "окно не найдено в AT-SPI"}))
+print(json.dumps({"error": "window not found in AT-SPI"}))
 '''
 
 
@@ -440,8 +440,8 @@ def _atspi_path() -> Path:
 
 class WaylandBackend(Backend):
     name = "wayland"
-    doctor_covers_screenshot = True  # the "скриншот" row; never triggers the portal
-    doctor_covers_takeover = True  # the "детектор человека" row
+    doctor_covers_screenshot = True  # the "screenshot" row; never triggers the portal
+    doctor_covers_takeover = True  # the "human detector" row
 
     def __init__(self) -> None:
         env = os.environ
@@ -479,25 +479,25 @@ class WaylandBackend(Backend):
         try:
             p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
-            raise BackendError(f"{cmd[0]} не ответил за {timeout:g} с")
+            raise BackendError(f"{cmd[0]} did not respond within {timeout:g} s")
         except FileNotFoundError:
-            raise BackendError(f"нет программы {cmd[0]}, запусти doctor")
+            raise BackendError(f"{cmd[0]} is not installed, run doctor")
         if check and p.returncode != 0:
-            raise BackendError(f"{cmd[0]}: {(p.stderr or p.stdout).decode(errors='replace').strip()[:300] or 'ошибка'}")
+            raise BackendError(f"{cmd[0]}: {(p.stderr or p.stdout).decode(errors='replace').strip()[:300] or 'error'}")
         return p.stdout
 
     def _json(self, *cmd: str):
         try:
             return json.loads(self._run(*cmd, timeout=5))
         except json.JSONDecodeError:
-            raise BackendError(f"{cmd[0]}: непонятный ответ")
+            raise BackendError(f"{cmd[0]}: unexpected reply")
 
     def _syspy(self, script: str, *args: str, timeout: float = 30):
         out = self._run(SYS_PY, "-I", "-c", script, *args, timeout=timeout)
         try:
             return json.loads(out.decode())
         except json.JSONDecodeError:
-            raise BackendError("системный python вернул не JSON (нет pyatspi/gi?)")
+            raise BackendError("the system python did not return JSON (no pyatspi/gi?)")
 
     @staticmethod
     def _spawn(*cmd: str, env: dict | None = None) -> None:
@@ -564,7 +564,7 @@ class WaylandBackend(Backend):
         if method == "portal":
             r = self._syspy(PORTAL_SHOT, timeout=70)
             if r.get("code") != 0 or not r.get("uri"):
-                raise BackendError("портал скриншотов отказал (код %s): подтверди разрешение в диалоге" % r.get("code"))
+                raise BackendError("the screenshot portal refused (code %s): grant permission in the dialog" % r.get("code"))
             path = Path(unquote(urlparse(r["uri"]).path))
             try:
                 img = Image.open(path)
@@ -586,7 +586,7 @@ class WaylandBackend(Backend):
             img = Image.open(tmp)
             img.load()
             if img.width <= 1:
-                raise BackendError(f"{method}: пустой снимок")
+                raise BackendError(f"{method}: empty screenshot")
             return img
         finally:
             Path(tmp).unlink(missing_ok=True)
@@ -602,7 +602,7 @@ class WaylandBackend(Backend):
             except (BackendError, OSError) as e:
                 errors.append(f"{m}: {e}")
         self._shot_method = None
-        raise BackendError("скриншот не удался: " + "; ".join(errors) + ". Запусти doctor")
+        raise BackendError("screenshot failed: " + "; ".join(errors) + ". Run doctor")
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
         if self._shot_method in (None, "grim") and "grim" in self._shot_methods():
@@ -658,9 +658,9 @@ class WaylandBackend(Backend):
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
-        where = f"он в ({got[0]}, {got[1]})" if got else f"позиция не читается ({err[:150]})"
-        raise BackendError(f"курсор не дошёл до ({x}, {y}): {where}; действие отменено, ничего не нажато. "
-                           "Запусти doctor (DESKTOP_DOCTOR_PROBE=1 проверит мышь)")
+        where = f"it is at ({got[0]}, {got[1]})" if got else f"position cannot be read ({err[:150]})"
+        raise BackendError(f"the cursor did not reach ({x}, {y}): {where}; action cancelled, nothing was pressed. "
+                           "Run doctor (DESKTOP_DOCTOR_PROBE=1 checks the mouse)")
 
     def cursor(self) -> tuple[int, int]:
         """Real pointer position on Hyprland/KDE+kdotool; elsewhere the last position we moved to."""
@@ -689,14 +689,14 @@ class WaylandBackend(Backend):
 
     def _ydo_checked(self, *args: str) -> None:
         if not self._has("ydotool"):
-            raise BackendError(f"нет ydotool для ввода ({INSTALL['ydotool']}); нужен запущенный ydotoold и доступ к /dev/uinput")
+            raise BackendError(f"ydotool is needed for input ({INSTALL['ydotool']}); it needs a running ydotoold and access to /dev/uinput")
         try:
             p = subprocess.run(["ydotool", *args], capture_output=True, timeout=10)
         except subprocess.TimeoutExpired:
-            raise BackendError("ydotool не ответил (ydotoold запущен?)")
+            raise BackendError("ydotool did not respond (is ydotoold running?)")
         err = p.stderr.decode(errors="replace")
         if p.returncode != 0 or "failed to" in err.lower() or "terminate called" in err:
-            raise BackendError(f"ydotool: {err.strip()[-300:] or 'ошибка'} (нужен ydotoold и доступ к /dev/uinput)")
+            raise BackendError(f"ydotool: {err.strip()[-300:] or 'error'} (needs ydotoold and access to /dev/uinput)")
 
     # ---------------- dotool ----------------
     def _dotoold_pipe(self) -> str | None:
@@ -709,8 +709,8 @@ class WaylandBackend(Backend):
         return p if stat.S_ISFIFO(st.st_mode) and os.access(p, os.W_OK) and self._has("dotoolc") else None
 
     def _no_dotool(self) -> BackendError:
-        return BackendError(f"мышь на {self.compositor} работает только через dotool, а его нет "
-                            f"(ydotool --absolute там уводит курсор в 0,0). Установи: {INSTALL['dotool']}")
+        return BackendError(f"the mouse on {self.compositor} works only through dotool, which is not installed "
+                            f"(ydotool --absolute sends the cursor to 0,0 there). Install: {INSTALL['dotool']}")
 
     def _dotool(self, *lines: str) -> None:
         """Send dotool actions (one per line, via stdin, no shell): dotoold if it runs, else our own
@@ -718,7 +718,7 @@ class WaylandBackend(Backend):
         if not self._has("dotool"):
             raise self._no_dotool()
         if any("\n" in ln or "\r" in ln for ln in lines):
-            raise BackendError("dotool: перевод строки внутри команды")
+            raise BackendError("dotool: newline inside a command")
         data = ("\n".join(lines) + "\n").encode()
         if self._dotoold_pipe():
             try:
@@ -743,21 +743,21 @@ class WaylandBackend(Backend):
                 p = subprocess.Popen(["dotool"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
             except OSError as e:
-                raise BackendError(f"dotool не запустился: {e}")
+                raise BackendError(f"dotool failed to start: {e}")
             self._dotool_proc, self._dotool_err = p, []
             threading.Thread(target=self._drain, args=(p.stderr, self._dotool_err), daemon=True).start()
             time.sleep(DOTOOL_INIT_DELAY)  # let the compositor register the new virtual devices
             if p.poll() is not None:
                 self._dotool_proc = None
                 time.sleep(0.05)  # let the drain thread catch the last words
-                err = "; ".join(e for e in self._dotool_err if e) or f"код {p.poll()}"
-                raise BackendError(f"dotool завершился: {err[-300:]}. Нужен доступ к /dev/uinput: {INSTALL['dotool']}")
+                err = "; ".join(e for e in self._dotool_err if e) or f"code {p.poll()}"
+                raise BackendError(f"dotool exited: {err[-300:]}. It needs access to /dev/uinput: {INSTALL['dotool']}")
         try:
             p.stdin.write(data)
             p.stdin.flush()
         except (OSError, ValueError) as e:
             self._dotool_proc = None
-            raise BackendError(f"dotool не принял команду ({e}): повтори, процесс будет перезапущен")
+            raise BackendError(f"dotool did not accept the command ({e}): retry, the process will be restarted")
         bad = [e for e in self._dotool_err if "WARNING" in e]
         if bad:
             del self._dotool_err[:]
@@ -806,13 +806,13 @@ class WaylandBackend(Backend):
             self._dotool(("keydown " if down else "keyup ") + " ".join(f"k:{c}" for c in order))
             return
         if self._ydo_is_legacy():
-            raise BackendError("ydotool 0.1.x не умеет держать модификаторы: поставь ydotool >= 1.0")
+            raise BackendError("ydotool 0.1.x cannot hold modifiers: install ydotool >= 1.0")
         self._ydo_checked("key", *[f"{c}:{1 if down else 0}" for c in (codes if down else reversed(codes))])
 
     def button(self, button: str, down: bool) -> None:
         idx = {"left": 0, "right": 1, "middle": 2}.get(button)
         if idx is None:
-            raise BackendError("button: left, right или middle")
+            raise BackendError("button: left, right or middle")
         if self._has("dotool"):
             self._dotool(f"button{'down' if down else 'up'} {button}")
         elif self.compositor == "kde":
@@ -820,17 +820,17 @@ class WaylandBackend(Backend):
         elif self.compositor == "sway":
             self._run("swaymsg", "seat", "-", "cursor", "press" if down else "release", f"button{(1, 3, 2)[idx]}")
         elif self._ydo_is_legacy():
-            raise BackendError("ydotool 0.1.x не умеет держать кнопку мыши (drag): поставь ydotool >= 1.0")
+            raise BackendError("ydotool 0.1.x cannot hold a mouse button (drag): install ydotool >= 1.0")
         else:
             self._ydo_checked("click", hex(idx | (0x40 if down else 0x80)))
 
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1, modifiers: list[str] | None = None) -> None:
         if button not in ("left", "right", "middle"):
-            raise BackendError("button: left, right или middle")
+            raise BackendError("button: left, right or middle")
         mods = list(modifiers or [])
         bad = [m for m in mods if m not in MODIFIERS]
         if bad:
-            raise BackendError(f"неизвестные модификаторы: {bad}")
+            raise BackendError(f"unknown modifiers: {bad}")
         self.move(x, y)
         time.sleep(0.03)
         held = holder = None
@@ -878,10 +878,10 @@ class WaylandBackend(Backend):
         try:
             p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as e:
-            raise BackendError(f"wtype не запустился: {e}")
+            raise BackendError(f"wtype failed to start: {e}")
         time.sleep(0.15)  # let it press
         if p.poll() is not None:
-            raise BackendError(f"wtype не удержал модификаторы (код {p.poll()}); ничего не нажато")
+            raise BackendError(f"wtype did not hold the modifiers (code {p.poll()}); nothing was pressed")
         self._wtype_holder = p
         return p
 
@@ -898,7 +898,7 @@ class WaylandBackend(Backend):
 
     def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
         if direction not in ("up", "down", "left", "right"):
-            raise BackendError("direction: up, down, left или right")
+            raise BackendError("direction: up, down, left or right")
         self.move(x, y)
         n = max(1, min(amount, 30))
         if self._has("dotool"):
@@ -914,7 +914,7 @@ class WaylandBackend(Backend):
                 self._run("swaymsg", "seat", "-", "cursor", "release", b)
             return
         if self._ydo_is_legacy():
-            raise BackendError("ydotool 0.1.x не умеет прокрутку: поставь ydotool >= 1.0 или используй клавиши Page_Down")
+            raise BackendError("ydotool 0.1.x cannot scroll: install ydotool >= 1.0 or use the Page_Down key")
         # REL_WHEEL > 0 is up, REL_HWHEEL > 0 is right
         dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}[direction]
         for _ in range(n):
@@ -932,7 +932,7 @@ class WaylandBackend(Backend):
             if wtype:
                 self._run("wtype", *wtype_args(combo), *WTYPE_FLUSH, timeout=10)
             elif self._ydo_is_legacy():
-                raise BackendError("ydotool 0.1.x не принимает коды клавиш: поставь ydotool >= 1.0 или wtype")
+                raise BackendError("ydotool 0.1.x does not accept key codes: install ydotool >= 1.0 or wtype")
             else:
                 self._ydo_checked("key", *ydotool_key_args(combo))
 
@@ -944,7 +944,7 @@ class WaylandBackend(Backend):
             return
         wtype = self._use_wtype()
         if not wtype and not (self._has("wl-copy") and self._has("wl-paste")):
-            raise BackendError(f"для ввода текста нужен wl-clipboard ({INSTALL['wl-clipboard']}) или wtype")
+            raise BackendError(f"typing text needs wl-clipboard ({INSTALL['wl-clipboard']}) or wtype")
         terminal = self.terminal_paste_combo()
         combo = terminal or "ctrl+v"
         if terminal:
@@ -1150,8 +1150,8 @@ class WaylandBackend(Backend):
             _, pid, idx = wid.split(":")
             r = self._syspy(ATSPI_FOCUS, pid, idx, timeout=15)
             if not r.get("ok"):
-                raise BackendError(f"не удалось активировать окно через AT-SPI ({r.get('error', 'grabFocus отказал')}); "
-                                   "на GNOME поставь расширение Window Calls или переключись alt+Tab")
+                raise BackendError(f"could not activate the window through AT-SPI ({r.get('error', 'grabFocus refused')}); "
+                                   "on GNOME install the Window Calls extension or switch with alt+Tab")
         elif self.compositor == "sway":
             self._run("swaymsg", f"[con_id={int(wid)}] focus", timeout=5)
         elif self.compositor == "hyprland":
@@ -1160,9 +1160,9 @@ class WaylandBackend(Backend):
             self._run("kdotool", "windowactivate", wid, timeout=5)
         elif self.compositor == "gnome":
             if self._gnome_ext("Activate", wid) is None:
-                raise BackendError("расширение Window Calls не ответило на Activate")
+                raise BackendError("the Window Calls extension did not answer Activate")
         else:
-            raise BackendError(f"активация окон на {self.compositor} не поддерживается")
+            raise BackendError(f"window activation is not supported on {self.compositor}")
 
     # ---------------- launch ----------------
     def launch(self, app: str, accessibility: bool = True) -> str:
@@ -1172,35 +1172,35 @@ class WaylandBackend(Backend):
         signals the existing instance, so it must be closed and started again. D-Bus-activated apps
         are started by the session bus and do not get the variables either."""
         env = dict(os.environ, ACCESSIBILITY_ENABLED="1", GNOME_ACCESSIBILITY="1") if accessibility else None
-        restart = (" (если оно уже было запущено, закрой и перезапусти его: иначе доступность не включится)"
+        restart = (" (if it was already running, close and restart it: otherwise accessibility will not turn on)"
                    if accessibility else "")
         if "://" in app or app.startswith(("/", "~")):
             self._spawn("xdg-open", os.path.expanduser(app), env=env)
-            return f"открыто {app}"
+            return f"opened {app}"
         ids = desktop_entry.find_ids(app)
         a = app.lower()
         exact = [i for i in ids if i.lower() == a or i.lower().endswith("." + a)]
         target = ids[0] if ids else None
         if target is not None:
-            more = f" (ещё похожие: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
+            more = f" (other matches: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
             argv = desktop_entry.exec_for(target)
             # classify by the real program (past env/flatpak run/sh -c) and the id, never the raw line
             if accessibility and argv and (is_chromium_like(target)
                                            or is_chromium_like(desktop_entry.desktop_program(argv))):
                 self._spawn(*argv, "--force-renderer-accessibility", env=env)
-                return f"запущено {target}.desktop с --force-renderer-accessibility{more}{restart}"
+                return f"launched {target}.desktop with --force-renderer-accessibility{more}{restart}"
             if self._has("gtk-launch"):
                 self._spawn("gtk-launch", target, env=env)
             elif argv:
                 self._spawn(*argv, env=env)
             else:
-                raise BackendError(f"в {target}.desktop нет строки Exec, а gtk-launch не установлен")
-            return f"запущено {target}.desktop{more}{restart}"
+                raise BackendError(f"{target}.desktop has no Exec line, and gtk-launch is not installed")
+            return f"launched {target}.desktop{more}{restart}"
         if shutil.which(app):
             extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
             self._spawn(app, *extra, env=env)
-            return f"запущена программа {app}{restart}"
-        raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
+            return f"launched program {app}{restart}"
+        raise BackendError(f'app "{app}" not found among .desktop files or in PATH')
 
     # ---------------- accessibility ----------------
     def _atspi(self, w: dict, *args: str, stdin: dict | None = None) -> dict:
@@ -1208,7 +1208,7 @@ class WaylandBackend(Backend):
         must never touch the MCP stream); secrets such as the text for `set` travel only there."""
         script = _atspi_path()
         if not script.exists():
-            raise BackendError("не найден atspi.py")
+            raise BackendError("atspi.py not found")
         env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
         if self.compositor == "sway" and "cx" in w:
             # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
@@ -1219,18 +1219,18 @@ class WaylandBackend(Backend):
                                input=json.dumps(stdin or {}, ensure_ascii=False).encode(),
                                capture_output=True, timeout=30, env=env)
         except subprocess.TimeoutExpired:
-            raise BackendError("дерево доступности не ответило за 30 с (страница слишком большая?)")
+            raise BackendError("the accessibility tree did not respond within 30 s (page too large?)")
         except FileNotFoundError:
-            raise BackendError(f"нет {SYS_PY} с pyatspi ({INSTALL['pyatspi']})")
+            raise BackendError(f"no {SYS_PY} with pyatspi ({INSTALL['pyatspi']})")
         try:
             return json.loads(p.stdout.decode())
         except json.JSONDecodeError:
-            raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'пустой ответ'}")
+            raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'empty reply'}")
 
     def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
         r = self._atspi(window, "tree", query, role)
         if r.get("error"):
-            raise BackendError(r["error"] + " (приложение без AT-SPI: работай по screenshot)")
+            raise BackendError(r["error"] + " (the app has no AT-SPI: work from screenshots)")
         return {"window": r.get("window", ""), "items": _fix_items(r.get("items", []), window, r.get("coords", "")),
                 "total": r.get("total", 0)}
 
@@ -1261,7 +1261,7 @@ class WaylandBackend(Backend):
         if r.get("error"):
             return r
         if not r.get("ok"):
-            return {"ok": False, "error": r.get("error") or "элемент не подтвердил фокус"}
+            return {"ok": False, "error": r.get("error") or "the element did not confirm focus"}
         return {"ok": True}
 
     def a11y_text(self, window: dict) -> str:
@@ -1320,29 +1320,29 @@ class WaylandBackend(Backend):
         methods = self._shot_methods()
         failed: list[str] = []
         for i, m in enumerate(methods):
-            rest = f" (запасные: {', '.join(methods[i + 1:])})" if methods[i + 1:] else ""
+            rest = f" (fallbacks: {', '.join(methods[i + 1:])})" if methods[i + 1:] else ""
             rest += "; " + "; ".join(failed) if failed else ""
             if m == "grim":
                 try:
                     Image.open(io.BytesIO(self._run("grim", "-t", "png", "-g", f"{ox},{oy} 1x1", "-",
                                                          timeout=5))).load()
-                    return True, f"grim, проверен снимок 1x1{rest}"
+                    return True, f"grim, test capture 1x1{rest}"
                 except (BackendError, OSError) as e:
-                    failed.append(f"grim не сработал: {e}")
+                    failed.append(f"grim failed: {e}")
             elif m == "gnome-shell":
                 try:
                     self._run("gdbus", "introspect", "--session", "--dest", "org.gnome.Shell.Screenshot",
                               "--object-path", "/org/gnome/Shell/Screenshot", timeout=5)
-                    return True, ("org.gnome.Shell.Screenshot есть на шине (не проверялся снимком; GNOME 41+ может "
-                                  f"отказать посторонним программам, тогда следующий способ){rest}")
+                    return True, ("org.gnome.Shell.Screenshot is on the bus (not tested with a capture; GNOME 41+ may "
+                                  f"refuse third-party programs, then the next method is used){rest}")
                 except BackendError as e:
-                    failed.append(f"org.gnome.Shell.Screenshot недоступен: {e}")
+                    failed.append(f"org.gnome.Shell.Screenshot unavailable: {e}")
             elif m == "portal":
-                return True, ("XDG-портал (не проверялся: при первом снимке может спросить разрешение в диалоге; "
-                              f"поставь grim/spectacle, чтобы обойтись без него){rest}")
+                return True, ("XDG portal (not tested: the first screenshot may ask for permission in a dialog; "
+                              f"install grim/spectacle to avoid it){rest}")
             else:
-                return True, f"{m} (установлен, не проверялся, чтобы не делать снимок){rest}"
-        return False, "; ".join(failed) or "нет ни одного способа"
+                return True, f"{m} (installed, not tested to avoid taking a screenshot){rest}"
+        return False, "; ".join(failed) or "no method available"
 
     def _doctor_probe(self) -> tuple[bool | None, str]:
         """DESKTOP_DOCTOR_PROBE=1: move the pointer 10 px and back, reading it back where possible.
@@ -1361,41 +1361,41 @@ class WaylandBackend(Backend):
         except (BackendError, ValueError) as e:
             return False, str(e)
         if self.cursor_is_real:
-            return True, f"курсор сдвинут на 10 px и возвращён, позиция подтверждена ({x0}, {y0})"
-        return None, "команды прошли, но позицию прочитать нечем: попадание не проверено"
+            return True, f"the cursor moved 10 px and back, position confirmed ({x0}, {y0})"
+        return None, "the commands ran, but nothing can read the position: the target was not verified"
 
     def _doctor_mouse(self, ydo_ok: bool, ydo_full: bool, ydo_note: str, uinput: bool) -> list:
         """Mouse rows. The mouse itself is never ✓ without DESKTOP_DOCTOR_PROBE=1: until then it is
         None (not verified) when the tools exist and False when they don't."""
         rows: list[tuple[str, bool | None, str]] = []
         dotool = self._has("dotool")
-        unprobed = " (не проверялась: DESKTOP_DOCTOR_PROBE=1 подвигает курсор на 10 px и вернёт)"
-        name = "мышь"
+        unprobed = " (not checked: DESKTOP_DOCTOR_PROBE=1 moves the cursor 10 px and back)"
+        name = "mouse"
         if self.compositor == "kde":
-            mouse = ((None, "dotool: mouseto, клики, прокрутка, drag, модификаторы" + unprobed) if dotool else
-                     (False, f"нужен dotool (ydotool --absolute на KWin уводит курсор в 0,0): {INSTALL['dotool']}"))
+            mouse = ((None, "dotool: mouseto, clicks, scroll, drag, modifiers" + unprobed) if dotool else
+                     (False, f"dotool is needed (ydotool --absolute sends the cursor to 0,0 on KWin): {INSTALL['dotool']}"))
         elif self.compositor == "sway":
-            mouse = (None, "swaymsg seat cursor: движение; " + (
-                "dotool: клики, прокрутка, drag, модификаторы" if dotool else "клики, прокрутка, drag через swaymsg")
+            mouse = (None, "swaymsg seat cursor: movement; " + (
+                "dotool: clicks, scroll, drag, modifiers" if dotool else "clicks, scroll, drag through swaymsg")
                 + unprobed)
         elif self.compositor == "hyprland":
-            name, mouse = "движение мыши", (None, "hyprctl movecursor" + unprobed)
-            rows.append(("клики, прокрутка, drag", None if (dotool or ydo_full) else False,
-                         "через dotool" if dotool else f"через {ydo_note}"))
+            name, mouse = "mouse movement", (None, "hyprctl movecursor" + unprobed)
+            rows.append(("clicks, scroll, drag", None if (dotool or ydo_full) else False,
+                         "through dotool" if dotool else f"through {ydo_note}"))
         elif dotool:
-            mouse = (None, f"dotool (на {self.compositor} вживую не проверялся)" + unprobed)
+            mouse = (None, f"dotool (not tested live on {self.compositor})" + unprobed)
         else:
             mouse = ((None, ydo_note + unprobed) if ydo_ok else (False, ydo_note))
         if os.environ.get("DESKTOP_DOCTOR_PROBE") == "1" and mouse[0] is not False:
             probe = self._doctor_probe()
-            rows.append(("проба мыши", *probe))
+            rows.append(("mouse probe", *probe))
             mouse = (probe[0], mouse[1].replace(unprobed, ""))
         rows.insert(0, (name, *mouse))
         if dotool:
-            rows.append(("dotool", True, "установлен; команды идут строками через stdin"))
+            rows.append(("dotool", True, "installed; commands go line by line through stdin"))
         else:
             rows.append(("dotool", False if self.compositor == "kde" else None,
-                         f"не установлен{'' if self.compositor == 'kde' else ' (необязателен: чинит drag и прокрутку)'}: "
+                         f"not installed{'' if self.compositor == 'kde' else ' (optional: fixes drag and scroll)'}: "
                          f"{INSTALL['dotool']}"))
         pipe = self._dotoold_pipe() if dotool else None
         if pipe and self._has("pgrep"):
@@ -1405,106 +1405,106 @@ class WaylandBackend(Backend):
             except BackendError:
                 pass
         if not dotool:
-            rows.append(("dotoold", None, "без dotool не нужен"))
+            rows.append(("dotoold", None, "not needed without dotool"))
         elif pipe:
-            rows.append(("dotoold", True, f"запущен, FIFO {pipe}: команды идут через dotoolc"))
+            rows.append(("dotoold", True, f"running, FIFO {pipe}: commands go through dotoolc"))
         else:
-            rows.append(("dotoold", None, f"не запущен: используется свой процесс dotool, первая команда ждёт "
-                         f"{DOTOOL_INIT_DELAY:g} с. Быстрее: systemctl --user enable --now dotoold"))
+            rows.append(("dotoold", None, f"not running: using our own dotool process, the first command waits "
+                         f"{DOTOOL_INIT_DELAY:g} s. Faster: systemctl --user enable --now dotoold"))
         if self.compositor == "kde":
             if not self._has("kdotool"):
-                rows.append(("kdotool", False, f"нет: окна, активное окно и позиция курсора недоступны ({INSTALL['kdotool']})"))
+                rows.append(("kdotool", False, f"missing: windows, the active window and the cursor position are unavailable ({INSTALL['kdotool']})"))
             elif self.cursor_is_real:
-                rows.append(("kdotool", True, "окна, активное окно, позиция курсора (каждое движение проверяется)"))
+                rows.append(("kdotool", True, "windows, active window, cursor position (every move is verified)"))
             else:
-                rows.append(("kdotool", False, "установлен, но getmouselocation не ответил (старая версия или "
-                             "KWin-скрипт не отработал): движения мыши не проверяются"))
-        rows.append(("/dev/uinput", uinput, "доступен на запись" if uinput else
-                     "нет доступа на запись (нужен dotool/ydotool): sudo usermod -aG input $USER, sudo modprobe uinput, "
-                     "перезайди в сеанс"))
+                rows.append(("kdotool", False, "installed, but getmouselocation did not respond (old version or "
+                             "the KWin script failed): mouse moves are not verified"))
+        rows.append(("/dev/uinput", uinput, "writable" if uinput else
+                     "not writable (needed by dotool/ydotool): sudo usermod -aG input $USER, sudo modprobe uinput, "
+                     "log in again"))
         return rows
 
     def doctor(self) -> list[tuple[str, bool | None, str]]:
         """Rows (name, ok, detail); ok None means "not verified" (e.g. the mouse without a probe)."""
         env = os.environ
         rows: list[tuple[str, bool | None, str]] = []
-        rows.append(("сеанс Wayland", bool(env.get("WAYLAND_DISPLAY")),
-                     f'WAYLAND_DISPLAY={env.get("WAYLAND_DISPLAY")}, композитор: {self.compositor}'))
+        rows.append(("Wayland session", bool(env.get("WAYLAND_DISPLAY")),
+                     f'WAYLAND_DISPLAY={env.get("WAYLAND_DISPLAY")}, compositor: {self.compositor}'))
         mons = self._probe_monitors()  # no screenshot fallback here
         if mons:
             root = bbox(mons)[0]
-            rows.append(("мониторы", True, f"{len(mons)} шт., рабочий стол {root['width']}x{root['height']}"))
+            rows.append(("monitors", True, f"{len(mons)} monitor(s), desktop {root['width']}x{root['height']}"))
         else:
-            rows.append(("мониторы", False, "ни hyprctl/swaymsg/kscreen-doctor, ни wlr-randr не ответили: размер "
-                         "возьмётся из полного скриншота, мульти-монитор не различается"))
+            rows.append(("monitors", False, "none of hyprctl/swaymsg/kscreen-doctor/wlr-randr responded: the size "
+                         "comes from a full screenshot, multiple monitors are not told apart"))
         ok, note = self._doctor_shot(mons)
         if not ok:
-            note += "; поставь: " + {"kde": "spectacle", "gnome": "gnome-screenshot или разреши портал"}.get(
+            note += "; install: " + {"kde": "spectacle", "gnome": "gnome-screenshot or allow the portal"}.get(
                 self.compositor, INSTALL["grim"])
-        rows.append(("скриншот", ok, note))
+        rows.append(("screenshot", ok, note))
 
         ydo = self._has("ydotool")
         legacy = ydo and self._ydo_is_legacy()
         sock = env.get("YDOTOOL_SOCKET") or next((s for s in (f'{env.get("XDG_RUNTIME_DIR", "")}/.ydotool_socket',
                                                               "/tmp/.ydotool_socket") if os.path.exists(s)), "")
         uinput = os.access("/dev/uinput", os.W_OK)
-        ydo_note = (f"ydotool {'0.1.x (только движение и клики; клавиши, drag, прокрутка требуют 1.x)' if legacy else '1.x'}"
-                    f", сокет ydotoold: {sock or 'не найден'}, /dev/uinput {'доступен' if uinput else 'недоступен'}"
-                    if ydo else f"ydotool не установлен: {INSTALL['ydotool']}")
+        ydo_note = (f"ydotool {'0.1.x (movement and clicks only; keys, drag, scroll need 1.x)' if legacy else '1.x'}"
+                    f", ydotoold socket: {sock or 'not found'}, /dev/uinput {'writable' if uinput else 'not writable'}"
+                    if ydo else f"ydotool is not installed: {INSTALL['ydotool']}")
         ydo_ok = ydo and (bool(sock) if not legacy else uinput)
         ydo_full = ydo_ok and not legacy  # keys, held buttons/modifiers and wheel need ydotool 1.x
         rows += self._doctor_mouse(ydo_ok, ydo_full, ydo_note, uinput)
         if ydo:
-            rows.append(("ydotool", ydo_ok, ydo_note + "; запусти ydotoold (systemctl --user enable --now ydotool или "
-                         "sudo ydotoold) и дай доступ к /dev/uinput (группа input или udev-правило). "
-                         "Ускорение указателя искажает движения: поставь flat-профиль"))
+            rows.append(("ydotool", ydo_ok, ydo_note + "; start ydotoold (systemctl --user enable --now ydotool or "
+                         "sudo ydotoold) and give access to /dev/uinput (input group or a udev rule). "
+                         "Pointer acceleration distorts moves: use the flat profile"))
         if self._use_wtype():
             clip = self._has("wl-copy") and self._has("wl-paste")
-            rows.append(("клавиатура и текст", True, "wtype (учитывает раскладку); не-ASCII текст " + (
-                "вставляется через wl-copy, буфер восстанавливается" if clip else
-                f"тоже через wtype: в Chromium искажается, поставь wl-clipboard ({INSTALL['wl-clipboard']})")))
+            rows.append(("keyboard and text", True, "wtype (layout-aware); non-ASCII text is " + (
+                "pasted through wl-copy, the clipboard is restored" if clip else
+                f"also typed by wtype: Chromium mangles it, install wl-clipboard ({INSTALL['wl-clipboard']})")))
         else:
             clip = self._has("wl-copy") and self._has("wl-paste")
-            rows.append(("клавиатура", ydo_full, "ydotool (коды US-раскладки)" if ydo_full else
-                         f"нужен рабочий ydotool >= 1.0: {ydo_note}"))
+            rows.append(("keyboard", ydo_full, "ydotool (US layout key codes)" if ydo_full else
+                         f"needs a working ydotool >= 1.0: {ydo_note}"))
             if clip and ydo_full:
-                text_note = "wl-copy + вставка клавишами через ydotool, буфер восстанавливается"
+                text_note = "wl-copy + paste keys through ydotool, the clipboard is restored"
             elif clip:
-                text_note = f"wl-clipboard есть, но вставку нечем нажать: {ydo_note}"
+                text_note = f"wl-clipboard is there, but nothing can press paste: {ydo_note}"
             else:
-                text_note = f"нет wl-clipboard: {INSTALL['wl-clipboard']}"
-            rows.append(("ввод текста", clip and ydo_full, text_note))
+                text_note = f"no wl-clipboard: {INSTALL['wl-clipboard']}"
+            rows.append(("text input", clip and ydo_full, text_note))
             if self.wlroots:
-                rows.append(("wtype", False, f"лучше для wlroots: {INSTALL['wtype']}"))
+                rows.append(("wtype", False, f"better for wlroots: {INSTALL['wtype']}"))
         src = "kdotool getmouselocation" if self.compositor == "kde" else "hyprctl cursorpos"
-        rows.append(("позиция курсора", self.cursor_is_real,
-                     src if self.cursor_is_real else "не читается: запоминается последняя позиция, куда двигали мы"))
+        rows.append(("cursor position", self.cursor_is_real,
+                     src if self.cursor_is_real else "cannot be read: the last position we moved to is remembered"))
         win = {"sway": "swaymsg get_tree", "hyprland": "hyprctl clients"}.get(self.compositor)
         if self.compositor == "kde":
             win = "kdotool" if self._has("kdotool") else None
             if not win:
-                rows.append(("окна", False, f"нет kdotool ({INSTALL['kdotool']}), запасной путь: AT-SPI"))
+                rows.append(("windows", False, f"no kdotool ({INSTALL['kdotool']}), fallback: AT-SPI"))
         elif self.compositor == "gnome":
-            win = "расширение Window Calls" if self._gnome_ext("List") is not None else None
+            win = "Window Calls extension" if self._gnome_ext("List") is not None else None
             if not win:
-                rows.append(("окна", False, "запасной путь AT-SPI (геометрия часто 0, фокус ненадёжен); "
-                             "поставь GNOME-расширение Window Calls (extensions.gnome.org/extension/4724)"))
+                rows.append(("windows", False, "fallback AT-SPI (geometry is often 0, focus is unreliable); "
+                             "install the GNOME extension Window Calls (extensions.gnome.org/extension/4724)"))
         if win:
-            rows.append(("окна", True, win))
+            rows.append(("windows", True, win))
         try:
             p = subprocess.run([SYS_PY, "-I", "-c", "import pyatspi"], capture_output=True, timeout=10)
             ok = p.returncode == 0 and _atspi_path().exists()
-            rows.append(("AT-SPI", ok, f"{SYS_PY}; координаты окно-относительные исправляются эвристикой "
-                         "(DESKTOP_ATSPI_COORDS=absolute|window чтобы задать явно)" if ok else INSTALL["pyatspi"]))
+            rows.append(("AT-SPI", ok, f"{SYS_PY}; window-relative coordinates are fixed by a heuristic "
+                         "(DESKTOP_ATSPI_COORDS=absolute|window to set it explicitly)" if ok else INSTALL["pyatspi"]))
         except (OSError, subprocess.TimeoutExpired) as e:
             rows.append(("AT-SPI", False, str(e)))
         if self.cursor_is_real:
-            rows.append(("детектор человека", True, "только мышь: пауза, если указатель ушёл с места, где его оставил "
-                         "агент; клавиатура человека не замечается (на Wayland нет общего счётчика простоя)"))
+            rows.append(("human detector", True, "mouse only: pauses if the pointer left the spot where the agent "
+                         "left it; the human's keyboard is not noticed (Wayland has no common idle counter)"))
         else:
-            rows.append(("детектор человека", False, f"не работает на {self.compositor}: нет ни счётчика простоя, ни "
-                         "позиции курсора (работает только на Hyprland и KDE с kdotool, и только для мыши; "
-                         "клавиатура не замечается нигде)"))
-        rows.append(("запуск приложений", self._has("gtk-launch") and self._has("xdg-open"),
-                     "gtk-launch + xdg-open" if self._has("gtk-launch") else "нет gtk-launch (пакет libgtk-3-bin / gtk3)"))
+            rows.append(("human detector", False, f"does not work on {self.compositor}: no idle counter and no "
+                         "cursor position (works only on Hyprland and on KDE with kdotool, and only for the mouse; "
+                         "the keyboard is not noticed anywhere)"))
+        rows.append(("app launch", self._has("gtk-launch") and self._has("xdg-open"),
+                     "gtk-launch + xdg-open" if self._has("gtk-launch") else "no gtk-launch (package libgtk-3-bin / gtk3)"))
         return rows

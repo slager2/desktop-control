@@ -151,7 +151,7 @@ def test_ui_set_text_into_zenity():
         if index is None:
             pytest.skip("zenity entry not exposed over AT-SPI")
         msg = server.ui_set_text(index, TEXT)
-        assert "ВНИМАНИЕ" not in msg
+        assert "WARNING" not in msg
         server.focus_window(title)
         server.key("Return")
         out, _ = p.communicate(timeout=15)

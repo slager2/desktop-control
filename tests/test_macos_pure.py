@@ -203,7 +203,7 @@ def test_press_ok():
 def test_press_result_unknown_has_no_mouse_fallback(result):
     b, performed = _act_backend(["AXPress", "AXConfirm"], {"AXPress": result})
     r = b.a11y_act({}, ITEM)
-    assert r == {"error": "результат неизвестен: нажатие могло сработать, проверь screenshot"}
+    assert r == {"error": "result unknown: the press may have worked, check a screenshot"}
     assert performed == ["AXPress"]  # no second action either: it could press twice
 
 
@@ -333,8 +333,8 @@ def test_mac_doctor_unverifiable_rows_are_none(monkeypatch):
     rows = {n: ok for n, ok, _ in b.doctor()}
     assert rows["Accessibility"] is None
     assert rows["Screen Recording"] is None
-    assert rows["заголовки окон"] is None
-    assert rows["снимок экрана"] is True and rows["детектор человека"] is True
+    assert rows["window titles"] is None
+    assert rows["screenshot"] is True and rows["human detector"] is True
 
 
 # ---------- mss compatibility ----------

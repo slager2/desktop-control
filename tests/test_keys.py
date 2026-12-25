@@ -78,7 +78,7 @@ def test_parse(combo, want):
 
 @pytest.mark.parametrize("bad", ["a+b", "ctrl+x+y", "Return+a", "foo+l", "a++", "plus+a"])
 def test_parse_rejects_non_modifier_prefix(bad):
-    with pytest.raises(ValueError, match="модификатор"):
+    with pytest.raises(ValueError, match="modifier"):
         parse(bad)
 
 

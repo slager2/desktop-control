@@ -53,7 +53,7 @@ MAX_BATCH = 50  # actions in one batch
 MAX_REPEAT = 50  # key(repeat=...)
 MAX_WAIT = 30.0  # wait(seconds=...)
 MAX_BATCH_WAIT = 10.0  # a wait step inside batch
-NO_GUARD_NOTE = " (внимание: на этой системе пауза при вмешательстве человека не работает)"
+NO_GUARD_NOTE = " (note: on this system the pause on human takeover does not work)"
 
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
@@ -99,7 +99,7 @@ def cancelled() -> bool:
 
 def check_cancel() -> None:
     if _cancel.is_set():
-        raise Cancelled("отменено клиентом")
+        raise Cancelled("cancelled by the client")
 
 
 def release_input() -> None:
@@ -205,7 +205,7 @@ def pick_view(monitor: int | None) -> dict:
             cx, cy = backend().cursor()
             monitor = monitor_at(ms, cx, cy) or 1
     if not 0 <= monitor < len(ms):
-        raise BackendError(f"нет монитора {monitor}, есть 0..{len(ms) - 1} (0 = все)")
+        raise BackendError(f"no monitor {monitor}, valid: 0..{len(ms) - 1} (0 = all)")
     return make_view(ms[monitor], SHOT_WIDTH, monitor)
 
 
@@ -230,7 +230,7 @@ def check_xy(*points: tuple[int, int]) -> None:
     w, h = shot_size(view())
     for x, y in points:
         if not (0 <= x < w and 0 <= y < h):
-            raise BackendError(f"координаты {x},{y} вне снимка {w}x{h}: x от 0 до {w - 1}, y от 0 до {h - 1}")
+            raise BackendError(f"coordinates {x},{y} are outside the screenshot ({w}x{h}): x from 0 to {w - 1}, y from 0 to {h - 1}")
 
 
 def shot(x, y):
@@ -245,7 +245,7 @@ def clamp(left: int, top: int, w: int, h: int) -> tuple[int, int, int, int]:
     x0, y0 = max(root["left"], left), max(root["top"], top)
     x1, y1 = min(root["left"] + root["width"], left + w), min(root["top"] + root["height"], top + h)
     if x1 <= x0 or y1 <= y0:
-        raise BackendError("область за пределами экрана")
+        raise BackendError("area is outside the screen")
     return x0, y0, x1 - x0, y1 - y0
 
 
@@ -371,7 +371,7 @@ def crop_box(x0: int, y0: int, x1: int, y1: int, size: tuple[int, int]) -> tuple
     ax, bx = sorted((max(0, min(x0, w)), max(0, min(x1, w))))
     ay, by = sorted((max(0, min(y0, h)), max(0, min(y1, h))))
     if bx - ax < 1 or by - ay < 1:
-        raise BackendError(f"кроп вне снимка: снимок {w}x{h}")
+        raise BackendError(f"crop is outside the screenshot ({w}x{h})")
     return ax, ay, bx, by
 
 
@@ -397,7 +397,7 @@ def guard() -> None:
     pointer moved away from where we left it".
     """
     if _state["paused"]:
-        raise BackendError("Пауза: человек взял управление. Спроси его, потом вызови resume.")
+        raise BackendError("Paused: the human took over. Ask them, then call resume.")
     t = _state["t_act"]
     if t is None:
         return
@@ -416,7 +416,7 @@ def guard() -> None:
             pass
     if touched:
         _state["paused"] = True
-        raise BackendError("Человек тронул мышь или клавиатуру, агент на паузе. Спроси его, потом вызови resume.")
+        raise BackendError("Paused: the human touched the mouse or keyboard. Ask them, then call resume.")
 
 
 def guard_blind() -> bool:
@@ -454,7 +454,7 @@ def after(look: bool, msg: str, settle: float = 0.35, full_settle: bool = False)
         try:
             img = grab_view()
             if _state["thumb"] is not None and hashlib.md5(bytes(p // 8 for p in img.resize((96, 54)).convert("L").tobytes())).digest() == _state["thumb"]:
-                msg += " (экран не изменился: проверь, сработало ли)"
+                msg += " (screen did not change: check whether it worked)"
         except Exception:
             pass
     if not _state["guard_noted"]:
@@ -479,7 +479,7 @@ def find_window(query: str) -> dict:
         for w in ws:
             if w["active"]:
                 return w
-        raise BackendError("активное окно не найдено, укажи window")
+        raise BackendError("no active window found, pass window")
     try:
         num = int(query, 0)
     except ValueError:
@@ -502,7 +502,7 @@ def find_window(query: str) -> dict:
             continue
         ranked.append((score, not w["active"], w["title"], w))
     if not ranked:
-        raise BackendError(f"окно «{query}» не найдено, вызови list_windows")
+        raise BackendError(f'window "{query}" not found, call list_windows')
     return min(ranked, key=lambda r: r[:3])[3]
 
 
@@ -534,8 +534,8 @@ def ocr_items(query: str = "", region: tuple[int, int, int, int] | None = None, 
 
 def load_ocr(query: str = "", region: tuple[int, int, int, int] | None = None) -> dict:
     items, total = ocr_items(query, region)
-    win = {"id": "", "title": "экран (OCR)", "app": "", "pid": 0}
-    _state["tree"] = {"win": win, "items": items, "total": total, "window": "экран (OCR)"}
+    win = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0}
+    _state["tree"] = {"win": win, "items": items, "total": total, "window": "screen (OCR)"}
     return _state["tree"]
 
 
@@ -564,16 +564,16 @@ def chromium_content_region(t: dict) -> tuple[int, int, int, int] | None:
 
 
 def format_tree(t: dict) -> str:
-    lines = [f'«{t["window"]}»: найдено {t["total"]}, показано {len(t["items"])}']
+    lines = [f'"{t["window"]}": found {t["total"]}, shown {len(t["items"])}']
     for i, it in enumerate(t["items"], 1):
         pos = ""
         if it.get("w", 0) > 0:
             cx, cy = shot(it["x"] + it["w"] / 2, it["y"] + it["h"] / 2)
             pos = f" @{cx},{cy}"
         st = f' [{", ".join(it["states"])}]' if it.get("states") else ""
-        val = f' = «{it["value"]}»' if it.get("value") else ""
-        kind = "текст (OCR)" if it.get("ocr") else it["role"]
-        lines.append(f'{i}. {kind} «{it["name"]}»{val}{st}{pos}')
+        val = f' = "{it["value"]}"' if it.get("value") else ""
+        kind = "text (OCR)" if it.get("ocr") else it["role"]
+        lines.append(f'{i}. {kind} "{it["name"]}"{val}{st}{pos}')
     return "\n".join(lines)
 
 
@@ -581,9 +581,9 @@ def tree_item(index: int) -> tuple[dict, dict]:
     # Inside batch the numbers keep referring to the list from before the batch.
     t = _state["batch_tree"] if _state["batch"] else _state["tree"]
     if not t:
-        raise BackendError("номера устарели после действия: вызови ui_find, find_text или screenshot(marks=True)")
+        raise BackendError("stale: numbers are out of date after an action, call ui_find, find_text or screenshot(marks=True)")
     if not 1 <= index <= len(t["items"]):
-        raise BackendError(f"нет номера {index}, есть 1..{len(t['items'])}")
+        raise BackendError(f"no number {index}, valid: 1..{len(t['items'])}")
     return t["items"][index - 1], t["win"]
 
 
@@ -606,14 +606,14 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     _state["view"] = pick_view(monitor)
     v = view()
     full = shot_size(v)
-    info = (f'{backend().name}, монитор {v["monitor"]} из {len(backend().monitors()) - 1}, {v["w"]}x{v["h"]}, '
-            f'снимок {full[0]}x{full[1]}')
+    info = (f'{backend().name}, monitor {v["monitor"]} of {len(backend().monitors()) - 1}, {v["w"]}x{v["h"]}, '
+            f'screenshot {full[0]}x{full[1]}')
     if not getattr(backend(), "cursor_is_real", True):
-        info += ", позиция курсора неизвестна (на снимке не отмечена)"
+        info += ", cursor position unknown (not marked on the screenshot)"
     crop = None
     if None not in (x0, y0, x1, y1):
         crop = crop_box(x0, y0, x1, y1, full)
-        info += f"\nкроп ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), координаты как на полном снимке"
+        info += f"\ncrop ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), coordinates as on the full screenshot"
     img = grab_view()
     items = None
     if marks:
@@ -621,10 +621,10 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         try:
             t = load_tree("")
         except BackendError as e:
-            info += f"\nдерево доступности: {e}"
+            info += f"\naccessibility tree: {e}"
         if (t is None or not t["items"]) and OCR.available():
             t = load_ocr()
-            info += "\nдерева нет, метки по распознанному тексту (OCR)"
+            info += "\nno accessibility tree, marks come from recognized text (OCR)"
         elif t is not None and OCR.available():
             region = chromium_content_region(t)
             if region:
@@ -642,13 +642,13 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
                 if extra:
                     t["items"] = t["items"] + extra
                     t["total"] += len(extra)
-                    info += ("\nChromium/Electron без доступности страницы: в дереве только рамка окна, "
-                             "содержимое страницы размечено по OCR (зелёные метки)")
+                    info += ("\nChromium/Electron without page accessibility: the tree has only the window frame, "
+                             "the page content is marked by OCR (green marks)")
         if t:
             items = t["items"]
             info += "\n" + format_tree(t)
     try:
-        info += f"\nактивное окно: «{find_window('')['title']}»"
+        info += f"\nactive window: \"{find_window('')['title']}\""
     except BackendError:
         pass
     return [info, render(grid, items, img, crop)]
@@ -661,7 +661,7 @@ def zoom(x0: int, y0: int, x1: int, y1: int):
     (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
     img = grab(min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
     img = img.resize(zoom_size(img.width, img.height), PILImage.LANCZOS)
-    return [f"увеличено ({x0},{y0})-({x1},{y1})", to_image(img)]
+    return [f"zoomed ({x0},{y0})-({x1},{y1})", to_image(img)]
 
 
 def zoom_size(w: int, h: int) -> tuple[int, int]:
@@ -677,14 +677,14 @@ def find_text(query: str = "", x0: int | None = None, y0: int | None = None, x1:
     the search to a region (faster). Results are numbered for ui_click (clicks the text's center).
     Full screen takes a few seconds; a region well under a second."""
     if not OCR.available():
-        raise BackendError('OCR не установлен: pip install "desktop-control[ocr]"')
+        raise BackendError('OCR is not installed: pip install "desktop-control[ocr]"')
     region = None
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
         region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
     t = load_ocr(query, region)
     if query and not t["items"]:
-        return f"текст «{query}» на экране не найден (OCR). Проверь screenshot или zoom."
+        return f'text "{query}" not found on screen (OCR). Check screenshot or zoom.'
     return format_tree(t)
 
 
@@ -706,10 +706,10 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
     mods = [K.canon_key(m) for m in modifiers.replace("+", " ").split()]
     bad = [m for m in mods if m not in K.MODIFIERS]
     if bad:
-        raise BackendError(f"модификаторы: ctrl, alt, shift, super (не {bad})")
+        raise BackendError(f"modifiers: ctrl, alt, shift, super (not {bad})")
     clicks = max(1, min(clicks, 3))
     backend().click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
-    return after(look, f"клик {button}×{clicks} в {x},{y}")
+    return after(look, f"clicked {button}×{clicks} at {x},{y}")
 
 
 @tool(ACT)
@@ -718,7 +718,7 @@ def move_mouse(x: int, y: int, look: bool = False):
     check_xy((x, y))
     before()
     backend().move(*real(x, y))
-    return after(look, f"курсор в {x},{y}")
+    return after(look, f"cursor at {x},{y}")
 
 
 @tool(ACT)
@@ -736,7 +736,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
             time.sleep(0.02)
     finally:
         be.button("left", False)
-    return after(look, f"перетащено {x0},{y0} → {x1},{y1}")
+    return after(look, f"dragged {x0},{y0} → {x1},{y1}")
 
 
 @tool(ACT)
@@ -745,10 +745,10 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
     check_xy((x, y))
     before()
     if direction not in ("up", "down", "left", "right"):
-        raise BackendError("direction: up, down, left или right")
+        raise BackendError("direction: up, down, left or right")
     amount = max(1, min(amount, 30))
     backend().scroll(*real(x, y), direction, amount)
-    return after(look, f"прокрутка {direction}×{amount} в {x},{y}")
+    return after(look, f"scrolled {direction}×{amount} at {x},{y}")
 
 
 # ================= tools: keyboard =================
@@ -767,7 +767,7 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     if enter:
         time.sleep(0.15)
         backend().keys(["Return"])
-    return after(look, f"введено {len(text)} символов" + (" + Enter" if enter else ""), settle=0.1)
+    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""), settle=0.1)
 
 
 @tool(ACT)
@@ -778,7 +778,7 @@ def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
     window: id or part of title/app name; when given, that window is brought forward first and no
     key is pressed if it does not become active (empty = the focused window)."""
     if not 1 <= repeat <= MAX_REPEAT:
-        raise BackendError(f"repeat от 1 до {MAX_REPEAT}, не {repeat}: ничего не нажато")
+        raise BackendError(f"repeat must be 1 to {MAX_REPEAT}, not {repeat}: nothing pressed")
     before()
     try:
         combos = K.parse(combo)
@@ -786,7 +786,7 @@ def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
         raise BackendError(str(e))
     input_target(window)
     backend().keys(combos * repeat)
-    return after(look, f"нажато {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""))
+    return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""))
 
 
 def input_target(window: str) -> None:
@@ -796,7 +796,7 @@ def input_target(window: str) -> None:
         return
     w = find_window(window)
     if not ensure_active(w):
-        raise BackendError(f"не удалось подтвердить, что окно «{w['title']}» активно: ничего не введено")
+        raise BackendError(f'could not confirm that window "{w["title"]}" is active: nothing typed')
 
 
 # ================= tools: windows & apps =================
@@ -804,23 +804,23 @@ def input_target(window: str) -> None:
 @tool(READ)
 def list_windows() -> str:
     """Open windows: id, app, title, geometry in screenshot coordinates, flags. With several
-    monitors each window is tagged [мон. N] and its geometry is in the frame of screenshot(monitor=N)."""
+    monitors each window is tagged [mon N] and its geometry is in the frame of screenshot(monitor=N)."""
     lines = []
     cur = view()
     be = backend()
     ms = be.monitors()
     wins = be.windows()
     if not wins:
-        return "окон нет"
+        return "no windows"
     multi = len(ms) > 2 and cur["monitor"] != 0
     if multi:
-        lines.append(f"координаты: в снимке монитора окна [мон. N]; текущий снимок: монитор {cur['monitor']}")
+        lines.append(f"coordinates: in the screenshot of the window's monitor [mon N]; current screenshot: monitor {cur['monitor']}")
     for w in wins:
         v, tag = cur, ""
         if len(ms) > 2:
             mon = monitor_at(ms, w["x"] + w["w"] / 2, w["y"] + w["h"] / 2)
             if mon is not None:
-                tag = f" [мон. {mon}]"
+                tag = f" [mon {mon}]"
                 if multi:
                     v = make_view(ms[mon], SHOT_WIDTH, mon)
         k = v["k"]
@@ -828,11 +828,11 @@ def list_windows() -> str:
         desk = w.get("desk", 0)
         where = ""
         if desk == -1 and be.name == "x11":  # _NET_WM_DESKTOP 0xFFFFFFFF = sticky
-            where = " все-столы"
+            where = " all-desktops"
         elif desk == -1 and be.name == "wayland":  # sway's __i3_scratch
             where = " scratchpad"
-        flags = "".join([tag, " АКТИВНО" if w["active"] else "", " свёрнуто" if w["hidden"] else "", where])
-        lines.append(f'{w["id"]}  {w["app"]}  «{w["title"]}»  [{x},{y} {round(w["w"] * k)}x{round(w["h"] * k)}]{flags}')
+        flags = "".join([tag, " ACTIVE" if w["active"] else "", " minimized" if w["hidden"] else "", where])
+        lines.append(f'{w["id"]}  {w["app"]}  "{w["title"]}"  [{x},{y} {round(w["w"] * k)}x{round(w["h"] * k)}]{flags}')
     return "\n".join(lines)
 
 
@@ -850,15 +850,15 @@ def focus_window(window: str, look: bool = False):
     be = backend()
     be.focus(w)
     if wait_active(w):
-        msg = f"активировано «{w['title']}»"
+        msg = f'activated "{w["title"]}"'
     elif not getattr(be, "active_is_known", True):
-        msg = f"фокус отправлен окну «{w['title']}», но активацию проверить нельзя на этой системе: посмотри screenshot"
+        msg = f'focus sent to window "{w["title"]}", but activation cannot be verified on this system: check a screenshot'
     else:
-        raise BackendError(f"окно «{w['title']}» не стало активным (оконный менеджер не дал фокус): "
-                           "кликни по окну или попробуй ещё раз")
+        raise BackendError(f'window "{w["title"]}" did not become active (the window manager refused focus): '
+                           "click the window or try again")
     mon = follow_window(w)
     if mon is not None:
-        msg += f", окно на мониторе {mon}: следующий screenshot будет с монитора {mon} (до него координаты прежние)"
+        msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
     return after(look, msg, settle=0.4, full_settle=True)
 
 
@@ -891,7 +891,7 @@ def launch(app: str, accessibility: bool = True) -> str:
     guard()
     _state["tree"] = None  # a new window may come up over the old one: old numbers point at nothing
     msg = backend().launch(app, accessibility)
-    return msg + "; подожди 2-3 с и сделай screenshot"
+    return msg + "; wait 2-3 s and take a screenshot"
 
 
 # ================= tools: accessibility =================
@@ -913,32 +913,32 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
     button: left|right|middle, clicks: 1-3. Anything but a single left click (e.g. a context menu
     with button="right", or clicks=2 to open) is done with the mouse at the element's center."""
     if button not in BUTTONS:
-        raise BackendError("button: left, right или middle")
+        raise BackendError("button: left, right or middle")
     clicks = max(1, min(clicks, 3))
     before()
     it, w = tree_item(index)
     if it["role"] == "password text":
-        raise BackendError("это поле пароля: его заполняет человек")
+        raise BackendError("password field: the human must fill it")
     how = "" if (button, clicks) == ("left", 1) else f" {button}×{clicks}"
     if it.get("ocr"):  # OCR boxes are screen pixels read just now: no window to bring forward
         if it.get("w", 0) <= 0:
-            raise BackendError("у элемента нет видимой области для клика мышью")
+            raise BackendError("the element has no visible area to click with the mouse")
         backend().click(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2, button=button, clicks=clicks)
-        return after(look, f'клик{how} по тексту «{it["name"]}»')
+        return after(look, f'clicked{how} on text "{it["name"]}"')
     if how:
         box = mouse_box(w, it)
         backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2, button=button, clicks=clicks)
-        return after(look, f'клик{how} по «{it["name"]}»')
+        return after(look, f'clicked{how} on "{it["name"]}"')
     r = backend().a11y_act(w, it)
     if r.get("error") == "stale":
-        raise BackendError("интерфейс изменился: вызови ui_find заново")
+        raise BackendError("stale: the UI changed, call ui_find again")
     if r.get("error"):
         raise BackendError(r["error"])
     if r.get("ok"):
-        return after(look, f'«{it["name"]}»: выполнено {r.get("action", "действие")}')
+        return after(look, f'"{it["name"]}": performed {r.get("action", "action")}')
     box = mouse_box(w, it, r if r.get("w", 0) > 0 else None)
     backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
-    return after(look, f'«{it["name"]}»: клик мышью')
+    return after(look, f'"{it["name"]}": mouse click')
 
 
 def same_element(a: dict, b: dict) -> bool:
@@ -960,16 +960,16 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
     except Exception:
         pass
     if not was_active and not ensure_active(w):
-        raise BackendError(f"не удалось подтвердить, что окно «{w['title']}» активно: клик не сделан "
-                           "(focus_window, потом ui_find)")
+        raise BackendError(f'could not confirm that window "{w["title"]}" is active: no click made '
+                           "(focus_window, then ui_find)")
     if fresh is not None and was_active:
         return fresh
     r = backend().a11y_tree(w, it.get("name", ""), it.get("role", ""))
     box = next((x for x in r.get("items", []) if same_element(it, x)), None)
     if box is None:
-        raise BackendError(f'элемент «{it["name"]}» не найден после активации окна: вызови ui_find заново')
+        raise BackendError(f'stale: element "{it["name"]}" not found after activating the window, call ui_find again')
     if box.get("w", 0) <= 0:
-        raise BackendError("у элемента нет видимой области для клика мышью")
+        raise BackendError("the element has no visible area to click with the mouse")
     return box
 
 
@@ -982,22 +982,22 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False):
     before()
     it, w = tree_item(index)
     if it.get("ocr"):
-        raise BackendError("это текст из OCR, а не поле: кликни по полю и используй type_text")
+        raise BackendError("this is OCR text, not a field: click the field and use type_text")
     if it["role"] == "password text":
-        raise BackendError("это поле пароля: его заполняет человек")
+        raise BackendError("password field: the human must fill it")
     r = backend().a11y_set_text(w, it, text)
     if r.get("error") == "stale":
-        raise BackendError("интерфейс изменился: вызови ui_find заново")
+        raise BackendError("stale: the UI changed, call ui_find again")
     if r.get("error") == "password":
-        raise BackendError("это поле пароля: его заполняет человек")
+        raise BackendError("password field: the human must fill it")
     if r.get("error"):
-        raise BackendError(r["error"] + "; попробуй ui_click по полю и type_text")
-    note = "значение совпало" if r.get("match") else f'ВНИМАНИЕ: в поле «{str(r.get("value", ""))[:120]}»'
+        raise BackendError(r["error"] + "; try ui_click on the field and type_text")
+    note = "the value matches" if r.get("match") else f'WARNING: the field contains "{str(r.get("value", ""))[:120]}"'
     if enter and r.get("match"):
         # the value is set through the API even in a background window, but Return goes to
         # whatever has keyboard focus: bring the field's window forward first
         if not ensure_active(w):
-            note += f"; Enter НЕ нажат: окно «{w['title']}» не стало активным (focus_window, потом key Return)"
+            note += f'; Enter was NOT pressed: window "{w["title"]}" did not become active (focus_window, then key Return)'
         else:
             # Return goes to the focused control, which may be another field of the same window:
             # press it only when the element itself confirms it has keyboard focus
@@ -1010,11 +1010,11 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False):
                 backend().keys(["Return"])
                 note += " + Enter"
             else:
-                why = f.get("error") or "поле не подтвердило фокус"
-                note += f"; Enter НЕ нажат: {why} (кликни по полю, потом key Return)"
+                why = f.get("error") or "the field did not confirm focus"
+                note += f"; Enter was NOT pressed: {why} (click the field, then key Return)"
     elif enter:
-        note += "; Enter НЕ нажат, раз значение не совпало"
-    return after(look, f'поле «{it["name"]}» заполнено, {note}')
+        note += "; Enter was NOT pressed because the value does not match"
+    return after(look, f'field "{it["name"]}" filled, {note}')
 
 
 def is_active(w: dict) -> bool:
@@ -1052,7 +1052,7 @@ def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
     w = find_window(window)
     text = backend().a11y_text(w) or ""
     if not text:
-        return f'«{w["title"]}»:\n(текста не видно: попробуй find_text или screenshot)'
+        return f'"{w["title"]}":\n(no text visible: try find_text or screenshot)'
     total = len(text)
     offset = max(0, min(offset, total))
     limit = max(1, limit)
@@ -1060,15 +1060,15 @@ def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
     notes = []
     end = offset + len(part)
     if offset > 0 or end < total:
-        notes.append(f"показано {len(part)} из {total} символов" + (f", с {offset}-го" if offset else ""))
+        notes.append(f"shown {len(part)} of {total} characters" + (f", starting at {offset}" if offset else ""))
     if end < total:
         win = f'window="{window}", ' if window else ""
-        notes[-1] += f", продолжение: read_text({win}offset={end})"
+        notes[-1] += f", continue with read_text({win}offset={end})"
     if total >= TEXT_CAP:
-        notes.append(f"приложение отдаёт не больше ~{TEXT_CAP} символов, текст мог быть обрезан: "
-                     "для остального прокрути окно или используй find_text")
+        notes.append(f"the app gives at most ~{TEXT_CAP} characters, the text may be cut off: "
+                     "scroll the window or use find_text for the rest")
     tail = "".join(f"\n({n})" for n in notes)
-    return f'«{w["title"]}»:\n{part}{tail}'
+    return f'"{w["title"]}":\n{part}{tail}'
 
 
 # ================= tools: control =================
@@ -1102,40 +1102,40 @@ def check_batch(actions) -> None:
     """Validate every batch step against the tool's signature before anything runs, so a typo in
     step 5 cannot leave steps 1-4 done and the rest silently skipped."""
     if not isinstance(actions, list):
-        raise BackendError("actions: список шагов")
+        raise BackendError("actions: a list of steps")
     if len(actions) > MAX_BATCH:
-        raise BackendError(f"в batch не больше {MAX_BATCH} действий, а их {len(actions)}: ничего не выполнено")
+        raise BackendError(f"batch takes at most {MAX_BATCH} actions, got {len(actions)}: nothing was done")
     for n, a in enumerate(actions, 1):
-        where = f"batch, шаг {n}"
+        where = f"batch, step {n}"
         if not isinstance(a, dict) or not isinstance(a.get("tool"), str):
-            raise BackendError(f'{where}: нужен объект с "tool": ничего не выполнено')
+            raise BackendError(f'{where}: needs an object with "tool": nothing was done')
         name = a["tool"]
         args = {k: v for k, v in a.items() if k not in ("tool", "look")}
         if name == "wait":
             extra = set(args) - {"seconds"}
             if extra:
-                raise BackendError(f"{where} (wait): лишние параметры {sorted(extra)}: ничего не выполнено")
+                raise BackendError(f"{where} (wait): unexpected parameters {sorted(extra)}: nothing was done")
             check_wait(args.get("seconds", 1), MAX_BATCH_WAIT, f"{where}: ")
             continue
         fn = BATCHABLE.get(name)
         if fn is None:
-            raise BackendError(f"{where}: нельзя в batch: {name} (можно: {', '.join(sorted(BATCHABLE))}, wait): "
-                               "ничего не выполнено")
+            raise BackendError(f"{where}: not allowed in batch: {name} (allowed: {', '.join(sorted(BATCHABLE))}, wait): "
+                               "nothing was done")
         params = inspect.signature(fn).parameters
         hints = typing.get_type_hints(fn)
         for k, v in args.items():
             if k not in params:
-                raise BackendError(f"{where} ({name}): нет параметра {k}: ничего не выполнено")
+                raise BackendError(f"{where} ({name}): missing parameter {k}: nothing was done")
             hint = hints.get(k, inspect.Parameter.empty)
             if not type_ok(v, hint):
                 want = getattr(hint, "__name__", None) or str(hint)
-                raise BackendError(f"{where} ({name}): {k} должен быть {want}, а не {type(v).__name__} {v!r}: "
-                                   "ничего не выполнено")
+                raise BackendError(f"{where} ({name}): {k} must be {want}, not {type(v).__name__} {v!r}: "
+                                   "nothing was done")
         missing = [k for k, p in params.items() if p.default is inspect.Parameter.empty and k not in args]
         if missing:
-            raise BackendError(f"{where} ({name}): не хватает {', '.join(missing)}: ничего не выполнено")
+            raise BackendError(f"{where} ({name}): missing {', '.join(missing)}: nothing was done")
         if name == "key" and not 1 <= args.get("repeat", 1) <= MAX_REPEAT:
-            raise BackendError(f"{where} (key): repeat от 1 до {MAX_REPEAT}: ничего не выполнено")
+            raise BackendError(f"{where} (key): repeat must be 1 to {MAX_REPEAT}: nothing was done")
 
 
 @tool(ACT)
@@ -1156,20 +1156,20 @@ def batch(actions: list[dict], look: bool = True):
             a = dict(a)
             name = a.pop("tool", None)
             if cancelled():
-                log.append(f"{n}. отменено клиентом, остальные шаги не выполнены")
+                log.append(f"{n}. cancelled by the client, the remaining steps were not run")
                 break
             try:
                 if name == "wait":
                     nap(float(a.get("seconds", 1)))
-                    log.append(f"{n}. wait {a.get('seconds', 1)} с")
+                    log.append(f"{n}. wait {a.get('seconds', 1)} s")
                     continue
                 fn = BATCHABLE.get(name)
                 if fn is None:
-                    raise BackendError(f"нельзя в batch: {name}")
+                    raise BackendError(f"not allowed in batch: {name}")
                 a.pop("look", None)
                 log.append(f"{n}. {fn(**a)}")
             except Exception as e:
-                log.append(f"{n}. ОШИБКА в {name}: {e}. Остальные шаги пропущены.")
+                log.append(f"{n}. ERROR in {name}: {e}. The remaining steps were skipped.")
                 break
     finally:
         # every action step already cleared _state["tree"], so the numbers expire here
@@ -1187,7 +1187,7 @@ def wait(seconds: float = 1.0) -> str:
     if the human takes over the mouse or keyboard meanwhile."""
     check_wait(seconds, MAX_WAIT)
     nap(seconds)
-    return f"подождал {seconds} с"
+    return f"waited {seconds} s"
 
 
 GUARD_POLL = 0.3  # how often a wait checks for the human
@@ -1212,7 +1212,7 @@ def nap(seconds: float) -> None:
 def check_wait(seconds, cap: float, where: str = "") -> None:
     """A wait longer than `cap` is an error, never silently shortened."""
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= cap:
-        raise BackendError(f"{where}wait: seconds от 0 до {cap:g}, не {seconds!r}: ничего не выполнено")
+        raise BackendError(f"{where}wait: seconds must be 0 to {cap:g}, not {seconds!r}: nothing was done")
 
 
 @tool(ACT)
@@ -1224,11 +1224,11 @@ def resume() -> str:
     except Exception:
         idle = None
     if idle is not None and idle < RESUME_IDLE_MS:
-        raise BackendError(f"человек ещё активен (ввод {idle / 1000:.1f} с назад): подожди, пока он отпустит "
-                           "мышь и клавиатуру, и повтори resume")
+        raise BackendError(f"the human is still active (input {idle / 1000:.1f} s ago): wait until they let go of "
+                           "the mouse and keyboard, then call resume again")
     _state["paused"] = False
     _state["t_act"] = time.monotonic()  # input before this moment is the human's handover
-    return "продолжаю"
+    return "resumed"
 
 
 @tool(READ)
@@ -1239,26 +1239,26 @@ def doctor() -> str:
     be = None
     try:
         be = backend()
-        rows.append(("платформа", True, be.name))
+        rows.append(("platform", True, be.name))
         rows += be.doctor()
     except Exception as e:
-        rows.append(("бэкенд", False, str(e)))
-    # Never decide this by row names: they are localized ("скриншот" slipped past a "снимок" check
+        rows.append(("backend", False, str(e)))
+    # Never decide this by row names: they change (a "screenshot" row once slipped past a check for another name
     # and the probe below then hit the GNOME portal, hanging install for a minute).
     if be is not None and not getattr(be, "doctor_covers_screenshot", False):
         try:
             v = pick_view(None)
             root = be.monitors()[0]
             img = grab(root["left"], root["top"], 32, 32)
-            rows.append(("снимок экрана", img.width > 0,
-                         f'{len(be.monitors()) - 1} монитор(а), {v["w"]}x{v["h"]}, пробный снимок {img.width}x{img.height}'))
+            rows.append(("screenshot", img.width > 0,
+                         f'{len(be.monitors()) - 1} monitor(s), {v["w"]}x{v["h"]}, test capture {img.width}x{img.height}'))
         except Exception as e:
-            rows.append(("снимок экрана", False, str(e) or type(e).__name__))
+            rows.append(("screenshot", False, str(e) or type(e).__name__))
     # The backend says whether its own rows already cover takeover detection; row texts and
     # backend names are never parsed for that (they are localized and change).
     takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
-        rows.append(("пауза при вмешательстве", False, "бэкенд не видит ни простоя, ни реального курсора"))
+        rows.append(("pause on takeover", False, "the backend sees neither idle time nor the real cursor"))
     rows += ocr_rows()
     return "\n".join(f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows)
 
@@ -1279,9 +1279,9 @@ def ocr_rows() -> list[tuple[str, bool | None, str]]:
     """Doctor rows for OCR: the package and the model files, separately. Models are only looked
     for on disk, never loaded: rapidocr downloads a missing one on first use."""
     if not OCR.available():
-        return [("OCR пакет", False, 'не установлен: pip install "desktop-control[ocr]"')]
+        return [("OCR package", False, 'not installed: pip install "desktop-control[ocr]"')]
     lang = os.environ.get("DESKTOP_OCR_LANG", "ESLAV").lower()
-    rows: list[tuple[str, bool | None, str]] = [("OCR пакет", True, "rapidocr и onnxruntime установлены")]
+    rows: list[tuple[str, bool | None, str]] = [("OCR package", True, "rapidocr and onnxruntime are installed")]
     d = ocr_models_dir()
     rec = sorted(d.glob(f"{lang}_*rec*.onnx")) if d and d.is_dir() else []
     det = sorted(d.glob("*det*.onnx")) if d and d.is_dir() else []
@@ -1289,11 +1289,11 @@ def ocr_rows() -> list[tuple[str, bool | None, str]]:
     if ver:  # the detector of the same PP-OCR generation as the recognizer
         det = [f for f in det if ver.group(0) in f.name]
     if rec and det:
-        rows.append(("OCR модель", True, f"{rec[0].name}, {det[0].name}"))
+        rows.append(("OCR model", True, f"{rec[0].name}, {det[0].name}"))
     else:
-        missing = [n for n, have in ((f"распознавание {lang}", rec), ("поиск текста (det)", det)) if not have]
-        rows.append(("OCR модель", None, f"не скачана ({', '.join(missing)}) в {d}: скачается при первом "
-                     "find_text, нужен интернет"))
+        missing = [n for n, have in ((f"recognition {lang}", rec), ("text detection (det)", det)) if not have]
+        rows.append(("OCR model", None, f"not downloaded ({', '.join(missing)}) in {d}: downloads on the first "
+                     "find_text, needs internet"))
     return rows
 
 

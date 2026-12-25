@@ -348,7 +348,7 @@ def focus(node, wait=0.3):
     try:
         node.queryComponent().grabFocus()
     except Exception as e:
-        return {"ok": False, "error": f"элемент не умеет принимать фокус через AT-SPI: {e}"}
+        return {"ok": False, "error": f"the element cannot take focus through AT-SPI: {e}"}
     end = time.monotonic() + wait
     while True:
         try:
@@ -357,11 +357,11 @@ def focus(node, wait=0.3):
         except Exception:
             pass
         if time.monotonic() >= end:
-            return {"ok": False, "error": "фокус не подтвердился: элемент не стал focused"}
+            return {"ok": False, "error": "focus not confirmed: the element did not become focused"}
         time.sleep(0.03)
 
 
-ARGV_TEXT = "текст в argv отклонён (виден в ps): передай его JSON-ом на stdin {\"text\": ...}"
+ARGV_TEXT = "text in argv rejected (visible in ps): pass it as JSON on stdin {\"text\": ...}"
 
 
 def request(mode):
@@ -385,7 +385,7 @@ def request(mode):
         if isinstance(got, dict):
             req = {**got, **req} if req else got
     if mode == "set" and not isinstance(req.get("text"), str):
-        return {"error": "нет текста: передай его JSON-ом на stdin {\"text\": ...}"}
+        return {"error": "no text: pass it as JSON on stdin {\"text\": ...}"}
     return req
 
 
@@ -393,7 +393,7 @@ def main():
     mode, pid, title = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     w = frame(pid, title)
     if w is None:
-        print(json.dumps({"error": "окно не найдено в AT-SPI"}))
+        print(json.dumps({"error": "window not found in AT-SPI"}))
         return
     CTX["gtk4"] = toolkit_is_gtk4(w)
     window_only = os.environ.get("ATSPI_COORDS") == "window"
@@ -452,7 +452,7 @@ def main():
             got = t.getText(0, t.characterCount)
             print(json.dumps({"ok": bool(ok), "value": got, "match": got == want}, ensure_ascii=False))
         except Exception as e:
-            print(json.dumps({"error": f"поле не поддерживает ввод через AT-SPI: {e}"}, ensure_ascii=False))
+            print(json.dumps({"error": f"the field does not accept input through AT-SPI: {e}"}, ensure_ascii=False))
         return
     out = {"ok": False, **tag}
     if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses

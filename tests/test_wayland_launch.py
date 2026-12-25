@@ -30,7 +30,7 @@ def test_desktop_entry_spawns_get_a11y_env(monkeypatch, tmp_path, has_gtk_launch
     (cmd, env), = spawned
     assert cmd == expected
     assert env is not None and {k: env[k] for k in A11Y} == A11Y and env["KEEP_ME"] == "yes"
-    assert "перезапусти" in note  # an already-running browser ignores the new environment
+    assert "restart" in note  # an already-running browser ignores the new environment
 
 
 def test_path_program_and_chromium_flag_get_a11y_env(monkeypatch):

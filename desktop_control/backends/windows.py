@@ -102,7 +102,7 @@ ROLE_OF = {50000: "push button", 50031: "push button", 50004: "entry", 50005: "l
 CT_EDIT, CT_DOCUMENT = 50004, 50030
 TEXT_ROLES = {"entry", "password text", "text"}
 MODIFIER_VKS = {0x10, 0x11, 0x12, 0x5B}
-PASSWORD_MSG = "это поле пароля: его заполняет человек"  # a11y_act; a11y_set_text uses the contract's "password"
+PASSWORD_MSG = "password field: the human must fill it"  # a11y_act; a11y_set_text uses the contract's "password"
 LIMIT, BUDGET, SEARCH_BUDGET, TEXT_LIMIT = 80, 4000, 20000, 6000
 
 
@@ -174,15 +174,15 @@ def resolve_vk(name: str, scan, shortcut: bool = False) -> tuple[int, bool]:
         return VK[name], False
     ch = PUNCT_CHAR.get(name, name)
     if len(ch) != 1:
-        raise BackendError(f"неизвестная клавиша «{name}»")
+        raise BackendError(f'unknown key "{name}"')
     if ch.isascii() and ch.isalnum():
         return ord(ch.upper()), False
     if shortcut and ch in US_PUNCT_VK:
         return US_PUNCT_VK[ch]
     r = scan(ch)
     if r is None or r == -1 or (r & 0xFF) == 0xFF:
-        raise BackendError(f"символа «{ch}» (клавиша «{name}») нет в текущей раскладке клавиатуры: "
-                           "переключи раскладку на английскую для этого сочетания или введи текст через type_text")
+        raise BackendError(f'the character "{ch}" (key "{name}") is not in the current keyboard layout: '
+                           "switch the layout to English for this shortcut or type the text with type_text")
     return r & 0xFF, bool(r & 0x100)
 
 
@@ -278,7 +278,7 @@ class _Api:
 class WindowsBackend(Backend):
     name = "windows"
     doctor_covers_screenshot = True  # doctor() grabs 32x32 through mss
-    doctor_covers_takeover = True  # doctor() reports "детектор человека" (GetLastInputInfo)
+    doctor_covers_takeover = True  # doctor() reports "human detector" (GetLastInputInfo)
     cursor_is_real = True  # GetCursorPos
     active_is_known = True  # GetForegroundWindow
 
@@ -324,7 +324,7 @@ class WindowsBackend(Backend):
     def cursor(self) -> tuple[int, int]:
         p = POINT()
         if not self.api.GetCursorPos(ctypes.byref(p)):
-            raise BackendError("GetCursorPos не сработал (защищённый рабочий стол, UAC?)")
+            raise BackendError("GetCursorPos failed (secure desktop, UAC?)")
         return p.x, p.y
 
     # ================= input =================
@@ -335,8 +335,8 @@ class WindowsBackend(Backend):
         arr = (INPUT * len(events))(*events)
         sent = self.api.SendInput(len(events), arr, ctypes.sizeof(INPUT))
         if sent != len(events):
-            raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка "
-                               f"{ctypes.get_last_error()}): окно запущено от администратора или открыт UAC/экран блокировки")
+            raise BackendError(f"SendInput sent {sent} of {len(events)} events (error "
+                               f"{ctypes.get_last_error()}): the window runs as administrator, or UAC or the lock screen is open")
         return sent
 
     @staticmethod
@@ -359,12 +359,12 @@ class WindowsBackend(Backend):
 
     def button(self, button: str, down: bool) -> None:
         if button not in BUTTON_FLAGS:
-            raise BackendError("button: left, right или middle")
+            raise BackendError("button: left, right or middle")
         self._send([self._mouse(BUTTON_FLAGS[button][0 if down else 1])])
 
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1, modifiers: list[str] | None = None) -> None:
         if button not in BUTTON_FLAGS:
-            raise BackendError("button: left, right или middle")
+            raise BackendError("button: left, right or middle")
         vks = [self._vk(m)[0] for m in (modifiers or [])]
         pressed = []
         try:
@@ -388,7 +388,7 @@ class WindowsBackend(Backend):
         spec = {"up": (MOUSEEVENTF_WHEEL, 1), "down": (MOUSEEVENTF_WHEEL, -1),
                 "right": (MOUSEEVENTF_HWHEEL, 1), "left": (MOUSEEVENTF_HWHEEL, -1)}.get(direction)
         if spec is None:
-            raise BackendError("direction: up, down, left или right")
+            raise BackendError("direction: up, down, left or right")
         self.move(x, y)
         for _ in range(max(1, min(int(amount), 30))):
             self._send([self._mouse(spec[0], data=spec[1] * WHEEL_DELTA)])
@@ -407,7 +407,7 @@ class WindowsBackend(Backend):
             parts = combo.split("+")
             mods = [VK[m] for m in parts[:-1] if m in MODIFIERS]
             if len(mods) != len(parts) - 1:
-                raise BackendError(f"в «{combo}» модификатор должен быть ctrl/alt/shift/super")
+                raise BackendError(f'in "{combo}" the modifiers must be ctrl/alt/shift/super')
             vk, shift = self._vk(parts[-1], shortcut=bool({VK["ctrl"], VK["alt"]} & set(mods)))
             if shift and VK["shift"] not in mods:
                 mods.append(VK["shift"])
@@ -442,8 +442,8 @@ class WindowsBackend(Backend):
                     self._send([self._key(vk, True)])
                 except BackendError:
                     pass
-            raise BackendError(f"SendInput отправил {sent} из {len(events)} событий (ошибка {err}): "
-                               "окно запущено от администратора или открыт UAC/экран блокировки")
+            raise BackendError(f"SendInput sent {sent} of {len(events)} events (error {err}): "
+                               "the window runs as administrator, or UAC or the lock screen is open")
 
     def _foreground_exe(self) -> str:
         pid = DWORD(0)
@@ -533,9 +533,9 @@ class WindowsBackend(Backend):
         try:
             hwnd = int(window["id"], 0)
         except (KeyError, TypeError, ValueError):
-            raise BackendError("у окна нет корректного id")
+            raise BackendError("the window has no valid id")
         if not self.api.IsWindow(hwnd):
-            raise BackendError(f"окно {hwnd} уже закрыто")
+            raise BackendError(f"window {hwnd} is already closed")
         return hwnd
 
     def focus(self, window: dict) -> None:
@@ -559,7 +559,7 @@ class WindowsBackend(Backend):
             if a.GetForegroundWindow() == hwnd:
                 return
             time.sleep(0.03)
-        raise BackendError("Windows не дал перевести окно на передний план (блокировка фокуса); кликни по нему")
+        raise BackendError("Windows refused to bring the window to the front (focus lock); click it")
 
     @staticmethod
     def _find_app(name: str) -> tuple[str, str] | None:
@@ -584,26 +584,26 @@ class WindowsBackend(Backend):
                     stem = f[:-4].casefold()
                     if f.lower().endswith(".lnk") and q in stem and "uninstall" not in stem:
                         hits.append((stem != q, len(stem), os.path.join(dirpath, f)))
-        return (min(hits)[2], "ярлык меню Пуск") if hits else None
+        return (min(hits)[2], "Start menu shortcut") if hits else None
 
     def launch(self, app: str, accessibility: bool = True) -> str:
         app = app.strip()
         target = os.path.expandvars(os.path.expanduser(app))
         if "://" in app or app.lower().startswith("mailto:") or (os.path.exists(target) and not target.lower().endswith(".exe")):
             os.startfile(target)
-            return f"открыто {app}"
+            return f"opened {app}"
         found, args = self._find_app(target), []
         if not found and " " in app:  # "chrome --incognito", '"C:\\x y\\a.exe" arg'
             parts = [p.strip('"') for p in shlex.split(app, posix=False)]
             found, args = self._find_app(os.path.expandvars(parts[0])), parts[1:]
         if not found:
-            raise BackendError(f"приложение «{app}» не найдено ни в App Paths, ни в PATH, ни в меню Пуск")
+            raise BackendError(f'app "{app}" not found in App Paths, PATH or the Start menu')
         path, how = found
         if path.lower().endswith(CMD_SCRIPT_EXT):
             bad = [a for a in args if CMD_METACHARS & set(a)]
             if bad:
-                raise BackendError(f"{os.path.basename(path)} запускается через cmd.exe, а аргумент «{bad[0]}» содержит "
-                                   "& | < > ^ или %: cmd выполнил бы его как команду. Убери эти символы из аргументов")
+                raise BackendError(f'{os.path.basename(path)} runs through cmd.exe, and the argument "{bad[0]}" contains '
+                                   "& | < > ^ or %: cmd would run it as a command. Remove these characters from the arguments")
         if accessibility and is_web_app(path):
             args.append("--force-renderer-accessibility")
         if path.lower().endswith(".lnk"):  # ShellExecute resolves the shortcut; no cmd.exe involved
@@ -612,8 +612,8 @@ class WindowsBackend(Backend):
             subprocess.Popen([path, *args], close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, cwd=os.path.dirname(path) or None,
                              creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        note = " (если программа уже была открыта, флаг доступности не применится)" if "--force-renderer-accessibility" in args else ""
-        return f"запущено {os.path.basename(path)} ({how}){note}"
+        note = " (if the program was already open, the accessibility flag will not apply)" if "--force-renderer-accessibility" in args else ""
+        return f"launched {os.path.basename(path)} ({how}){note}"
 
     # ================= accessibility (UI Automation) =================
 
@@ -644,9 +644,9 @@ class WindowsBackend(Backend):
         except concurrent.futures.TimeoutError:
             self._pool.shutdown(wait=False)
             self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="uia")
-            raise BackendError(f"UI Automation не ответил за {timeout:.0f} с (приложение зависло или открыт модальный диалог)")
+            raise BackendError(f"UI Automation did not respond within {timeout:.0f} s (the app hangs or a modal dialog is open)")
         except ImportError:
-            raise BackendError("нет comtypes: pip install comtypes")
+            raise BackendError("comtypes is not installed: pip install comtypes")
         except BackendError:
             raise
         except Exception as e:
@@ -843,12 +843,12 @@ class WindowsBackend(Backend):
                 return {"error": "password"}
             p = self._pattern(UIA, el, PAT_VALUE, UIA.IUIAutomationValuePattern)
             if p is None:
-                return {"error": "поле не поддерживает ввод через UI Automation (нет ValuePattern)"}
+                return {"error": "the field does not accept input through UI Automation (no ValuePattern)"}
             try:
                 p.SetValue(text)
                 got = p.CurrentValue or ""
             except Exception as e:
-                return {"error": f"UI Automation не смог записать текст: {e}"}
+                return {"error": f"UI Automation could not write the text: {e}"}
             return {"ok": True, "value": got, "match": got == text}
         return self._run_uia(work, timeout=20)
 
@@ -862,7 +862,7 @@ class WindowsBackend(Backend):
             try:
                 el.SetFocus()
             except Exception as e:
-                return {"ok": False, "error": f"UI Automation не смог поставить фокус: {e}"}
+                return {"ok": False, "error": f"UI Automation could not set focus: {e}"}
             for _ in range(10):
                 try:
                     if el.CurrentHasKeyboardFocus:
@@ -870,7 +870,7 @@ class WindowsBackend(Backend):
                 except Exception:
                     pass
                 time.sleep(0.03)
-            return {"ok": False, "error": "фокус не подтвердился: элемент не сообщает HasKeyboardFocus после SetFocus"}
+            return {"ok": False, "error": "focus not confirmed: the element does not report HasKeyboardFocus after SetFocus"}
         return self._run_uia(work, timeout=20)
 
     def a11y_text(self, window: dict) -> str:
@@ -922,38 +922,38 @@ class WindowsBackend(Backend):
             u.GetThreadDpiAwarenessContext.restype = HANDLE
             u.GetAwarenessFromDpiAwarenessContext.restype, u.GetAwarenessFromDpiAwarenessContext.argtypes = ctypes.c_int, [HANDLE]
             aw = u.GetAwarenessFromDpiAwarenessContext(u.GetThreadDpiAwarenessContext())
-            rows.append(("DPI awareness", aw == 2, {0: "unaware: координаты будут искажены при масштабе ≠100%",
-                                                     1: "system aware: на мониторах с другим масштабом координаты съедут",
+            rows.append(("DPI awareness", aw == 2, {0: "unaware: coordinates will be distorted at a scale other than 100%",
+                                                     1: "system aware: coordinates will drift on monitors with a different scale",
                                                      2: f"per-monitor ({self.dpi_note})"}.get(aw, str(aw))))
         except (OSError, AttributeError) as e:
-            rows.append(("DPI awareness", None, f"не проверено: {e}"))
+            rows.append(("DPI awareness", None, f"not checked: {e}"))
         try:
             ms = self.monitors()
             img = self.grab(ms[0]["left"], ms[0]["top"], 32, 32)  # a real grab, not just the monitor list
             if img.size != (32, 32):
-                raise BackendError(f"снимок вернул {img.size[0]}x{img.size[1]} вместо 32x32")
-            rows.append(("mss / снимок экрана", True, f"{len(ms) - 1} монитор(а), рабочий стол {ms[0]['width']}x{ms[0]['height']}"))
+                raise BackendError(f"the capture returned {img.size[0]}x{img.size[1]} instead of 32x32")
+            rows.append(("mss / screenshot", True, f"{len(ms) - 1} monitor(s), desktop {ms[0]['width']}x{ms[0]['height']}"))
         except Exception as e:
-            rows.append(("mss / снимок экрана", False, f"{e} (pip install mss)"))
+            rows.append(("mss / screenshot", False, f"{e} (pip install mss)"))
         try:
             hkl = self.api.GetKeyboardLayout(self.api.GetWindowThreadProcessId(self.api.GetForegroundWindow(), None))
             lang = (hkl or 0) & 0xFFFF
             us = lang == 0x0409
-            rows.append(("раскладка", True, "английская (US)" if us else
-                         f"LANGID 0x{lang:04x}: сочетания с ctrl/alt жмут клавиши по US-раскладке; одиночный знак "
-                         "препинания в key() идёт по текущей раскладке (если его там нет, будет ошибка)"))
+            rows.append(("keyboard layout", True, "English (US)" if us else
+                         f"LANGID 0x{lang:04x}: ctrl/alt shortcuts press keys by the US layout; a single punctuation "
+                         "mark in key() follows the current layout (an error if it is not there)"))
         except Exception as e:
-            rows.append(("раскладка", None, f"не определена: {e}"))
+            rows.append(("keyboard layout", None, f"not detected: {e}"))
         try:
             self._run_uia(lambda: self._uia() and True, timeout=20)
-            rows.append(("UI Automation (comtypes)", True, "работает"))
+            rows.append(("UI Automation (comtypes)", True, "works"))
         except BackendError as e:
             rows.append(("UI Automation (comtypes)", False, str(e)))
         try:
             admin = bool(ctypes.WinDLL("shell32").IsUserAnAdmin())
         except (OSError, AttributeError):
             admin = False
-        rows.append(("права", True, "администратор" if admin else
-                     "обычный пользователь: окна, запущенные от администратора, управлению недоступны (UIPI)"))
-        rows.append(("детектор человека", self.idle_ms() is not None, "GetLastInputInfo"))
+        rows.append(("privileges", True, "administrator" if admin else
+                     "regular user: windows that run as administrator cannot be controlled (UIPI)"))
+        rows.append(("human detector", self.idle_ms() is not None, "GetLastInputInfo"))
         return rows

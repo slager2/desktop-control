@@ -46,7 +46,7 @@ def test_wtype_in_terminal_sends_line_then_return(monkeypatch):
 def test_wtype_in_terminal_refuses_multiline_before_typing(monkeypatch):
     b, runs = sway(monkeypatch)
     monkeypatch.setattr(b, "terminal_paste_combo", lambda: "ctrl+shift+v")
-    with pytest.raises(BackendError, match="перевод строки"):
+    with pytest.raises(BackendError, match="newline"):
         b.type_text("ls\nrm -rf x")
     assert runs == []
 

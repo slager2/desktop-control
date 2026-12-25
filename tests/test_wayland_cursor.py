@@ -76,7 +76,7 @@ def test_move_waits_for_the_pointer_to_arrive(monkeypatch):
 
 def test_click_never_happens_when_the_pointer_missed(monkeypatch):
     b, sent, clock = kde(monkeypatch, lambda: "X=0\nY=0\n")  # the ydotool symptom: stuck at 0,0
-    with pytest.raises(BackendError, match="курсор"):
+    with pytest.raises(BackendError, match="cursor did not reach"):
         b.click(960, 540)
     assert not any(ln.startswith("click") for ln in sent)
     assert 0.2 <= clock.t < 0.5  # gave it ~200 ms, not forever

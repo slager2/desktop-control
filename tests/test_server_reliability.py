@@ -16,17 +16,17 @@ def test_ui_set_text_enter_needs_confirmed_element_focus(fake):
     out = server.ui_set_text(1, "запрос", enter=True)
     assert calls(fake, "a11y_set_text") and calls(fake, "a11y_focus")
     assert not calls(fake, "keys")
-    assert "Enter НЕ нажат" in out and "+ Enter" not in out
+    assert "Enter was NOT pressed" in out and "+ Enter" not in out
 
 
 def test_ui_set_text_enter_focus_unsupported_skips_return(fake, monkeypatch):
     def unsupported(w, it):
-        raise server.BackendError("fake: фокус элемента не поддерживается")
+        raise server.BackendError("fake: focusing an element is not supported")
 
     monkeypatch.setattr(fake, "a11y_focus", unsupported)
     server.ui_find(role="entry")
     out = server.ui_set_text(1, "запрос", enter=True)
-    assert not calls(fake, "keys") and "Enter НЕ нажат" in out
+    assert not calls(fake, "keys") and "Enter was NOT pressed" in out
 
 
 def test_ui_set_text_enter_after_confirmed_focus(fake):
@@ -142,21 +142,21 @@ def test_focus_window_polls_until_active(fake, monkeypatch):
 
     monkeypatch.setattr(fake, "windows", windows)
     out = server.focus_window("Терминал")
-    assert "активировано" in out and polls["n"] >= 4
+    assert "activated" in out and polls["n"] >= 4
 
 
 def test_focus_window_unverifiable_says_so(fake):
     fake.focus_sticks = False
     fake.active_is_known = False
     out = server.focus_window("Терминал")
-    assert "активацию проверить нельзя" in out and calls(fake, "focus")
+    assert "activation cannot be verified" in out and calls(fake, "focus")
 
 
 def test_ensure_active_false_when_activation_cannot_be_verified(fake):
     fake.active_is_known = False
     assert not server.ensure_active(fake.windows()[0])  # even "active": the flag may be stale
     server.ui_find("Сохранить")
-    with pytest.raises(server.BackendError, match="подтвердить"):
+    with pytest.raises(server.BackendError, match="could not confirm"):
         server.ui_click(1, button="right")
     assert not calls(fake, "click")
 
@@ -245,7 +245,7 @@ def test_explicit_monitor_overrides_remembered_one(fake):
 def test_launch_expires_element_numbers(fake):
     server.ui_find("Сохранить")
     server.launch("gedit")
-    with pytest.raises(server.BackendError, match="устарели"):
+    with pytest.raises(server.BackendError, match="stale: numbers are out of date"):
         server.ui_click(1)
     assert not calls(fake, "a11y_act")
 
@@ -260,41 +260,41 @@ def test_screenshot_without_real_cursor_draws_no_crosshair(fake):
     from test_server_fake import images
     fake.cursor_is_real = False
     out = server.screenshot()
-    assert "позиция курсора неизвестна" in text_of(out)
+    assert "cursor position unknown" in text_of(out)
     assert reddish(images(out)[0]) == 0
 
 
 def test_screenshot_with_real_cursor_draws_crosshair(fake):
     from test_server_fake import images
     out = server.screenshot()
-    assert "позиция курсора неизвестна" not in text_of(out)
+    assert "cursor position unknown" not in text_of(out)
     assert reddish(images(out)[0]) > 10
 
 
 # ---------- 4.1 doctor: works / not verified / broken ----------
 
 def test_doctor_renders_three_states(fake, monkeypatch):
-    monkeypatch.setattr(fake, "doctor", lambda: [("ввод", True, "ydotool"), ("клики", None, "не проверено вживую"),
-                                                 ("буфер", False, "нет wl-copy")])
+    monkeypatch.setattr(fake, "doctor", lambda: [("input", True, "ydotool"), ("clicks", None, "not tested live"),
+                                                 ("clipboard", False, "no wl-copy")])
     out = server.doctor()
-    assert "✓ ввод: ydotool" in out
-    assert "? клики: не проверено вживую" in out
-    assert "✗ буфер: нет wl-copy" in out
+    assert "✓ input: ydotool" in out
+    assert "? clicks: not tested live" in out
+    assert "✗ clipboard: no wl-copy" in out
 
 
 def test_doctor_takeover_row_decided_by_flag_not_text(fake, monkeypatch):
     fake.cursor_is_real = False  # guard is blind
-    monkeypatch.setattr(fake, "doctor", lambda: [("ввод", True, "вмешательство тут ни при чём")])
-    assert "✗ пауза при вмешательстве" in server.doctor()
+    monkeypatch.setattr(fake, "doctor", lambda: [("input", True, "takeover is irrelevant here")])
+    assert "✗ pause on takeover" in server.doctor()
     fake.doctor_covers_takeover = True
-    assert "пауза при вмешательстве" not in server.doctor()
+    assert "pause on takeover" not in server.doctor()
 
 
 def test_doctor_takeover_row_not_decided_by_backend_name(fake, monkeypatch):
     fake.name = "wayland"
     fake.cursor_is_real = False
     monkeypatch.setattr(fake, "doctor", lambda: [])
-    assert "✗ пауза при вмешательстве" in server.doctor()
+    assert "✗ pause on takeover" in server.doctor()
 
 
 def ocr_dir(tmp_path, *names):
@@ -309,7 +309,7 @@ def test_doctor_ocr_package_and_model_reported_separately(fake, monkeypatch, tmp
     d = ocr_dir(tmp_path, "ch_PP-OCRv5_det_mobile.onnx", "eslav_PP-OCRv5_rec_mobile.onnx")
     monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
     out = server.doctor()
-    assert "✓ OCR пакет" in out and "✓ OCR модель" in out
+    assert "✓ OCR package" in out and "✓ OCR model" in out
 
 
 def test_doctor_ocr_model_not_downloaded(fake, monkeypatch, tmp_path):
@@ -318,8 +318,8 @@ def test_doctor_ocr_model_not_downloaded(fake, monkeypatch, tmp_path):
     d = ocr_dir(tmp_path, "ch_PP-OCRv5_det_mobile.onnx", "cyrillic_PP-OCRv5_rec_mobile.onnx")  # no ESLAV rec
     monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
     out = server.doctor()
-    assert "✓ OCR пакет" in out
-    line = next(ln for ln in out.splitlines() if "OCR модель" in ln)
+    assert "✓ OCR package" in out
+    line = next(ln for ln in out.splitlines() if "OCR model" in ln)
     assert not line.startswith("✓") and "eslav" in line.lower()
 
 
@@ -328,14 +328,14 @@ def test_doctor_ocr_det_model_missing(fake, monkeypatch, tmp_path):
     monkeypatch.delenv("DESKTOP_OCR_LANG", raising=False)
     d = ocr_dir(tmp_path, "eslav_PP-OCRv5_rec_mobile.onnx")
     monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
-    line = next(ln for ln in server.doctor().splitlines() if "OCR модель" in ln)
+    line = next(ln for ln in server.doctor().splitlines() if "OCR model" in ln)
     assert not line.startswith("✓") and "det" in line
 
 
 def test_doctor_ocr_not_installed(fake, monkeypatch):
     monkeypatch.setattr(server.OCR, "available", lambda: False)
     out = server.doctor()
-    assert "✗ OCR пакет" in out and "OCR модель" not in out
+    assert "✗ OCR package" in out and "OCR model" not in out
 
 
 def test_ocr_models_dir_does_not_import_rapidocr(monkeypatch):
@@ -351,7 +351,7 @@ def test_doctor_ocr_det_of_another_generation_does_not_count(fake, monkeypatch, 
     monkeypatch.delenv("DESKTOP_OCR_LANG", raising=False)
     d = ocr_dir(tmp_path, "eslav_PP-OCRv5_rec_mobile.onnx", "PP-OCRv6_det_small.onnx")
     monkeypatch.setattr(server, "ocr_models_dir", lambda: d)
-    line = next(ln for ln in server.doctor().splitlines() if "OCR модель" in ln)
+    line = next(ln for ln in server.doctor().splitlines() if "OCR model" in ln)
     assert not line.startswith("✓")
 
 
@@ -416,12 +416,12 @@ def test_batch_accepts_well_typed_steps(fake):
     out = server.batch([{"tool": "type_text", "text": "x", "enter": False, "look": True},
                         {"tool": "wait", "seconds": 0}, {"tool": "wait", "seconds": 0.01},
                         {"tool": "click", "x": 1, "y": 2, "modifiers": "ctrl"}], look=False)
-    assert "ОШИБКА" not in out and calls(fake, "type_text") and calls(fake, "click")
+    assert "ERROR" not in out and calls(fake, "type_text") and calls(fake, "click")
 
 
 def test_launch_failure_is_not_reported_as_started(fake):
-    fake.launch_error = "приложение «nope» не найдено"
-    with pytest.raises(server.BackendError, match="не найдено"):
+    fake.launch_error = 'app "nope" not found'
+    with pytest.raises(server.BackendError, match="not found"):
         server.launch("nope")
 
 
@@ -433,7 +433,7 @@ def test_guard_window_counts_from_last_call_of_any_tool(fake):
     # last click 25 s ago (past WATCH_SECONDS), but a screenshot 10 s ago: still mid-task
     server._state.update(t_act=time.monotonic() - 25, t_call=time.monotonic() - 10)
     fake.idle = 1000  # the human touched the machine 1 s ago
-    with pytest.raises(server.BackendError, match="пауз"):
+    with pytest.raises(server.BackendError, match="Paused"):
         server.click(10, 10)
     assert len(calls(fake, "click")) == 1
 
@@ -444,7 +444,7 @@ def test_read_only_tool_keeps_the_task_going(fake):
     server._state.update(t_act=time.monotonic() - 25, t_call=time.monotonic() - 15)
     server.cursor_position()  # any tool call, even a read
     fake.idle = 1000
-    with pytest.raises(server.BackendError, match="пауз"):
+    with pytest.raises(server.BackendError, match="Paused"):
         server.click(10, 10)
 
 
@@ -468,20 +468,20 @@ def test_wait_stops_when_the_human_takes_over(fake, monkeypatch):
         return 10_000 if polls["n"] < 3 else 0  # the human moves the mouse mid-wait
 
     monkeypatch.setattr(fake, "idle_ms", idle)
-    with pytest.raises(server.BackendError, match="пауз"):
+    with pytest.raises(server.BackendError, match="Paused"):
         server.wait(5)
     assert polls["n"] >= 3 and server._state["paused"]
 
 
 def test_wait_without_human_input_completes(fake):
     fake.idle = None
-    assert "подождал" in server.wait(1)
+    assert "waited" in server.wait(1)
 
 
 def test_resume_refuses_while_human_is_active(fake):
     server._state["paused"] = True
     fake.idle = 1200
-    with pytest.raises(server.BackendError, match="активен"):
+    with pytest.raises(server.BackendError, match="still active"):
         server.resume()
     assert server._state["paused"]
 

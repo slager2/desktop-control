@@ -58,9 +58,9 @@ def run(*cmd: str, stdin: bytes | None = None, timeout: float = 15, check: bool 
     try:
         p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise BackendError(f"{cmd[0]} не ответил за {timeout:g} с")
+        raise BackendError(f"{cmd[0]} did not respond within {timeout:g} s")
     except FileNotFoundError:
-        raise BackendError(f"нет программы {cmd[0]}, запусти doctor")
+        raise BackendError(f"{cmd[0]} is not installed, run doctor")
     out, err = p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
     if check and p.returncode != 0:
         raise BackendError(f"{cmd[0]}: {(err or out).strip()[:300]}")
@@ -72,12 +72,12 @@ def xdo(*args: str) -> None:
     try:
         p = subprocess.run(("xdotool",) + args, capture_output=True, timeout=15)
     except subprocess.TimeoutExpired:
-        raise BackendError("xdotool не ответил")
+        raise BackendError("xdotool did not respond")
     except FileNotFoundError:
-        raise BackendError("нет xdotool: sudo apt install xdotool")
+        raise BackendError("xdotool is not installed: sudo apt install xdotool")
     err = p.stderr.decode(errors="replace")
     if p.returncode != 0 or "No such key" in err or "Invalid" in err:
-        raise BackendError(f"xdotool: {err.strip()[:300] or 'ошибка'}")
+        raise BackendError(f"xdotool: {err.strip()[:300] or 'error'}")
 
 
 def _keysym_checker():
@@ -99,7 +99,7 @@ def check_key(k: str) -> None:
     if len(k) == 1 or k in NAMED or k in PUNCT_NAMES:
         return
     if _is_keysym is not None and not _is_keysym(k):
-        raise BackendError(f"неизвестная клавиша «{k}»")
+        raise BackendError(f'unknown key "{k}"')
 
 
 # One line of `xwininfo -root -tree`: id, name, "WxH+x+y  +absx+absy" at the end.
@@ -199,9 +199,9 @@ def chromium_running(program: str, procs: list[tuple[str, str]]) -> bool:
                for comm, a0 in procs)
 
 
-RESTART_NOTE = (". Браузер уже был запущен: новое окно открылось в старом процессе, и флаг доступности"
-                " веб-страниц не применился. Чтобы страницы были видны через дерево доступности,"
-                " перезапусти браузер полностью: закрой все его окна и запусти снова.")
+RESTART_NOTE = (". The browser was already running: the new window opened in the old process, and the web page"
+                " accessibility flag was not applied. To see pages through the accessibility tree,"
+                " restart the browser fully: close all its windows and launch it again.")
 
 
 _ATOMS = ("_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_CLASS", "_NET_WM_NAME", "WM_NAME")
@@ -277,7 +277,7 @@ class X11Backend(Backend):
     def click(self, x, y, button="left", clicks=1, modifiers=None) -> None:
         b = {"left": "1", "middle": "2", "right": "3"}.get(button)
         if b is None:
-            raise BackendError("button: left, right или middle")
+            raise BackendError("button: left, right or middle")
         pressed = []
         try:
             for m in modifiers or []:
@@ -296,7 +296,7 @@ class X11Backend(Backend):
     def scroll(self, x, y, direction, amount) -> None:
         b = {"up": "4", "down": "5", "left": "6", "right": "7"}.get(direction)
         if b is None:
-            raise BackendError("direction: up, down, left или right")
+            raise BackendError("direction: up, down, left or right")
         xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
 
     def keys(self, combos: list[str]) -> None:
@@ -304,7 +304,7 @@ class X11Backend(Backend):
             mods, k = split(c)
             for m in mods:
                 if m not in X_KEYS:
-                    raise BackendError(f"неизвестный модификатор {m}")
+                    raise BackendError(f"unknown modifier {m}")
             check_key(k)
         xdo("key", "--clearmodifiers", "--delay", "60", *combos)
 
@@ -395,7 +395,7 @@ class X11Backend(Backend):
                                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                               stderr=subprocess.DEVNULL)
             except FileNotFoundError:
-                raise BackendError("нет программы xprop: sudo apt install x11-utils")
+                raise BackendError("xprop is not installed: sudo apt install x11-utils")
         out = {}
         deadline = time.time() + 3
         for wid, p in procs.items():
@@ -416,9 +416,9 @@ class X11Backend(Backend):
         try:
             p = subprocess.run(["wmctrl", "-lpGx"], capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
         except FileNotFoundError:
-            raise BackendError("нет программы wmctrl: sudo apt install wmctrl")
+            raise BackendError("wmctrl is not installed: sudo apt install wmctrl")
         except subprocess.TimeoutExpired:
-            raise BackendError("оконный менеджер не отвечает (wmctrl): нет ответа за 5 с")
+            raise BackendError("the window manager is not responding (wmctrl): no reply within 5 s")
         err = p.stderr.decode(errors="replace").strip()
         if p.returncode != 0:
             if "Cannot get client list" in err:  # no EWMH window manager (yet): no managed windows
@@ -426,7 +426,7 @@ class X11Backend(Backend):
             if p.returncode < 0:  # wmctrl crashes (SIGSEGV) on some windows, e.g. Tk ones: ask X directly
                 rows = self._rows_via_xprop()
             else:
-                raise BackendError(f"оконный менеджер не отвечает (wmctrl): {err[:300] or p.returncode}")
+                raise BackendError(f"the window manager is not responding (wmctrl): {err[:300] or p.returncode}")
         else:
             # split("\n"), not splitlines(): a U+2028 in a title would start a fake row; a raw newline
             # in a title gives a continuation line, dropped since it does not start with a hex id.
@@ -505,7 +505,7 @@ class X11Backend(Backend):
     def launch(self, app: str, accessibility: bool = True) -> str:
         if "://" in app or app.startswith(("/", "~")):
             spawn("xdg-open", os.path.expanduser(app))
-            return f"открыто {app}"
+            return f"opened {app}"
         ids = desktop_entry.find_ids(app)
         a = app.lower()
         exact = [i for i in ids if i.lower() == a or i.lower().endswith("." + a)]
@@ -517,16 +517,16 @@ class X11Backend(Backend):
             if argv:
                 running = chromium_running(argv[0], _procs())
                 spawn(*argv, "--force-renderer-accessibility")
-                return f"запущено {target} с доступностью веб-страниц" + (RESTART_NOTE if running else "")
+                return f"launched {target} with web page accessibility" + (RESTART_NOTE if running else "")
             spawn("gtk-launch", target)
-            more = f" (ещё похожие: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
-            return f"запущено {target}.desktop{more}"
+            more = f" (other matches: {', '.join(ids[1:4])})" if len(ids) > 1 and not exact else ""
+            return f"launched {target}.desktop{more}"
         if shutil.which(app):
             extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
             running = bool(extra) and chromium_running(app, _procs())
             spawn(app, *extra)
-            return f"запущена программа {app}" + (RESTART_NOTE if running else "")
-        raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
+            return f"launched program {app}" + (RESTART_NOTE if running else "")
+        raise BackendError(f'app "{app}" not found among .desktop files or in PATH')
 
     # ---------------- accessibility ----------------
     def _atspi(self, w: dict, *args: str, req: dict | None = None) -> dict:
@@ -541,11 +541,11 @@ class X11Backend(Backend):
                                input=json.dumps(req or {}, ensure_ascii=False).encode(),
                                capture_output=True, timeout=30, env=env)
         except subprocess.TimeoutExpired:
-            raise BackendError("дерево доступности не ответило за 30 с")
+            raise BackendError("the accessibility tree did not respond within 30 s")
         try:
             return json.loads(p.stdout.decode())
         except json.JSONDecodeError:
-            raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'пустой ответ'}")
+            raise BackendError(f"AT-SPI: {p.stderr.decode(errors='replace').strip()[-300:] or 'empty reply'}")
 
     @staticmethod
     def _frame_extents(wid: str) -> tuple[int, int, int, int]:
@@ -607,16 +607,16 @@ class X11Backend(Backend):
                                 "--method", "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled"],
                                capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
         except FileNotFoundError:
-            return None, "нет gdbus: не проверено (sudo apt install libglib2.0-bin)"
+            return None, "gdbus is not installed: not checked (sudo apt install libglib2.0-bin)"
         except subprocess.TimeoutExpired:
-            return False, "шина доступности не ответила за 5 с"
+            return False, "the accessibility bus did not respond within 5 s"
         out = (getattr(p, "stdout", b"") or b"").decode(errors="replace")
         if p.returncode != 0:
-            return False, "нет шины доступности org.a11y.Bus: установи at-spi2-core и перезайди в сеанс"
+            return False, "no accessibility bus org.a11y.Bus: install at-spi2-core and log in again"
         if "true" in out:
-            return True, "включено"
-        return False, ("выключено: gsettings set org.gnome.desktop.interface toolkit-accessibility true, "
-                       "затем перезапусти приложения")
+            return True, "enabled"
+        return False, ("disabled: gsettings set org.gnome.desktop.interface toolkit-accessibility true, "
+                       "then restart the apps")
 
     def _probe_mouse(self) -> tuple[bool, str]:
         """Move the pointer 10 px and back, reading the position each time. Moves the real mouse."""
@@ -631,17 +631,17 @@ class X11Backend(Backend):
             finally:
                 self.move(x, y)
             if got == (tx, y):
-                return True, "указатель сдвинулся на 10 px и вернулся"
-            return False, f"указатель не сдвинулся: ждали {(tx, y)}, получили {got}"
+                return True, "the pointer moved 10 px and came back"
+            return False, f"the pointer did not move: expected {(tx, y)}, got {got}"
         except Exception as e:
-            return False, f"проверка мыши не удалась: {e}"
+            return False, f"mouse check failed: {e}"
 
     def doctor(self, probe_mouse: bool | None = None):
         """[(check, ok, detail)], ok True/False, or None when not verified. probe_mouse moves the real
         pointer (10 px and back); by default only when env DESKTOP_DOCTOR_PROBE=1."""
         if probe_mouse is None:
             probe_mouse = os.environ.get("DESKTOP_DOCTOR_PROBE") == "1"
-        rows = [("сеанс X11", bool(os.environ.get("DISPLAY")),
+        rows = [("X11 session", bool(os.environ.get("DISPLAY")),
                  f'DISPLAY={os.environ.get("DISPLAY")}, XDG_SESSION_TYPE={os.environ.get("XDG_SESSION_TYPE")}')]
         for tool, pkg in (("xdotool", "xdotool"), ("xclip", "xclip"), ("wmctrl", "wmctrl"), ("xprop", "x11-utils"),
                           ("xwininfo", "x11-utils"), ("gtk-launch", "libgtk-3-bin"), ("xdg-open", "xdg-utils")):
@@ -650,19 +650,19 @@ class X11Backend(Backend):
         try:
             root = self.monitors()[0]
             img = self.grab(root["left"], root["top"], 32, 32)
-            rows.append(("снимок экрана", img.size == (32, 32), f"mss, проверен снимок {img.width}x{img.height}"))
+            rows.append(("screenshot", img.size == (32, 32), f"mss, test capture {img.width}x{img.height}"))
         except Exception as e:
-            rows.append(("снимок экрана", False, f"mss не снимает экран: {e}"))
+            rows.append(("screenshot", False, f"mss cannot capture the screen: {e}"))
         if probe_mouse:
-            rows.append(("мышь (xdotool)", *self._probe_mouse()))
+            rows.append(("mouse (xdotool)", *self._probe_mouse()))
         else:
-            rows.append(("мышь (xdotool)", None, "не проверено: проверка двигает указатель, включи DESKTOP_DOCTOR_PROBE=1"))
-        rows.append(("детектор человека (libXss)", self._idle is not None,
-                     "работает" if self._idle else "нет libXss: пауза при вмешательстве не сработает"))
+            rows.append(("mouse (xdotool)", None, "not checked: the check moves the pointer, set DESKTOP_DOCTOR_PROBE=1"))
+        rows.append(("human detector (libXss)", self._idle is not None,
+                     "works" if self._idle else "no libXss: the pause on human takeover will not work"))
         try:
             p = subprocess.run([self._sys_py, "-I", "-c", "import pyatspi"], capture_output=True, timeout=10)
             rows.append(("AT-SPI (pyatspi)", p.returncode == 0, self._sys_py if p.returncode == 0 else "sudo apt install python3-pyatspi"))
         except Exception as e:
             rows.append(("AT-SPI (pyatspi)", False, str(e)))
-        rows.append(("AT-SPI включено (org.a11y.Status IsEnabled)", *self._a11y_enabled()))
+        rows.append(("AT-SPI enabled (org.a11y.Status IsEnabled)", *self._a11y_enabled()))
         return rows

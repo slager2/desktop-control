@@ -155,7 +155,7 @@ def test_type_text_terminal_lone_newline_is_just_return(monkeypatch):
 def test_type_text_terminal_refuses_inner_newlines(monkeypatch, cls, text):
     b, f = bare_backend(), FakeClip(cls)
     f.install(monkeypatch, b)
-    with pytest.raises(BackendError, match="перевод строки"):
+    with pytest.raises(BackendError, match="newline"):
         b.type_text(text)
     assert f.keys == [] and f.sel == {"clipboard": b"old clipboard", "primary": b"old primary"}
 
@@ -251,7 +251,7 @@ def test_windows_without_window_manager(monkeypatch):
 
 def test_windows_real_failure(monkeypatch):
     fake_wm(monkeypatch, rc=1, out="", err="Cannot open display.")
-    with pytest.raises(BackendError, match="оконный менеджер не отвечает"):
+    with pytest.raises(BackendError, match="the window manager is not responding"):
         bare_backend().windows()
 
 
@@ -363,7 +363,7 @@ def test_doctor_reports_screenshot_at_root_origin(monkeypatch):
     monkeypatch.setattr(x11.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=1))
     rows = {n: (ok, note) for n, ok, note in b.doctor()}
     assert grabs == [(-1920, 0, 32, 32)]
-    assert rows["снимок экрана"][0] is True
+    assert rows["screenshot"][0] is True
 
 
 # ---------------- pointer: no `mousemove --sync` (hangs ~15 s when the pointer is already there) ----------------

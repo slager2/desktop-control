@@ -41,7 +41,7 @@ def test_guard_idle_shorter_than_since_last_action_pauses(fake):
     server.click(10, 10)
     server._state["t_act"] = time.monotonic() - 5
     fake.idle = 100  # someone touched the machine 0.1 s ago
-    with pytest.raises(Exception, match="пауз"):
+    with pytest.raises(Exception, match="Paused"):
         server.click(10, 10)
     assert server._state["paused"]
     with pytest.raises(Exception, match="resume"):
@@ -62,7 +62,7 @@ def test_guard_cursor_fallback(fake):
     server.click(10, 10)
     server.click(12, 12)  # small own moves are fine
     fake.pos = (fake.pos[0] + 300, fake.pos[1])  # the human moved the mouse
-    with pytest.raises(Exception, match="пауз"):
+    with pytest.raises(Exception, match="Paused"):
         server.click(10, 10)
     assert len(calls(fake, "click")) == 2
 
@@ -93,12 +93,12 @@ def test_blind_guard_note_once(fake):
     fake.cursor_is_real = False
     first = server.click(10, 10)
     second = server.click(10, 10)
-    assert "не работает" in first and "не работает" not in second
-    assert "пауза при вмешательстве" in server.doctor()
+    assert "does not work" in first and "does not work" not in second
+    assert "pause on takeover" in server.doctor()
 
 
 def test_no_guard_note_when_cursor_is_real(fake):
-    assert "не работает" not in server.click(10, 10)
+    assert "does not work" not in server.click(10, 10)
 
 
 # ---------- view sizing ----------
@@ -139,7 +139,7 @@ def test_pick_view_two_monitors_follows_cursor(fake):
     fake.pos = (100, 100)
     assert server.pick_view(None)["monitor"] == 1
     assert server.pick_view(0)["w"] == 3840
-    with pytest.raises(Exception, match="монитор"):
+    with pytest.raises(Exception, match="monitor"):
         server.pick_view(3)
 
 
@@ -152,7 +152,7 @@ def test_focus_window_switches_monitor(fake):
     assert server.view()["monitor"] == 1
     out = server.focus_window("Терминал")
     assert server.view()["monitor"] == 1  # old coordinates stay valid until the next screenshot
-    assert "монитора 2" in out
+    assert "monitor 2" in out
     server.screenshot()
     assert server.view()["monitor"] == 2
     server.focus_window("Firefox")  # window at x=0 -> back to monitor 1, on the next screenshot
@@ -249,7 +249,7 @@ PASSWORD = {"path": "0/3", "role": "password text", "name": "Пароль", "sta
 def test_ui_click_refuses_password(fake):
     fake.items.append(dict(PASSWORD))
     server.ui_find(role="password")
-    with pytest.raises(Exception, match="пароля"):
+    with pytest.raises(Exception, match="password field"):
         server.ui_click(1)
     assert not calls(fake, "a11y_act") and not calls(fake, "click")
 
@@ -257,7 +257,7 @@ def test_ui_click_refuses_password(fake):
 def test_ui_set_text_refuses_password(fake):
     fake.items.append(dict(PASSWORD))
     server.ui_find(role="password")
-    with pytest.raises(Exception, match="пароля"):
+    with pytest.raises(Exception, match="password field"):
         server.ui_set_text(1, "secret")
     assert not calls(fake, "a11y_set_text")
 
@@ -274,7 +274,7 @@ def test_ui_click_mouse_fallback_uses_fresh_bounds(fake, monkeypatch):
     server.ui_find("Сохранить")
     out = server.ui_click(1)
     assert calls(fake, "click")[-1][1:3] == (1050, 520)
-    assert "мыш" in out
+    assert "mouse" in out
 
 
 def test_ui_click_right_button_uses_mouse(fake):
@@ -294,7 +294,7 @@ def test_ui_set_text_mismatch_warns_and_skips_enter(fake, monkeypatch):
     monkeypatch.setattr(fake, "a11y_set_text", lambda w, it, text: {"ok": True, "value": "прив", "match": False})
     server.ui_find(role="entry")
     out = server.ui_set_text(1, "привет", enter=True)
-    assert "ВНИМАНИЕ" in out and "прив" in out
+    assert "WARNING" in out and "прив" in out
     assert not calls(fake, "keys")
 
 
@@ -314,10 +314,10 @@ def test_batch_indexes_refer_to_list_before_batch(fake):
         {"tool": "wait", "seconds": 0.1},
         {"tool": "ui_click", "index": 1},
     ], look=False)
-    assert "ОШИБКА" not in out
+    assert "ERROR" not in out
     assert calls(fake, "a11y_set_text")[-1][2] == "0/2"
     assert calls(fake, "a11y_act")[-1][2] == "0/1"
-    with pytest.raises(Exception, match="устарели"):
+    with pytest.raises(Exception, match="stale: numbers are out of date"):
         server.ui_click(1)  # numbers expire when the batch ends
 
 
@@ -333,7 +333,7 @@ def test_batch_takes_no_screenshots_per_step(fake):
 
 def test_batch_without_tree_reports_expired_numbers(fake):
     out = server.batch([{"tool": "ui_click", "index": 1}], look=False)
-    assert "ОШИБКА" in out and "устарели" in out
+    assert "ERROR" in out and "stale: numbers are out of date" in out
 
 
 # ---------- small replies ----------
@@ -343,29 +343,29 @@ def test_click_and_scroll_report_clamped_values(fake):
     assert "×30" in server.scroll(10, 10, amount=99)
 
 
-@pytest.mark.parametrize("name, label", [("x11", "все-столы"), ("wayland", "scratchpad"), ("fake", None)])
+@pytest.mark.parametrize("name, label", [("x11", "all-desktops"), ("wayland", "scratchpad"), ("fake", None)])
 def test_list_windows_negative_desk_labels(fake, name, label):
     fake.name = name
     fake.wins[1]["desk"] = -1
     out = server.list_windows()
     line = next(x for x in out.splitlines() if "Терминал" in x)
-    for lab in ("все-столы", "scratchpad"):
+    for lab in ("all-desktops", "scratchpad"):
         assert (lab in line) == (lab == label)
 
 
 def test_doctor_probes_a_real_grab(fake):
     out = server.doctor()
-    assert "пробный снимок 32x32" in out
+    assert "test capture 32x32" in out
     assert ("grab", 0, 0, 32, 32) in fake.calls
 
 
 def test_doctor_does_not_duplicate_backend_screenshot_row(fake, monkeypatch):
-    # the REAL row text of the Wayland backend: a name match ("снимок"/"screenshot") missed it
-    monkeypatch.setattr(fake, "doctor", lambda: [("скриншот", True, "grim")])
+    # the REAL row text of the Wayland backend: a name match once missed it
+    monkeypatch.setattr(fake, "doctor", lambda: [("screenshot", True, "grim")])
     fake.doctor_covers_screenshot = True
     monkeypatch.setattr(server, "pick_view", lambda m: pytest.fail("pick_view may hit the portal"))
     out = server.doctor()
-    assert "снимок экрана" not in out and "скриншот" in out
+    assert out.count("screenshot:") == 1 and "screenshot: grim" in out and "test capture" not in out
     assert not calls(fake, "grab")
 
 
@@ -373,12 +373,12 @@ def test_doctor_row_names_do_not_matter(fake, monkeypatch):
     """Without the flag the server probes, whatever the backend rows are called."""
     monkeypatch.setattr(fake, "doctor", lambda: [("screenshot (grim)", True, "ok")])
     out = server.doctor()
-    assert "снимок экрана" in out and calls(fake, "grab")
+    assert "test capture" in out and calls(fake, "grab")
 
 
 @pytest.mark.parametrize("name, rows", [
     ("wayland", []),
-    ("fake", [("ввод", False, "нет libXss: пауза при вмешательстве не сработает")]),
+    ("fake", [("input", False, "no libXss: the pause on human takeover will not work")]),
 ])
 def test_doctor_no_duplicate_takeover_row(fake, monkeypatch, name, rows):
     fake.name = name
@@ -386,7 +386,7 @@ def test_doctor_no_duplicate_takeover_row(fake, monkeypatch, name, rows):
     fake.doctor_covers_takeover = True  # the backend's own rows report takeover detection
     monkeypatch.setattr(fake, "doctor", lambda: list(rows))
     out = server.doctor()
-    assert "✗ пауза при вмешательстве" not in out
+    assert "✗ pause on takeover" not in out
 
 
 # ---------- ocr module ----------

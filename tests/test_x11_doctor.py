@@ -49,7 +49,7 @@ def rows(b, **kw):
 def test_doctor_atspi_enabled_row(monkeypatch):
     b, calls, _ = doctor_env(monkeypatch)
     r = rows(b)
-    key = next(k for k in r if "IsEnabled" in k or "включ" in k.lower())
+    key = next(k for k in r if "IsEnabled" in k or "enabled" in k.lower())
     assert r[key][0] is True
     assert any(c[0] == "gdbus" and "org.a11y.Status" in c and "IsEnabled" in c for c in calls)
     b, _, _ = doctor_env(monkeypatch, a11y_out="(<false>,)\n")
@@ -60,7 +60,7 @@ def test_doctor_mouse_not_probed_by_default(monkeypatch):
     monkeypatch.delenv("DESKTOP_DOCTOR_PROBE", raising=False)
     b, _, moved = doctor_env(monkeypatch)
     r = rows(b)
-    mouse = next(k for k in r if "мыш" in k)
+    mouse = next(k for k in r if "mouse" in k)
     assert r[mouse][0] is None and moved == []
 
 
@@ -73,7 +73,7 @@ def test_doctor_mouse_probe_moves_and_returns(monkeypatch, how):
     else:
         monkeypatch.delenv("DESKTOP_DOCTOR_PROBE", raising=False)
         r = rows(b, probe_mouse=True)
-    mouse = next(k for k in r if "мыш" in k)
+    mouse = next(k for k in r if "mouse" in k)
     assert r[mouse][0] is True
     assert moved == [(60, 50), (50, 50)]  # 10 px away and back
 
@@ -81,10 +81,10 @@ def test_doctor_mouse_probe_moves_and_returns(monkeypatch, how):
 def test_doctor_mouse_probe_detects_stuck_pointer(monkeypatch):
     b, _, moved = doctor_env(monkeypatch, moves=[])
     r = rows(b, probe_mouse=True)
-    mouse = next(k for k in r if "мыш" in k)
+    mouse = next(k for k in r if "mouse" in k)
     assert r[mouse][0] is False and moved[-1] == (50, 50)
 
 
 def test_doctor_reports_idle_detector(monkeypatch):
     b, _, _ = doctor_env(monkeypatch)
-    assert any("детектор" in k for k in rows(b))
+    assert any("human detector" in k for k in rows(b))

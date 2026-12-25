@@ -138,7 +138,7 @@ def test_unknown_or_missing_keys_raise():
 
 
 def test_char_missing_from_layout_names_it():
-    with pytest.raises(BackendError, match="раскладк"):
+    with pytest.raises(BackendError, match="layout"):
         w.resolve_vk("bracketleft", lambda ch: -1)  # "[" on a Russian layout
 
 
@@ -363,7 +363,7 @@ def _typing_backend(exe):
 def test_multiline_text_in_terminal_is_refused(monkeypatch):
     monkeypatch.setattr(w.time, "sleep", lambda s: None)
     b, sent = _typing_backend(r"C:\Windows\System32\cmd.exe")
-    with pytest.raises(BackendError, match="терминал"):
+    with pytest.raises(BackendError, match="in a terminal"):
         b.type_text("echo 1\nrm -rf x")
     assert sent == []
 
@@ -459,7 +459,7 @@ def test_a11y_focus_stale(monkeypatch):
 # ---------- flags and doctor ----------
 
 def test_capability_flags():
-    assert w.WindowsBackend.doctor_covers_takeover is True  # doctor has a "детектор человека" row
+    assert w.WindowsBackend.doctor_covers_takeover is True  # doctor has a "human detector" row
     assert w.WindowsBackend.cursor_is_real is True  # GetCursorPos
     assert w.WindowsBackend.active_is_known is True  # GetForegroundWindow
 
@@ -497,13 +497,13 @@ def _doctor_rows(monkeypatch, idle=1000, layout_fails=False):
 def test_doctor_unverified_rows_are_none(monkeypatch):
     rows = _doctor_rows(monkeypatch, layout_fails=True)
     assert rows["DPI awareness"][0] is None  # could not check, not a failure
-    assert rows["раскладка"][0] is None
+    assert rows["keyboard layout"][0] is None
     assert all(ok in (True, False, None) for ok, _ in rows.values())
 
 
 def test_doctor_takeover_row(monkeypatch):
-    assert _doctor_rows(monkeypatch)["детектор человека"][0] is True
-    assert _doctor_rows(monkeypatch, idle=None)["детектор человека"][0] is False
+    assert _doctor_rows(monkeypatch)["human detector"][0] is True
+    assert _doctor_rows(monkeypatch, idle=None)["human detector"][0] is False
 
 
 # ---------- mss compatibility ----------

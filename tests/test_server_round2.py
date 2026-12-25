@@ -40,7 +40,7 @@ def test_ui_set_text_enter_skipped_when_window_wont_activate(fake):
     server.ui_find(role="entry", window="Терминал")
     out = server.ui_set_text(1, "ls", enter=True)
     assert calls(fake, "a11y_set_text") and not calls(fake, "keys")
-    assert "Enter НЕ нажат" in out and "Терминал" in out
+    assert "Enter was NOT pressed" in out and "Терминал" in out
 
 
 def test_ui_set_text_enter_active_window_no_refocus(fake):
@@ -115,21 +115,21 @@ def test_batch_keeps_full_settle_for_focus_window(fake, monkeypatch):
 def test_read_text_pages(fake, monkeypatch):
     monkeypatch.setattr(fake, "a11y_text", lambda w: "щ" * 100)
     out = server.read_text(limit=30)
-    assert out.count("щ") == 30 and "показано 30 из 100 символов" in out and "read_text(offset=30)" in out
+    assert out.count("щ") == 30 and "shown 30 of 100 characters" in out and "read_text(offset=30)" in out
     out = server.read_text(window="Firefox", offset=90, limit=30)
-    assert out.count("щ") == 10 and "продолжение" not in out and "с 90-го" in out
-    assert "обрезан" not in out
+    assert out.count("щ") == 10 and "continue with" not in out and "starting at 90" in out
+    assert "cut off" not in out
     assert "read_text(window=\"Firefox\", offset=40)" in server.read_text(window="Firefox", offset=10, limit=30)
 
 
 def test_read_text_flags_backend_cap(fake, monkeypatch):
     monkeypatch.setattr(fake, "a11y_text", lambda w: "б" * server.TEXT_CAP)
     out = server.read_text()
-    assert "обрезан" in out and "показано" not in out
+    assert "cut off" in out and "shown" not in out
 
 
 def test_read_text_short_text_unchanged(fake):
-    assert server.read_text() == "«Mozilla Firefox»:\nПривет из фейкового окна"
+    assert server.read_text() == '"Mozilla Firefox":\nПривет из фейкового окна'
 
 
 # ---------- guard ----------
@@ -150,11 +150,11 @@ def test_list_windows_tags_monitor_and_uses_its_frame(fake):
     fake.pos = (100, 100)
     out = server.list_windows()
     head, *rows = out.splitlines()
-    assert "мон. N" in head and "монитор 1" in head
+    assert "[mon N]" in head and "monitor 1" in head
     term = next(r for r in rows if "Терминал" in r)
     k = 1366 / 1920
-    assert "[мон. 2]" in term and f"[{round(80 * k)},{round(100 * k)} {round(800 * k)}x{round(600 * k)}]" in term
-    assert "[мон. 1]" in next(r for r in rows if "Firefox" in r)
+    assert "[mon 2]" in term and f"[{round(80 * k)},{round(100 * k)} {round(800 * k)}x{round(600 * k)}]" in term
+    assert "[mon 1]" in next(r for r in rows if "Firefox" in r)
 
 
 def test_list_windows_all_screens_view_keeps_global_frame(fake):
@@ -164,11 +164,11 @@ def test_list_windows_all_screens_view_keeps_global_frame(fake):
     out = server.list_windows()
     term = next(r for r in out.splitlines() if "Терминал" in r)
     k = server.view()["k"]
-    assert "[мон. 2]" in term and f"[{round(2000 * k)},{round(100 * k)} " in term
+    assert "[mon 2]" in term and f"[{round(2000 * k)},{round(100 * k)} " in term
 
 
 def test_list_windows_single_monitor_has_no_tag(fake):
-    assert "мон." not in server.list_windows()
+    assert "[mon" not in server.list_windows()
 
 
 # ---------- screenshot crop ----------
@@ -178,7 +178,7 @@ def test_screenshot_crop_keeps_full_frame_coordinates(fake):
     out = server.screenshot(x0=300, y0=150, x1=100, y1=50)
     img = images(out)[0]
     assert img.size == (200, 100)
-    assert "кроп (100,50)-(300,150), координаты как на полном снимке" in text_of(out)
+    assert "crop (100,50)-(300,150), coordinates as on the full screenshot" in text_of(out)
     px = [img.getpixel((50 + dx, 50))[0] for dx in range(-12, 13)]
     assert max(px) > 150  # the cursor cross, drawn at its full-frame spot
     server.click(150, 100)
@@ -188,7 +188,7 @@ def test_screenshot_crop_keeps_full_frame_coordinates(fake):
 def test_screenshot_crop_clipped_and_rejected(fake):
     img = images(server.screenshot(x0=1300, y0=700, x1=5000, y1=5000))[0]
     assert img.size == (66, 68)
-    with pytest.raises(Exception, match="кроп"):
+    with pytest.raises(Exception, match="crop"):
         server.screenshot(x0=2000, y0=10, x1=3000, y1=20)
 
 
