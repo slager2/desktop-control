@@ -228,3 +228,38 @@ def test_unsupported_action_falls_through_to_bounds():
 def test_invalid_element_is_stale():
     b, _ = _act_backend(["AXPress"], {"AXPress": m.AX_ERR_INVALID_ELEMENT})
     assert b.a11y_act({}, ITEM) == {"error": "stale"}
+
+
+# ---------- a11y_focus ----------
+
+def _mac_focus(monkeypatch, node="node", set_err=0, reads=(True,)):
+    b = object.__new__(m.MacBackend)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    sets, it = [], iter(list(reads) + [reads[-1]] * 20)
+    b._resolve_safe = lambda window, item: node
+    b._set = lambda el, attr, v: sets.append((attr, v)) or set_err
+    b._get = lambda el, attr: next(it) if attr == "AXFocused" else None
+    return b, sets
+
+
+def test_mac_a11y_focus_confirmed(monkeypatch):
+    b, sets = _mac_focus(monkeypatch)
+    assert b.a11y_focus({}, {"path": "0"}) == {"ok": True}
+    assert sets == [("AXFocused", True)]
+
+
+def test_mac_a11y_focus_read_back_false(monkeypatch):
+    b, _ = _mac_focus(monkeypatch, reads=(False,))
+    r = b.a11y_focus({}, {"path": "0"})
+    assert r["ok"] is False and r["error"]
+
+
+def test_mac_a11y_focus_set_refused(monkeypatch):
+    b, _ = _mac_focus(monkeypatch, set_err=-25205, reads=(False,))
+    r = b.a11y_focus({}, {"path": "0"})
+    assert r["ok"] is False and "-25205" in r["error"]
+
+
+def test_mac_a11y_focus_stale(monkeypatch):
+    b, _ = _mac_focus(monkeypatch, node=None)
+    assert b.a11y_focus({}, {"path": "0"}) == {"error": "stale"}

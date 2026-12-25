@@ -904,6 +904,20 @@ class MacBackend(Backend):
         got = _s(self._get(node, "AXValue"))
         return {"ok": True, "value": got, "match": got == text}
 
+    def a11y_focus(self, window: dict, item: dict) -> dict:
+        """Set AXFocused=true, then read it back (polled briefly): {"ok": True} only when confirmed."""
+        node = self._resolve_safe(window, item)
+        if node is None:
+            return {"error": "stale"}
+        err = self._set(node, "AXFocused", True)
+        for _ in range(10):
+            time.sleep(0.03)
+            if self._get(node, "AXFocused"):  # CFBoolean comes back as bool (or NSNumber)
+                return {"ok": True}
+        if err != 0:
+            return {"ok": False, "error": f"элемент не принял фокус через AX (код {err})"}
+        return {"ok": False, "error": "фокус не подтвердился: AXFocused остался false"}
+
     def a11y_text(self, window: dict) -> str:
         _, win = self._ax_window(window)
         clip = self._rect({"AXPosition": self._get(win, "AXPosition"), "AXSize": self._get(win, "AXSize")})
