@@ -605,7 +605,10 @@ class WaylandBackend(Backend):
         raise BackendError("screenshot failed: " + "; ".join(errors) + ". Run doctor")
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
-        if self._shot_method in (None, "grim") and "grim" in self._shot_methods():
+        # grim captures just the requested region (`-g "x,y wxh"`): on 4K a small region is far
+        # cheaper than a full shot plus crop. Tried first only where grim leads the method order
+        # (wlroots); on GNOME/KDE it is a long shot, used once it has actually worked.
+        if self._shot_method == "grim" or (self._shot_method is None and self._shot_methods()[:1] == ["grim"]):
             try:
                 raw = self._run("grim", "-t", "png", "-g", f"{left},{top} {width}x{height}", "-", timeout=10)
                 img = Image.open(io.BytesIO(raw)).convert("RGB")
