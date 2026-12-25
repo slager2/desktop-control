@@ -159,3 +159,29 @@ def test_ensure_active_false_when_activation_cannot_be_verified(fake):
     with pytest.raises(server.BackendError, match="подтвердить"):
         server.ui_click(1, button="right")
     assert not calls(fake, "click")
+
+
+# ---------- 1.5 type_text / key into a named window ----------
+
+@pytest.mark.parametrize("act", [lambda: server.type_text("ls", window="Терминал"),
+                                 lambda: server.key("ctrl+c", window="Терминал")])
+def test_input_with_window_activates_it_first(fake, act):
+    act()
+    names = [c[0] for c in fake.calls]
+    assert ("focus", "0x2") in fake.calls
+    assert names.index("focus") < max(i for i, n in enumerate(names) if n in ("type_text", "keys"))
+
+
+@pytest.mark.parametrize("act", [lambda: server.type_text("ls", window="Терминал"),
+                                 lambda: server.key("ctrl+c", window="Терминал")])
+def test_input_with_window_types_nothing_when_activation_fails(fake, act):
+    fake.focus_sticks = False
+    with pytest.raises(server.BackendError, match="Терминал"):
+        act()
+    assert not calls(fake, "type_text") and not calls(fake, "keys")
+
+
+def test_input_without_window_does_not_refocus(fake):
+    server.type_text("x")
+    server.key("Return")
+    assert not calls(fake, "focus")

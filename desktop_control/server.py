@@ -620,12 +620,15 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
 # ================= tools: keyboard =================
 
 @mcp.tool(annotations=ACT)
-def type_text(text: str, enter: bool = False, look: bool = False):
+def type_text(text: str, enter: bool = False, look: bool = False, window: str = ""):
     """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
     clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
-    enter=True presses Enter after. For accessible text fields ui_set_text is more reliable because
+    enter=True presses Enter after. window: id or part of title/app name; when given, that window
+    is brought forward first and nothing is typed if it does not become active (empty = type into
+    whatever has focus now). For accessible text fields ui_set_text is more reliable because
     it reads the value back."""
     before()
+    input_target(window)
     backend().type_text(text)
     if enter:
         time.sleep(0.15)
@@ -634,17 +637,30 @@ def type_text(text: str, enter: bool = False, look: bool = False):
 
 
 @mcp.tool(annotations=ACT)
-def key(combo: str, repeat: int = 1, look: bool = False):
+def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
-    pgdn, cmd, win work. repeat repeats the whole sequence. Unknown names raise an error."""
+    pgdn, cmd, win work. repeat repeats the whole sequence. Unknown names raise an error.
+    window: id or part of title/app name; when given, that window is brought forward first and no
+    key is pressed if it does not become active (empty = the focused window)."""
     before()
     try:
         combos = K.parse(combo)
     except ValueError as e:
         raise BackendError(str(e))
+    input_target(window)
     backend().keys(combos * max(1, min(repeat, 50)))
     return after(look, f"нажато {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""))
+
+
+def input_target(window: str) -> None:
+    """Keyboard input with window=...: bring that window forward or raise, so nothing is typed
+    into whatever else has focus."""
+    if not window:
+        return
+    w = find_window(window)
+    if not ensure_active(w):
+        raise BackendError(f"не удалось подтвердить, что окно «{w['title']}» активно: ничего не введено")
 
 
 # ================= tools: windows & apps =================
