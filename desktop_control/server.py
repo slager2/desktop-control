@@ -7,6 +7,7 @@ actions pause until `resume`.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import inspect
@@ -38,7 +39,8 @@ MAX_EDGE = int(os.environ.get("DESKTOP_SHOT_MAX_EDGE", "1568"))
 MAX_PIXELS = int(os.environ.get("DESKTOP_SHOT_MAX_PIXELS", "1150000"))
 MAX_MARKS = 120  # tree + OCR marks drawn on one screenshot
 TEXT_CAP = 6000  # backends cap a11y_text at about this many characters
-WATCH_SECONDS = 20  # human input this soon after our last action = takeover
+WATCH_SECONDS = 20  # a tool call this soon after the previous one continues the task (takeover guard on)
+RESUME_IDLE_MS = 3000  # resume refuses while the human's last input is more recent than this
 TEXT_ROLES = {"entry", "text", "password text"}
 BUTTONS = ("left", "right", "middle")
 BATCH_SETTLE = 0.15  # settle time between steps inside batch
@@ -66,9 +68,26 @@ mcp = FastMCP(
 )
 
 _backend: Backend | None = None
-_FRESH = {"t_act": None, "paused": False, "tree": None, "view": None, "thumb": None, "last_pos": None,
+# t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
+# the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
+_FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "thumb": None, "last_pos": None,
           "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None}
 _state: dict = dict(_FRESH)
+
+
+def tool(annotations: ToolAnnotations):
+    """Register a tool with FastMCP and return a plain callable with the same name, signature and
+    docstring (tests and batch call it directly). Every call, read-only ones too, is noted for the
+    takeover guard: the task counts as ongoing while tool calls keep coming."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def call(*args, **kwargs):
+            note_call()
+            return fn(*args, **kwargs)
+
+        mcp.tool(annotations=annotations)(call)
+        return call
+    return deco
 
 
 def backend() -> Backend:
@@ -292,18 +311,29 @@ def crop_box(x0: int, y0: int, x1: int, y1: int, size: tuple[int, int]) -> tuple
 
 # ---------------- human takeover guard ----------------
 
+def note_call() -> None:
+    """Start of any tool call. A call more than WATCH_SECONDS after the previous one starts a new
+    task: input before it (the human typing the next request between turns) is not a takeover."""
+    now = time.monotonic()
+    prev = _state["t_call"]
+    if prev is None or now - prev > WATCH_SECONDS:
+        _state["t_act"] = now
+    _state["t_call"] = now
+
+
 def guard() -> None:
     """Refuse to act if the human used mouse or keyboard since our last action.
 
     Our own synthetic input also resets the OS idle timer, so: idle shorter than the time since
-    our last action means someone else touched the machine. Checked only mid-task (within
-    WATCH_SECONDS of our last action), so chatting between turns never trips it. Backends without
-    an idle clock fall back to "the pointer moved away from where we left it".
+    our last action (or since the task started) means someone else touched the machine. The task
+    lasts while tool calls of any kind keep coming less than WATCH_SECONDS apart (see note_call),
+    so chatting between turns never trips it. Backends without an idle clock fall back to "the
+    pointer moved away from where we left it".
     """
     if _state["paused"]:
         raise BackendError("Пауза: человек взял управление. Спроси его, потом вызови resume.")
     t = _state["t_act"]
-    if t is None or time.monotonic() - t > WATCH_SECONDS:
+    if t is None:
         return
     since = time.monotonic() - t
     be = backend()
@@ -493,7 +523,7 @@ def tree_item(index: int) -> tuple[dict, dict]:
 
 # ================= tools: looking =================
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = None,
                x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None):
     """Capture the screen. The red circle is the mouse cursor; every other tool takes pixels of
@@ -558,7 +588,7 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     return [info, render(grid, items, img, crop)]
 
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def zoom(x0: int, y0: int, x1: int, y1: int):
     """Look closer at a rectangle (screenshot coordinates) at full resolution, e.g. to read small text.
     Click coordinates stay in the normal screenshot frame."""
@@ -574,7 +604,7 @@ def zoom_size(w: int, h: int) -> tuple[int, int]:
     return max(1, round(w * f)), max(1, round(h * f))
 
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def find_text(query: str = "", x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None) -> str:
     """Find text on screen with OCR (works in any app: browsers, Electron, games, images).
     query: text to look for (case-insensitive; empty = list all text). Optional x0,y0,x1,y1 limit
@@ -592,7 +622,7 @@ def find_text(query: str = "", x0: int | None = None, y0: int | None = None, x1:
     return format_tree(t)
 
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def cursor_position() -> str:
     """Where the mouse pointer is, in screenshot coordinates."""
     x, y = shot(*backend().cursor())
@@ -601,7 +631,7 @@ def cursor_position() -> str:
 
 # ================= tools: mouse =================
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False):
     """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
     modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click."""
@@ -616,7 +646,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
     return after(look, f"клик {button}×{clicks} в {x},{y}")
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def move_mouse(x: int, y: int, look: bool = False):
     """Move the pointer to (x, y) without clicking, e.g. to open hover menus or tooltips."""
     check_xy((x, y))
@@ -625,7 +655,7 @@ def move_mouse(x: int, y: int, look: bool = False):
     return after(look, f"курсор в {x},{y}")
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     """Drag with the left button held from (x0, y0) to (x1, y1)."""
     check_xy((x0, y0), (x1, y1))
@@ -643,7 +673,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     return after(look, f"перетащено {x0},{y0} → {x1},{y1}")
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False):
     """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches."""
     check_xy((x, y))
@@ -657,7 +687,7 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
 
 # ================= tools: keyboard =================
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def type_text(text: str, enter: bool = False, look: bool = False, window: str = ""):
     """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
     clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
@@ -674,7 +704,7 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     return after(look, f"введено {len(text)} символов" + (" + Enter" if enter else ""), settle=0.1)
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def key(combo: str, repeat: int = 1, look: bool = False, window: str = ""):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
@@ -705,7 +735,7 @@ def input_target(window: str) -> None:
 
 # ================= tools: windows & apps =================
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def list_windows() -> str:
     """Open windows: id, app, title, geometry in screenshot coordinates, flags. With several
     monitors each window is tagged [мон. N] and its geometry is in the frame of screenshot(monitor=N)."""
@@ -746,7 +776,7 @@ def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
                  and m["top"] <= y < m["top"] + m["height"]), None)
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def focus_window(window: str, look: bool = False):
     """Bring a window to the front (also un-minimizes). window: id or part of title/app name."""
     before()
@@ -786,7 +816,7 @@ def follow_window(w: dict) -> int | None:
         return None
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def launch(app: str, accessibility: bool = True) -> str:
     """Start an app by name ("firefox", "telegram", "code"), by command, or open a URL/file with its
     default handler. accessibility=True starts Chromium/Electron apps (Chrome, Edge, Brave, VS Code,
@@ -795,13 +825,12 @@ def launch(app: str, accessibility: bool = True) -> str:
     guard()
     _state["tree"] = None  # a new window may come up over the old one: old numbers point at nothing
     msg = backend().launch(app, accessibility)
-    _state["t_act"] = time.monotonic()
     return msg + "; подожди 2-3 с и сделай screenshot"
 
 
 # ================= tools: accessibility =================
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def ui_find(query: str = "", role: str = "", window: str = "") -> str:
     """Find clickable/typeable elements via the accessibility tree. query: text in the name;
     role: e.g. "push button", "entry", "link", "menu item", "check box". Empty query+role lists
@@ -811,7 +840,7 @@ def ui_find(query: str = "", role: str = "", window: str = "") -> str:
     return format_tree(load_tree(window, query, role))
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = False):
     """Activate element number `index` from the last ui_find / find_text / screenshot(marks=True):
     the element's own accessible action, or a mouse click at its center (always for OCR text).
@@ -878,7 +907,7 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
     return box
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False):
     """Replace the text of field number `index` (from ui_find) through the accessibility API and
     read it back. Works with any language and never touches the clipboard. Refuses password fields.
@@ -949,7 +978,7 @@ def ensure_active(w: dict) -> bool:
         return False
 
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
     """Read the visible text of a window through the accessibility tree (fast, no screenshot).
     Long text comes in pages: offset/limit in characters; the reply says how to get the rest.
@@ -1043,7 +1072,7 @@ def check_batch(actions) -> None:
             raise BackendError(f"{where} (key): repeat от 1 до {MAX_REPEAT}: ничего не выполнено")
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def batch(actions: list[dict], look: bool = True):
     """Run several actions in one call, stopping at the first error or human takeover.
     actions: [{"tool": "click", "x": 10, "y": 20}, {"tool": "wait", "seconds": 0.5},
@@ -1062,7 +1091,7 @@ def batch(actions: list[dict], look: bool = True):
             name = a.pop("tool", None)
             try:
                 if name == "wait":
-                    time.sleep(float(a.get("seconds", 1)))
+                    nap(float(a.get("seconds", 1)))
                     log.append(f"{n}. wait {a.get('seconds', 1)} с")
                     continue
                 fn = BATCHABLE.get(name)
@@ -1083,12 +1112,24 @@ def batch(actions: list[dict], look: bool = True):
     return text
 
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def wait(seconds: float = 1.0) -> str:
-    """Wait for the UI to settle (0-30 s; more is an error, call wait again)."""
+    """Wait for the UI to settle (0-30 s; more is an error, call wait again). Stops with an error
+    if the human takes over the mouse or keyboard meanwhile."""
     check_wait(seconds, MAX_WAIT)
-    time.sleep(seconds)
+    nap(seconds)
     return f"подождал {seconds} с"
+
+
+GUARD_POLL = 0.3  # how often a wait checks for the human
+
+
+def nap(seconds: float) -> None:
+    """Sleep in small slices, checking for a human takeover between them (raises BackendError)."""
+    for _ in range(math.ceil(seconds / GUARD_POLL)):
+        time.sleep(min(GUARD_POLL, seconds))
+        seconds -= GUARD_POLL
+        guard()
 
 
 def check_wait(seconds, cap: float, where: str = "") -> None:
@@ -1097,15 +1138,23 @@ def check_wait(seconds, cap: float, where: str = "") -> None:
         raise BackendError(f"{where}wait: seconds от 0 до {cap:g}, не {seconds!r}: ничего не выполнено")
 
 
-@mcp.tool(annotations=ACT)
+@tool(ACT)
 def resume() -> str:
-    """Lift the pause after the human took over. Call only after the human agreed."""
+    """Lift the pause after the human took over. Call only after the human agreed. Refuses while
+    the human is still using the mouse or keyboard (input in the last 3 s)."""
+    try:
+        idle = backend().idle_ms()
+    except Exception:
+        idle = None
+    if idle is not None and idle < RESUME_IDLE_MS:
+        raise BackendError(f"человек ещё активен (ввод {idle / 1000:.1f} с назад): подожди, пока он отпустит "
+                           "мышь и клавиатуру, и повтори resume")
     _state["paused"] = False
-    _state["t_act"] = None
+    _state["t_act"] = time.monotonic()  # input before this moment is the human's handover
     return "продолжаю"
 
 
-@mcp.tool(annotations=READ)
+@tool(READ)
 def doctor() -> str:
     """Check that everything this machine needs is installed and allowed.
     ✓ works, ? not verified (present but untested here), ✗ broken or missing."""

@@ -423,3 +423,72 @@ def test_launch_failure_is_not_reported_as_started(fake):
     fake.launch_error = "приложение «nope» не найдено"
     with pytest.raises(server.BackendError, match="не найдено"):
         server.launch("nope")
+
+
+# ---------- 4.3 takeover guard ----------
+
+def test_guard_window_counts_from_last_call_of_any_tool(fake):
+    import time
+    server.click(10, 10)
+    # last click 25 s ago (past WATCH_SECONDS), but a screenshot 10 s ago: still mid-task
+    server._state.update(t_act=time.monotonic() - 25, t_call=time.monotonic() - 10)
+    fake.idle = 1000  # the human touched the machine 1 s ago
+    with pytest.raises(server.BackendError, match="пауз"):
+        server.click(10, 10)
+    assert len(calls(fake, "click")) == 1
+
+
+def test_read_only_tool_keeps_the_task_going(fake):
+    import time
+    server.click(10, 10)
+    server._state.update(t_act=time.monotonic() - 25, t_call=time.monotonic() - 15)
+    server.cursor_position()  # any tool call, even a read
+    fake.idle = 1000
+    with pytest.raises(server.BackendError, match="пауз"):
+        server.click(10, 10)
+
+
+def test_guard_new_task_after_quiet_gap_ignores_older_input(fake):
+    import time
+    server.click(10, 10)
+    server._state.update(t_act=time.monotonic() - 60, t_call=time.monotonic() - 30)
+    fake.idle = 500  # the human typed the next request
+    server.click(10, 10)
+    assert len(calls(fake, "click")) == 2
+
+
+def test_wait_stops_when_the_human_takes_over(fake, monkeypatch):
+    import time
+    server.click(10, 10)
+    server._state.update(t_act=time.monotonic() - 2)
+    polls = {"n": 0}
+
+    def idle():
+        polls["n"] += 1
+        return 10_000 if polls["n"] < 3 else 0  # the human moves the mouse mid-wait
+
+    monkeypatch.setattr(fake, "idle_ms", idle)
+    with pytest.raises(server.BackendError, match="пауз"):
+        server.wait(5)
+    assert polls["n"] >= 3 and server._state["paused"]
+
+
+def test_wait_without_human_input_completes(fake):
+    fake.idle = None
+    assert "подождал" in server.wait(1)
+
+
+def test_resume_refuses_while_human_is_active(fake):
+    server._state["paused"] = True
+    fake.idle = 1200
+    with pytest.raises(server.BackendError, match="активен"):
+        server.resume()
+    assert server._state["paused"]
+
+
+@pytest.mark.parametrize("idle", [None, 3000, 60_000])
+def test_resume_when_human_is_idle_or_unknown(fake, idle):
+    server._state["paused"] = True
+    fake.idle = idle
+    server.resume()
+    assert not server._state["paused"]

@@ -73,6 +73,7 @@ def test_resume_lifts_pause(fake):
     server._state["t_act"] = time.monotonic() - 3
     with pytest.raises(Exception):
         server.click(10, 10)
+    fake.idle = 5000  # resume refuses while the human is still active (< 3 s idle)
     assert server.resume()
     assert not server._state["paused"]
     server.click(10, 10)
@@ -82,7 +83,8 @@ def test_resume_lifts_pause(fake):
 def test_guard_ignores_input_after_watch_window(fake):
     fake.idle = 0
     server.click(10, 10)
-    server._state["t_act"] = time.monotonic() - server.WATCH_SECONDS - 1
+    # no tool call of any kind for longer than the window: a new task starts
+    server._state["t_act"] = server._state["t_call"] = time.monotonic() - server.WATCH_SECONDS - 1
     server.click(10, 10)  # the human chatting between turns is not a takeover
     assert len(calls(fake, "click")) == 2
 
