@@ -1,8 +1,9 @@
 # AT-SPI helper for desktop-control. Run with the system python (pyatspi):
 #   python3 -I atspi.py tree PID TITLE [QUERY [ROLE]]
 #   python3 -I atspi.py text PID TITLE [PATH]
-#   python3 -I atspi.py act  PID TITLE   < {"path", "role", "name"}
-#   python3 -I atspi.py set  PID TITLE   < {"path", "role", "name", "text"}
+#   python3 -I atspi.py act  PID TITLE   < {"path", "role", "name", "ref"}
+#   python3 -I atspi.py set  PID TITLE   < {"path", "role", "name", "ref", "text"}
+# "ref" (from tree items) is the element's D-Bus object path: a mismatch gives {"error": "stale"}.
 # act/set take the element (and the text) as JSON on stdin, so typed text never shows in `ps`;
 # the old argv form (act PID TITLE PATH ROLE NAME) still works for manual runs.
 # Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process.
@@ -89,6 +90,9 @@ def walk(node, path, out, count, match=None):
     editable = st.contains(pyatspi.STATE_EDITABLE)
     if role in ROLES or (role == "text" and editable):
         item = {"path": ".".join(map(str, path)), "role": role, "name": sanitize(node.name, 80)}
+        ref = ref_of(node)
+        if ref:
+            item["ref"] = ref
         item["states"] = [n for n, s in STATES if st.contains(s)]
         if not st.contains(pyatspi.STATE_SENSITIVE):
             item["states"].append("disabled")
@@ -168,6 +172,38 @@ def resolve(w, path):
     return node
 
 
+def _resolve_or_none(w, path):
+    try:
+        return resolve(w, path)
+    except Exception:
+        return None
+
+
+def ref_of(node):
+    """Stable identity of an element: its D-Bus object path (pyatspi on gi: Accessible.path).
+    Unique within the application while the object lives; a deleted row's button never hands
+    its path to the neighbour that slides into its index."""
+    try:
+        return str(getattr(node, "path", "") or "")
+    except Exception:
+        return ""
+
+
+def target(w, req):
+    """The element a request names, or None (stale): the index path must lead to an element with
+    the same role and name, and, when the request carries a ref, the same object path."""
+    node = _resolve_or_none(w, req.get("path", ""))
+    try:
+        if node is None or node.getRoleName() != req.get("role", "") or sanitize(node.name, 80) != req.get("name", ""):
+            return None
+    except Exception:
+        return None
+    ref = req.get("ref")
+    if ref and ref_of(node) != ref:
+        return None
+    return node
+
+
 def request():
     """The element (and text) to act on: JSON on stdin, or the old argv form PATH ROLE NAME [TEXT]."""
     if len(sys.argv) > 4:
@@ -199,28 +235,25 @@ def main():
             walk(w, [], out, count)
         print(json.dumps({"window": sanitize(w.name), "items": out, "total": count[0]}, ensure_ascii=False))
         return
+    req = request() if mode != "text" or len(sys.argv) <= 4 else {"path": sys.argv[4]}
     if mode == "text":
         out = []
-        try:
-            node = resolve(w, sys.argv[4] if len(sys.argv) > 4 else "")
-        except Exception:
+        node = target(w, req) if req.get("role") else _resolve_or_none(w, req.get("path", ""))
+        if node is None:
             print(json.dumps({"error": "stale"}))
             return
         text(node, out, set(), [SEARCH_BUDGET, 0])
         print(json.dumps({"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
         return
-    req = request()
-    path, role, name = req.get("path", ""), req.get("role", ""), req.get("name", "")
+    role = req.get("role", "")
+    node = target(w, req)
+    if node is None:
+        print(json.dumps({"error": "stale"}))
+        return
+    if role == "password text":  # the server refuses too; never touch a password field from here
+        print(json.dumps({"error": "password"}))
+        return
     if mode == "set":
-        try:
-            node = resolve(w, path)
-            assert node.getRoleName() == role and sanitize(node.name, 80) == name
-        except Exception:
-            print(json.dumps({"error": "stale"}))
-            return
-        if role == "password text":
-            print(json.dumps({"error": "password"}))
-            return
         want = req.get("text") or ""
         try:
             ok = node.queryEditableText().setTextContents(want)
@@ -229,17 +262,6 @@ def main():
             print(json.dumps({"ok": bool(ok), "value": got, "match": got == want}, ensure_ascii=False))
         except Exception as e:
             print(json.dumps({"error": f"поле не поддерживает ввод через AT-SPI: {e}"}, ensure_ascii=False))
-        return
-    try:
-        node = resolve(w, path)
-        same = node is not None and node.getRoleName() == role and sanitize(node.name, 80) == name
-    except Exception:
-        same = False
-    if not same:
-        print(json.dumps({"error": "stale"}))
-        return
-    if role == "password text":  # the server refuses too; never touch a password field from here
-        print(json.dumps({"error": "password"}))
         return
     out = {"ok": False}
     if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses

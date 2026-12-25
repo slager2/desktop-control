@@ -225,3 +225,50 @@ def test_set_reads_item_and_text_from_stdin(atspi, monkeypatch, capsys):
                                                                 "text": "привет"})))
     atspi.main()
     assert json.loads(capsys.readouterr().out) == {"ok": True, "value": "привет", "match": True}
+
+
+# ---------------- stable ref ----------------
+
+class RefNode(Node):
+    def __init__(self, *a, path="", **kw):
+        super().__init__(*a, **kw)
+        self.path = path
+
+
+def act_req(atspi, monkeypatch, capsys, win, req, mode="act"):
+    import io
+    monkeypatch.setattr(atspi, "frame", lambda pid, title: win)
+    monkeypatch.setattr(sys, "argv", ["atspi.py", mode, "1", "Win"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(req)))
+    atspi.main()
+    return json.loads(capsys.readouterr().out)
+
+
+def test_tree_items_carry_ref(atspi):
+    win = Node("Win", children=[RefNode("Удалить", role="push button", path="/org/a11y/atspi/accessible/12")])
+    out = []
+    atspi.walk(win, [], out, [0, 100])
+    assert out[0]["ref"] == "/org/a11y/atspi/accessible/12"
+
+
+def test_act_on_neighbour_with_same_name_is_stale(atspi, monkeypatch, capsys):
+    # Row 1 was deleted: path "1" now points at the old row 3, same role and name.
+    row3 = RefNode("Удалить", role="push button", actions=["click"], path="/a/3")
+    win = Node("Win", children=[RefNode("x", role="label", path="/a/0"), row3])
+    r = act_req(atspi, monkeypatch, capsys, win, {"path": "1", "role": "push button", "name": "Удалить", "ref": "/a/2"})
+    assert r == {"error": "stale"} and row3.done == []
+
+
+def test_act_with_matching_ref(atspi, monkeypatch, capsys):
+    b = RefNode("Удалить", role="push button", actions=["click"], path="/a/2")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[b]),
+                {"path": "0", "role": "push button", "name": "Удалить", "ref": "/a/2"})
+    assert r == {"ok": True, "action": "click"} and b.done == ["click"]
+
+
+def test_set_with_wrong_ref_is_stale(atspi, monkeypatch, capsys):
+    f = RefNode("Поле", role="entry", text="old", path="/a/9")
+    f.queryEditableText = lambda: pytest.fail("must not write")
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[f]),
+                {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/8", "text": "x"}, mode="set")
+    assert r == {"error": "stale"}

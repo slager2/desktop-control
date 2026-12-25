@@ -1,0 +1,108 @@
+"""Live AT-SPI checks on our own GTK test windows (tests/gtk_testwin.py). DESKTOP_LIVE=1 only.
+
+They use AT-SPI actions (doAction, setTextContents, grabFocus), no mouse or keyboard input, so
+they are safe on a nested X server (Xephyr) or Xvfb with a window manager. Every window is killed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "desktop_control" / "atspi.py"
+TESTWIN = ROOT / "tests" / "gtk_testwin.py"
+SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")
+
+pytestmark = [pytest.mark.live,
+              pytest.mark.skipif(not os.environ.get("DISPLAY") or not shutil.which(SYS_PY),
+                                 reason="needs an X display and the system python with pyatspi")]
+
+
+def _gtk_ok(ver: str) -> bool:
+    code = f"import gi; gi.require_version('Gtk', '{ver}.0'); import pyatspi; from gi.repository import Gtk"
+    return subprocess.run([SYS_PY, "-c", code], capture_output=True, timeout=20).returncode == 0
+
+
+class Win:
+    def __init__(self, gtk: str, mode: str, title: str):
+        if not _gtk_ok(gtk):
+            pytest.skip(f"no GTK {gtk} / pyatspi")
+        self.title = title
+        self.p = subprocess.Popen([SYS_PY, str(TESTWIN), gtk, mode, title], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True)
+        assert self.p.stdout.readline().strip() == "ready"
+        time.sleep(0.5)
+        self.log: list[str] = []
+
+    def helper(self, *args: str, req: dict | None = None, env: dict | None = None) -> dict:
+        p = subprocess.run([SYS_PY, "-I", str(HELPER), args[0], str(self.p.pid), self.title, *args[1:]],
+                           input=json.dumps(req or {}), capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **(env or {})})
+        return json.loads(p.stdout)
+
+    def tree(self, query: str = "", role: str = "") -> list[dict]:
+        return self.helper("tree", query, role)["items"]
+
+    def close(self) -> list[str]:
+        time.sleep(0.5)  # let pending actions run before reading the log
+        self.p.terminate()
+        out, _ = self.p.communicate(timeout=5)
+        return [line for line in out.splitlines() if line]
+
+
+@pytest.fixture
+def win(request):
+    made = []
+
+    def make(gtk, mode, title):
+        w = Win(gtk, mode, title)
+        made.append(w)
+        return w
+    yield make
+    for w in made:
+        if w.p.poll() is None:
+            w.p.kill()
+            w.p.wait()
+
+
+def req(item: dict, **extra) -> dict:
+    return {**{k: item.get(k, "") for k in ("path", "role", "name", "ref")}, **extra}
+
+
+# ---------------- 1.2 stable ref ----------------
+
+@pytest.mark.parametrize("gtk", ["3", "4"])
+def test_deleted_row_makes_old_item_stale(win, gtk):
+    w = win(gtk, "rows", f"dc-rows-{gtk}")
+    buttons = w.tree("Удалить", "push button")
+    assert len(buttons) == 3 and all(b.get("ref") for b in buttons)
+    assert w.helper("act", req=req(buttons[0]))["ok"] is True
+    time.sleep(0.3)
+    assert w.helper("act", req=req(buttons[1])) == {"error": "stale"}
+    time.sleep(0.3)
+    assert len(w.tree("Удалить", "push button")) == 2
+    assert w.close() == ["deleted строка 1"]
+
+
+@pytest.mark.parametrize("gtk", ["3", "4"])
+def test_inserted_row_makes_old_item_stale(win, gtk):
+    w = win(gtk, "rows", f"dc-rows-ins-{gtk}")
+    buttons = w.tree("Удалить", "push button")
+    ins = w.tree("Вставить", "push button")[0]
+    assert w.helper("act", req=req(ins))["ok"] is True
+    time.sleep(0.3)
+    r = w.helper("act", req=req(buttons[0]))
+    # The old row 1 button still exists (only its path may have shifted): either it is pressed
+    # (same element) or reported stale. Never a different row.
+    log = w.close()
+    assert log[0] == "inserted"
+    if r.get("ok"):
+        assert log[1:] == ["deleted строка 1"]
+    else:
+        assert r == {"error": "stale"} and log[1:] == []
