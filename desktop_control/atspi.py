@@ -13,6 +13,12 @@
 # ATSPI_CONTENT="x,y,w,h" is that geometry minus the CSD shadow (_GTK_FRAME_EXTENTS): the origin
 # added to WINDOW_COORDS for toolkits whose desktop coordinates are wrong (GTK 4).
 # Prints one JSON object on stdout.
+#
+#   python3 -I atspi.py serve      (long-lived worker, see serve())
+# reads JSON lines {"id", "argv": [MODE, PID, TITLE, ...], "stdin": {...}, "env": {"ATSPI_GEOM": ...}}
+# and writes one JSON line per request: what the one-shot mode prints for that argv/stdin/env, plus
+# "id". stdout carries replies only; logs go to stderr. Window lookups are cached per (pid, title,
+# geometry) and dropped on a "stale" reply, on any exception and when the cached frame went away.
 import json
 import os
 import re
@@ -34,9 +40,12 @@ LIMIT = 80      # items sent back
 BUDGET = 4000   # nodes visited; big web pages are slow over D-Bus
 SEARCH_BUDGET = 20000  # a search must see the whole tree (Telegram Desktop has thousands of nodes)
 TEXT_LIMIT = 6000      # characters read_text returns
-# Per-window context, set in main(): GTK 4 hides nothing about hidden-text entries (see secret_role).
+# Per-window context, set in handle(): GTK 4 hides nothing about hidden-text entries (see secret_role).
 CTX = {"gtk4": False, "rel": False, "origin": (0, 0)}
-# Env ATSPI_COORDS=window (read in main): report WINDOW_COORDS as is (Wayland has no global coordinates); tree
+# The ATSPI_* settings of the request being handled: os.environ in one-shot mode, the request's
+# "env" in serve mode (never the worker's own environment).
+REQ_ENV = {"env": os.environ}
+# Env ATSPI_COORDS=window (read in handle): report WINDOW_COORDS as is (Wayland has no global coordinates); tree
 # and act replies then carry "coords": "window".
 # Words that mark a secret field (GTK 4 heuristic). "PIN" only as a word: not "Spinning", "Shipping".
 SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|secret", re.IGNORECASE)
@@ -49,9 +58,9 @@ STATES = [
 
 def _env_rect(name):
     try:
-        x, y, w, h = map(int, os.environ[name].split(","))
+        x, y, w, h = map(int, REQ_ENV["env"][name].split(","))
         return x, y, w, h
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, AttributeError):
         return None
 
 
@@ -123,7 +132,7 @@ def frame(pid, title):
             (mine if app.get_process_id() == pid else others).extend(wins)
         except Exception:
             continue
-    if os.environ.get("ATSPI_GEOM") and len(mine) > 1:
+    if REQ_ENV["env"].get("ATSPI_GEOM") and len(mine) > 1:
         best = min(mine, key=_geom_score)
         if _geom_score(best) < 80:  # frame decorations differ a little between WM and toolkit
             return best
@@ -364,13 +373,13 @@ def focus(node, wait=0.3):
 ARGV_TEXT = "text in argv rejected (visible in ps): pass it as JSON on stdin {\"text\": ...}"
 
 
-def request(mode):
+def request(mode, a, stdin):
     """The element (and text) to act on.
     argv form:  PATH ROLE NAME [REF]; for set the text comes ONLY as stdin JSON {"text": ...}.
     stdin form (no item in argv): JSON {"path", "role", "name", "ref", "text"}.
     stdin is read only when needed (set, or no item in argv): a caller of act/focus with argv
-    need not give one. Returns {"error": ...} for a set that carries its text in argv."""
-    a = sys.argv[4:]
+    need not give one. Returns {"error": ...} for a set that carries its text in argv.
+    a: argv after MODE PID TITLE; stdin: a dict, or a callable returning the raw stdin text."""
     req = {}
     if a:
         if mode == "set" and (len(a) > 4 or (len(a) == 4 and a[3] and not a[3].startswith("/"))):
@@ -378,10 +387,13 @@ def request(mode):
         a = a + ["", "", "", ""]
         req = {"path": a[0], "role": a[1], "name": a[2], "ref": a[3]}
     if mode == "set" or not a:
-        try:
-            got = json.loads(sys.stdin.read() or "{}")
-        except ValueError:
-            got = {}
+        if callable(stdin):
+            try:
+                got = json.loads(stdin() or "{}")
+            except ValueError:
+                got = {}
+        else:
+            got = stdin if stdin is not None else {}
         if isinstance(got, dict):
             req = {**got, **req} if req else got
     if mode == "set" and not isinstance(req.get("text"), str):
@@ -389,23 +401,41 @@ def request(mode):
     return req
 
 
-def main():
-    mode, pid, title = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def handle(argv, stdin, env, find=None):
+    """One request: argv = MODE PID TITLE [...], stdin = dict or callable (raw text), env = the
+    ATSPI_* settings. Returns the reply object. find(pid, title) -> (window, gtk4, rel) or None
+    replaces the plain frame() lookup (the serve cache)."""
+    REQ_ENV["env"] = env
+    try:
+        return _handle(argv, stdin, env, find or _lookup)
+    finally:
+        REQ_ENV["env"] = os.environ
+
+
+def _lookup(pid, title):
     w = frame(pid, title)
     if w is None:
-        print(json.dumps({"error": "window not found in AT-SPI"}))
-        return
-    CTX["gtk4"] = toolkit_is_gtk4(w)
-    window_only = os.environ.get("ATSPI_COORDS") == "window"
+        return None
+    window_only = REQ_ENV["env"].get("ATSPI_COORDS") == "window"
+    return w, toolkit_is_gtk4(w), None if window_only else _window_relative(w)
+
+
+def _handle(argv, stdin, env, find):
+    mode, pid, title = argv[0], int(argv[1]), argv[2]
+    found = find(pid, title)
+    if found is None:
+        return {"error": "window not found in AT-SPI"}
+    w, CTX["gtk4"], rel = found
+    window_only = env.get("ATSPI_COORDS") == "window"
     if window_only:  # Wayland: no global coordinates; the caller maps window coordinates itself
         CTX["rel"], CTX["origin"] = True, (0, 0)
     else:
-        CTX["rel"] = _window_relative(w)
+        CTX["rel"] = _window_relative(w) if rel is None else rel
         c = _env_rect("ATSPI_CONTENT") or _env_rect("ATSPI_GEOM") or (0, 0, 0, 0)
         CTX["origin"] = (c[0], c[1])
     tag = {"coords": "window"} if window_only else {}
     if mode == "tree":
-        query, role = (sys.argv[4:] + ["", ""])[:2]
+        query, role = (list(argv[3:]) + ["", ""])[:2]
         out, count = [], [0, BUDGET]
         if query or role:
             count[1] = SEARCH_BUDGET
@@ -415,45 +445,37 @@ def main():
             out = [x[2] for x in out[:LIMIT]]
         else:
             walk(w, [], out, count)
-        print(json.dumps({"window": sanitize(w.name), "items": out, "total": count[0], **tag}, ensure_ascii=False))
-        return
-    req = request(mode) if mode != "text" else ({"path": sys.argv[4]} if len(sys.argv) > 4 else request(mode))
+        return {"window": sanitize(w.name), "items": out, "total": count[0], **tag}
+    a = list(argv[3:])
+    req = request(mode, a, stdin) if mode != "text" else ({"path": a[0]} if a else request(mode, a, stdin))
     if req.get("error"):
-        print(json.dumps({"error": req["error"]}, ensure_ascii=False))
-        return
+        return {"error": req["error"]}
     if mode == "text":
         out = []
         node = target(w, req) if req.get("role") else _resolve_or_none(w, req.get("path", ""))
         if node is None:
-            print(json.dumps({"error": "stale"}))
-            return
+            return {"error": "stale"}
         if req.get("role") == "password text":
-            print(json.dumps({"error": "password"}))
-            return
+            return {"error": "password"}
         text(node, out, set(), [SEARCH_BUDGET, 0])
-        print(json.dumps({"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))
-        return
+        return {"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}
     role = req.get("role", "")
     node = target(w, req)
     if node is None:
-        print(json.dumps({"error": "stale"}))
-        return
+        return {"error": "stale"}
     if role == "password text":  # the server refuses too; never touch a password field from here
-        print(json.dumps({"error": "password"}))
-        return
+        return {"error": "password"}
     if mode == "focus":
-        print(json.dumps(focus(node), ensure_ascii=False))
-        return
+        return focus(node)
     if mode == "set":
         want = req["text"]
         try:
             ok = node.queryEditableText().setTextContents(want)
             t = node.queryText()
             got = t.getText(0, t.characterCount)
-            print(json.dumps({"ok": bool(ok), "value": got, "match": got == want}, ensure_ascii=False))
+            return {"ok": bool(ok), "value": got, "match": got == want}
         except Exception as e:
-            print(json.dumps({"error": f"the field does not accept input through AT-SPI: {e}"}, ensure_ascii=False))
-        return
+            return {"error": f"the field does not accept input through AT-SPI: {e}"}
     out = {"ok": False, **tag}
     if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses
         try:
@@ -464,8 +486,7 @@ def main():
                     out["action"] = want
                     if a.doAction(names.index(want)):
                         out["ok"] = True
-                        print(json.dumps(out))
-                        return
+                        return out
                     break  # refused: fall back to the mouse with fresh extents
         except Exception:
             pass
@@ -474,8 +495,115 @@ def main():
         out.update(x=x, y=y, w=ww, h=hh)
     except Exception:
         pass
-    print(json.dumps(out))
+    return out
+
+
+def main():
+    out = handle(sys.argv[1:], sys.stdin.read, os.environ)  # stdin is read only when the mode needs it
+    print(json.dumps(out, ensure_ascii=False))
+
+
+# ---------------- serve: one long-lived worker ----------------
+
+ENV_KEYS = ("ATSPI_GEOM", "ATSPI_CONTENT", "ATSPI_COORDS")
+
+
+class FrameCache:
+    """Window lookups of the worker, per (pid, title, geometry). An entry is reused only while its
+    frame still answers with the name it had (a closed window raises or is renamed); a failed
+    resolve is never stored."""
+
+    def __init__(self):
+        self.entries = {}
+
+    @staticmethod
+    def key(pid, title, env):
+        return (pid, title) + tuple(env.get(k) or "" for k in ENV_KEYS)
+
+    def find(self, env):
+        def find(pid, title):
+            k = self.key(pid, title, env)
+            hit = self.entries.get(k)
+            if hit is not None:
+                found, name = hit
+                try:
+                    if found[0].name == name and not found[0].getState().contains(pyatspi.STATE_DEFUNCT):
+                        return found
+                except Exception:
+                    pass
+                del self.entries[k]
+            found = _lookup(pid, title)
+            if found is not None:
+                self.entries[k] = (found, found[0].name)
+            return found
+        return find
+
+    def clear(self):
+        self.entries.clear()
+
+
+CACHE = FrameCache()  # one per worker process
+
+
+def _drain_events():
+    """Let pending D-Bus signals update libatspi's property cache (no main loop runs here)."""
+    try:
+        from gi.repository import GLib
+        ctx = GLib.MainContext.default()
+        for _ in range(10000):
+            if not ctx.pending():
+                break
+            ctx.iteration(False)
+    except Exception:
+        pass
+
+
+def _serve_one(line, cache):
+    try:
+        msg = json.loads(line)
+        if not isinstance(msg, dict):
+            raise ValueError
+    except ValueError:
+        return {"id": None, "error": "bad request"}
+    rid = msg.get("id")
+    argv, stdin, env = msg.get("argv"), msg.get("stdin") or {}, msg.get("env") or {}
+    if not (isinstance(argv, list) and len(argv) >= 3 and all(isinstance(x, str) for x in argv)) \
+            or not isinstance(stdin, dict) or not isinstance(env, dict):
+        return {"id": rid, "error": "bad request: argv MODE PID TITLE ..., stdin and env objects"}
+    env = {k: str(v) for k, v in env.items() if k in ENV_KEYS and v is not None}
+    try:
+        out = handle(argv, stdin, env, cache.find(env))
+    except Exception as e:
+        cache.clear()
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        return {"error": f"AT-SPI: {type(e).__name__}: {e}"[:500], "id": rid}
+    if out.get("error"):  # stale, window not found...: resolve afresh next time
+        cache.clear()
+    return {**out, "id": rid}
+
+
+def serve(inp=None, out=None):
+    """JSON-lines loop: one request per line on inp, one reply line per request on out."""
+    inp = inp or sys.stdin.buffer
+    out = out or sys.stdout.buffer
+    real_stdout, sys.stdout = sys.stdout, sys.stderr  # a stray print must never corrupt the stream
+    cache = CACHE
+    try:
+        for raw in iter(inp.readline, b""):
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            _drain_events()
+            reply = _serve_one(line, cache)
+            out.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+            out.flush()
+    finally:
+        sys.stdout = real_stdout
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["serve"]:
+        serve()
+    else:
+        main()
