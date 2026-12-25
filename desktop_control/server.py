@@ -8,6 +8,7 @@ actions pause until `resume`.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import concurrent.futures
 import functools
 import hashlib
@@ -17,6 +18,7 @@ import io
 import math
 import os
 import re
+import signal
 import threading
 import time
 import types
@@ -74,7 +76,8 @@ _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
 _FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "thumb": None, "last_pos": None,
-          "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None}
+          "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None,
+          "released": False}
 _state: dict = dict(_FRESH)
 
 
@@ -1302,7 +1305,31 @@ def doctor_mark(ok: bool | None) -> str:
     return "✓" if ok is True else "✗"
 
 
+def shutdown_release() -> None:
+    """On exit: stop the call in progress and release held buttons/modifiers, once."""
+    if _state.get("released"):
+        return
+    _state["released"] = True
+    if _cancel is not _NEVER:
+        _cancel.set()
+    release_input()
+
+
+def install_shutdown_handlers() -> None:
+    """SIGTERM/SIGINT/atexit release held input (a drag or ctrl held when the client kills us)."""
+    def on_signal(signum, frame):
+        shutdown_release()
+        if signum == signal.SIGINT:
+            signal.default_int_handler(signum, frame)  # KeyboardInterrupt, as without the handler
+        raise SystemExit(128 + signum)
+
+    atexit.register(shutdown_release)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, on_signal)
+
+
 def main() -> None:
+    install_shutdown_handlers()
     mcp.run()
 
 

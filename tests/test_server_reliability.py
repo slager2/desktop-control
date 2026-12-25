@@ -492,3 +492,60 @@ def test_resume_when_human_is_idle_or_unknown(fake, idle):
     fake.idle = idle
     server.resume()
     assert not server._state["paused"]
+
+
+# ---------- 4.5 release held input on shutdown ----------
+
+@pytest.fixture
+def hooks(monkeypatch):
+    """main() with mcp.run stubbed; captures the signal handlers and atexit hooks it installs."""
+    import atexit
+    import signal
+    got = {"signals": {}, "atexit": []}
+    monkeypatch.setattr(signal, "signal", lambda sig, h: got["signals"].__setitem__(sig, h))
+    monkeypatch.setattr(atexit, "register", lambda f, *a, **k: got["atexit"].append(f))
+    monkeypatch.setattr(server.mcp, "run", lambda *a, **k: None)
+    return got
+
+
+def test_import_installs_no_signal_handlers():
+    import subprocess
+    import sys
+    code = ("import signal, desktop_control.server; "
+            "print(signal.getsignal(signal.SIGTERM) is signal.SIG_DFL, "
+            "signal.getsignal(signal.SIGINT) is signal.default_int_handler)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert out.stdout.split() == ["True", "True"], out.stderr
+
+
+def test_sigterm_releases_input_once(fake, hooks):
+    import signal
+    server.main()
+    assert signal.SIGTERM in hooks["signals"] and signal.SIGINT in hooks["signals"] and hooks["atexit"]
+    with pytest.raises(SystemExit):
+        hooks["signals"][signal.SIGTERM](signal.SIGTERM, None)
+    for f in hooks["atexit"]:
+        f()
+    assert calls(fake, "release_all") == [("release_all",)]
+
+
+def test_sigint_releases_input_and_interrupts(fake, hooks):
+    import signal
+    server.main()
+    with pytest.raises(KeyboardInterrupt):
+        hooks["signals"][signal.SIGINT](signal.SIGINT, None)
+    assert calls(fake, "release_all") == [("release_all",)]
+
+
+def test_atexit_releases_input(fake, hooks):
+    server.main()
+    for f in hooks["atexit"]:
+        f()
+    assert calls(fake, "release_all") == [("release_all",)]
+
+
+def test_shutdown_without_backend_is_quiet(hooks, monkeypatch):
+    server.set_backend(None)
+    server.main()
+    for f in hooks["atexit"]:
+        f()  # no backend was ever created: nothing to release, no detect()
