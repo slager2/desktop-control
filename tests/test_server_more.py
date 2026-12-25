@@ -161,6 +161,32 @@ def test_focus_window_switches_monitor(fake):
     assert server.view()["monitor"] == 1
 
 
+def test_focus_window_with_marks_shows_the_windows_monitor(fake):
+    fake.mons = TWO_MONITORS
+    fake.wins[1].update(x=2000, y=100, w=800, h=600)
+    fake.pos = (100, 100)
+    server.screenshot()
+    out = server.focus_window("Терминал", look=True, marks=True)
+    assert server.view()["monitor"] == 2 and "are now of monitor 2" in out[0]
+    v = server.view()
+    assert [c for c in fake.calls if c[0] == "grab"][-1][1:] == (v["left"], v["top"], v["w"], v["h"])
+
+
+def test_resume_takes_the_pointer_where_the_human_left_it(fake):
+    """No idle clock (Hyprland, KDE): the next action must not pause again at once."""
+    server.click(10, 10)
+    fake.pos = (900, 700)
+    with pytest.raises(server.BackendError, match="Paused"):
+        server.click(10, 10)
+    server.resume()
+    assert "clicked" in server.click(10, 10)
+
+
+def test_batch_names_an_unexpected_parameter(fake):
+    with pytest.raises(server.BackendError, match="unexpected parameter foo"):
+        server.batch([{"tool": "click", "x": 1, "y": 1, "foo": 2}])
+
+
 def test_focus_window_keeps_all_screens_view(fake):
     fake.mons = TWO_MONITORS
     fake.wins[1].update(x=2000, y=100, w=800, h=600)

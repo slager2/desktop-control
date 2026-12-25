@@ -222,6 +222,12 @@ def test_place_label_falls_back_to_bottom_left_then_right():
     assert server.place_label((10, 10, 100, 40), (12, 14), taken) == (101, 10, 113, 24)
 
 
+def test_place_label_stays_inside_the_image():
+    taken = [(10, 10, 22, 24), (10, 26, 22, 40)]
+    assert server.place_label((10, 10, 100, 40), (12, 14), taken, 113) == (101, 10, 113, 24)
+    assert server.place_label((10, 10, 100, 40), (12, 14), taken, 112) is None
+
+
 def test_place_label_gives_up_when_all_spots_taken():
     taken = [(0, 0, 200, 50)]
     assert server.place_label((10, 10, 100, 40), (12, 14), taken) is None

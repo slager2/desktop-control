@@ -308,13 +308,17 @@ def overlaps(a: tuple, b: tuple) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
-def place_label(box: tuple[int, int, int, int], size: tuple[int, int], taken: list[tuple]) -> tuple | None:
+def place_label(box: tuple[int, int, int, int], size: tuple[int, int], taken: list[tuple],
+                width: int | None = None) -> tuple | None:
     """Where to put a number label of `size` (w, h) for element `box` (x0, y0, x1, y1) so it
     covers no label in `taken`: inside the top-left corner, else inside the bottom-left corner,
-    else just right of the element. None if all three collide (draw the box without a number)."""
+    else just right of the element (if that is inside an image `width` wide). None if nothing fits
+    (draw the box without a number)."""
     x0, y0, x1, y1 = box
     lw, lh = size
     for cx, cy in ((x0, y0), (x0, y1 - lh), (x1 + 1, y0)):
+        if cx > x0 and width is not None and cx + lw > width:
+            continue
         r = (cx, cy, cx + lw, cy + lh)
         if not any(overlaps(r, t) for t in taken):
             return r
@@ -333,7 +337,7 @@ def draw_marks(img: PILImage.Image, items: list[dict]) -> None:
         color = (0, 200, 120, 235) if it.get("ocr") else (255, 170, 0, 235)
         d.rectangle((x0, y0, x1, y1), outline=color, width=1)
         tw = d.textlength(str(i), font=f)
-        r = place_label((x0, y0, x1, y1), (round(tw) + 4, 14), taken)
+        r = place_label((x0, y0, x1, y1), (round(tw) + 4, 14), taken, img.width)
         if r is None:
             continue
         taken.append(r)
@@ -455,12 +459,14 @@ def settle_profile(kind: str) -> S.Profile:
     return p
 
 
-def before(kind: str = "click") -> None:
-    """Start of an action: check for a human takeover and take the before-frame(s) the settle
+def before(kind: str = "click", window: str = "") -> None:
+    """Start of an action: check for a human takeover, bring the keyboard target `window` forward
+    (before the frames: a window switch must not pass for the effect of the typing) and take the before-frame(s) the settle
     wait compares with. Outside batch two frames NOISE_GAP apart: cells that already change
     between them (video, spinner, clock) are ignored afterwards. A batch click takes none (it
     only waits for quiet afterwards)."""
     guard()
+    input_target(window)
     _state["kind"], _state["before"], _state["noise"] = kind, None, None
     if settle_profile(kind).skip_first or not cheap_frames():
         return
@@ -500,15 +506,18 @@ def settle(profile: S.Profile) -> S.Result | None:
 
 def paste_settle(cap_s: float) -> None:
     """Backend hook (Backend.paste_settle): return once the screen reacted to a paste and went
-    quiet, at most cap_s. Compares with the latest frame seen (the action's before-frame)."""
+    quiet, at most cap_s. Compares with the latest frame seen (the action's before-frame). With no
+    visible change it waits the whole cap: a slow app (Electron) may not have read the clipboard
+    yet, and restoring it early would paste the old content."""
     if not cheap_frames():
         time.sleep(cap_s)
         return
-    p = dataclasses.replace(S.PROFILES["type_text"], max_ms=max(1, round(cap_s * 1000)))
+    cap_ms = max(1, round(cap_s * 1000))
+    p = dataclasses.replace(S.PROFILES["type_text"], first_ms=cap_ms, max_ms=cap_ms)
     b = _state.get("frame")
     if b is None:
         b = grab_view()
-    r = S.wait_for_settle(grab_view, b, p, clock=_settle_clock, sleep=_settle_sleep)
+    r = S.wait_for_settle(grab_view, b, p, noise_frame=_state["noise"], clock=_settle_clock, sleep=_settle_sleep)
     if r.frame is not None:
         _state["frame"] = r.frame
 
@@ -866,8 +875,7 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     is brought forward first and nothing is typed if it does not become active (empty = type into
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
     it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click."""
-    before("type_text")
-    input_target(window)
+    before("type_text", window)
     backend().type_text(text)
     if enter:
         time.sleep(0.15)
@@ -885,12 +893,11 @@ def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks
     screenshot after; marks=True numbers it for ui_click."""
     if not 1 <= repeat <= MAX_REPEAT:
         raise BackendError(f"repeat must be 1 to {MAX_REPEAT}, not {repeat}: nothing pressed")
-    before("key")
     try:
         combos = K.parse(combo)
     except ValueError as e:
         raise BackendError(str(e))
-    input_target(window)
+    before("key", window)
     backend().keys(combos * repeat)
     return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""), marks)
 
@@ -965,6 +972,12 @@ def focus_window(window: str, look: bool = False, marks: bool = False):
                            "click the window or try again")
     mon = follow_window(w)
     if mon is not None:
+        if look and marks and not _state["batch"]:  # numbered marks need a picture of that monitor
+            r = after(False, msg)
+            _state["view"], _state["next_monitor"] = pick_view(mon), None
+            t, note, _ = load_marks(view())
+            return [r + f", the window is on monitor {mon}: this picture and all coordinates are now of monitor {mon}"
+                    + note, render(marks=t["items"] if t else None)]
         msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
     return after(look, msg, marks)
 
@@ -1233,7 +1246,7 @@ def check_batch(actions) -> None:
         hints = typing.get_type_hints(fn)
         for k, v in args.items():
             if k not in params:
-                raise BackendError(f"{where} ({name}): missing parameter {k}: nothing was done")
+                raise BackendError(f"{where} ({name}): unexpected parameter {k}: nothing was done")
             hint = hints.get(k, inspect.Parameter.empty)
             if not type_ok(v, hint):
                 want = getattr(hint, "__name__", None) or str(hint)
@@ -1308,7 +1321,7 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
              x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None) -> str:
     """Wait until an element appears, instead of guessing with wait + screenshot. Looks in the
     accessibility tree like ui_find (text: part of the name, role: e.g. "push button"); when text
-    is given and the tree has no match, also reads the screen (or the region x0,y0,x1,y1) with OCR.
+    is given and the tree has no match, also reads the screen (or the region x0,y0,x1,y1) with OCR (role is ignored there).
     window: id or title/app part, empty = active window. timeout: 0-30 s. Returns the numbered
     matches, ready for ui_click, or "not found". Stops if the human takes over."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_WAIT:
@@ -1398,6 +1411,10 @@ def resume() -> str:
                            "the mouse and keyboard, then call resume again")
     _state["paused"] = False
     _state["t_act"] = time.monotonic()  # input before this moment is the human's handover
+    try:  # without an idle clock guard() compares the pointer: start from where the human left it
+        _state["last_pos"] = backend().cursor()
+    except Exception:
+        _state["last_pos"] = None
     return "resumed"
 
 

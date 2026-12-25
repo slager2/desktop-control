@@ -112,8 +112,8 @@ def test_paste_settle_hook_is_installed_and_bounded(fake):
     assert callable(fake.paste_settle)
     t0 = fake.clock.now()
     fake.wait_after_paste(0.6)
-    # static screen: no first change within the type_text profile's 100 ms
-    assert 0.09 <= fake.clock.now() - t0 <= 0.2
+    # static screen: the app may not have read the clipboard yet, so the whole cap is used
+    assert 0.59 <= fake.clock.now() - t0 <= 0.65
     scripted(fake, [(t, [(t, 0, t + 300, 300)]) for t in range(0, 5000, 20)])
     server.before("type_text")
     t0 = fake.clock.now()
@@ -176,3 +176,20 @@ def test_slow_frames_paste_waits_the_full_cap(fake, monkeypatch):
     fake.cheap_frames = False
     fake.wait_after_paste(0.6)
     assert slept == [0.6] and not [c for c in fake.calls if c[0] == "grab"]
+
+
+def test_paste_settle_waits_for_a_slow_app(fake):
+    """The paste shows up after 250 ms (Electron): the clipboard must not be restored before."""
+    scripted(fake, [(0, []), (250, [(1000, 600, 1199, 799)])])
+    t0 = fake.clock.now()
+    fake.wait_after_paste(0.6)
+    assert 0.29 <= fake.clock.now() - t0 <= 0.45
+
+
+def test_keyboard_target_is_focused_before_the_before_frame(fake):
+    for act in (lambda: server.type_text("hi", window="Терминал"), lambda: server.key("Tab", window="Терминал")):
+        fake.wins[0]["active"], fake.wins[1]["active"] = True, False
+        fake.calls.clear()
+        act()
+        names = [c[0] for c in fake.calls]
+        assert names.index("focus") < names.index("grab")
