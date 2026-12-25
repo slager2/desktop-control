@@ -11,6 +11,7 @@
 # Prints one JSON object on stdout.
 import json
 import os
+import re
 import sys
 import time
 
@@ -29,6 +30,10 @@ LIMIT = 80      # items sent back
 BUDGET = 4000   # nodes visited; big web pages are slow over D-Bus
 SEARCH_BUDGET = 20000  # a search must see the whole tree (Telegram Desktop has thousands of nodes)
 TEXT_LIMIT = 6000      # characters read_text returns
+# Per-window context, set in main(): GTK 4 hides nothing about hidden-text entries (see secret_role).
+CTX = {"gtk4": False}
+# Words that mark a secret field (GTK 4 heuristic). "PIN" only as a word: not "Spinning", "Shipping".
+SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|secret", re.IGNORECASE)
 STATES = [
     ("focused", pyatspi.STATE_FOCUSED), ("checked", pyatspi.STATE_CHECKED),
     ("selected", pyatspi.STATE_SELECTED), ("expanded", pyatspi.STATE_EXPANDED),
@@ -78,6 +83,70 @@ def frame(pid, title):
     return None
 
 
+def toolkit_is_gtk4(w):
+    """GTK 4 says toolkit "GTK" (GTK 3 says "gtk"); the version settles it when available."""
+    try:
+        app = w.getApplication() if hasattr(w, "getApplication") else w.get_application()
+        name, ver = app.get_toolkit_name() or "", app.get_toolkit_version() or ""
+    except Exception:
+        return False
+    return name.lower() == "gtk" and (ver.startswith("4.") or (name == "GTK" and not ver))
+
+
+def _single_line_field(role, st):
+    return role in ("text", "entry") and st.contains(pyatspi.STATE_EDITABLE) and not st.contains(pyatspi.STATE_MULTI_LINE)
+
+
+def _labels(node):
+    """Texts that describe a field: name, description, labelled-by targets, nearest preceding label
+    among its siblings (or its parent's siblings, for a field wrapped in its own box)."""
+    out = [node.name or ""]
+    try:
+        out.append(node.description or "")
+    except Exception:
+        pass
+    try:
+        for rel in node.getRelationSet() or []:
+            if rel.getRelationType() == pyatspi.RELATION_LABELLED_BY:
+                out += [rel.getTarget(i).name or "" for i in range(rel.getNTargets())]
+    except Exception:
+        pass
+    cur = node
+    for _ in range(2):
+        try:
+            parent, idx = cur.parent, cur.getIndexInParent()
+        except Exception:
+            break
+        if parent is None or idx is None or idx < 0:
+            break
+        for i in range(idx - 1, max(-1, idx - 8), -1):
+            try:
+                sib = parent.getChildAtIndex(i)
+                if sib is not None and sib.getRoleName() == "label":
+                    out.append(sib.name or "")
+                    return out
+            except Exception:
+                continue
+        cur = parent
+    return out
+
+
+def secret_role(node, role, st):
+    """The role to report. GTK 4 exposes a Gtk.Entry with hidden text as a plain "text", with no
+    state, attribute or interface that differs, and gives its text to anyone: there a single-line
+    field whose name/description/label/preceding label says password, PIN, token... counts as
+    "password text" (refused everywhere). A heuristic: a secret field with an innocent label is
+    still not flagged, but its text is never returned either (see walk/text)."""
+    if CTX["gtk4"] and _single_line_field(role, st) and any(SECRET.search(t) for t in _labels(node) if t):
+        return "password text"
+    return role
+
+
+def _hide_text(role, st):
+    """GTK 4 single-line fields never return their text: a hidden one cannot be told apart."""
+    return role == "password text" or (CTX["gtk4"] and _single_line_field(role, st))
+
+
 def walk(node, path, out, count, match=None):
     if count[1] <= 0:
         return
@@ -91,6 +160,7 @@ def walk(node, path, out, count, match=None):
         return
     editable = st.contains(pyatspi.STATE_EDITABLE)
     if role in ROLES or (role == "text" and editable):
+        role = secret_role(node, role, st)
         item = {"path": ".".join(map(str, path)), "role": role, "name": sanitize(node.name, 80)}
         ref = ref_of(node)
         if ref:
@@ -103,7 +173,7 @@ def walk(node, path, out, count, match=None):
             item.update(x=e.x, y=e.y, w=e.width, h=e.height)
         except Exception:
             pass
-        if role in TEXT_ROLES and role != "password text":
+        if role in TEXT_ROLES and not _hide_text(role, st):
             try:
                 t = node.queryText()
                 item["value"] = sanitize(t.getText(0, min(t.characterCount, 80)), 80)
@@ -142,13 +212,16 @@ def text(node, out, seen, budget):
         if not node.getState().contains(pyatspi.STATE_SHOWING):
             return
         parts = []
-        if node.getRoleName() != "password text":  # never read a password over D-Bus
+        st = node.getState()
+        role = secret_role(node, node.getRoleName(), st)
+        if role != "password text":  # never read a password over D-Bus
             parts.append(node.name or "")
-            try:
-                t = node.queryText()
-                parts.append(t.getText(0, min(t.characterCount, 2000)))
-            except Exception:
-                pass
+            if not _hide_text(role, st):
+                try:
+                    t = node.queryText()
+                    parts.append(t.getText(0, min(t.characterCount, 2000)))
+                except Exception:
+                    pass
         for p in parts:
             p = " ".join(sanitize(p, 2000).split())
             if p and p not in seen:
@@ -196,7 +269,9 @@ def target(w, req):
     the same role and name, and, when the request carries a ref, the same object path."""
     node = _resolve_or_none(w, req.get("path", ""))
     try:
-        if node is None or node.getRoleName() != req.get("role", "") or sanitize(node.name, 80) != req.get("name", ""):
+        if node is None or sanitize(node.name, 80) != req.get("name", ""):
+            return None
+        if secret_role(node, node.getRoleName(), node.getState()) != req.get("role", ""):
             return None
     except Exception:
         return None
@@ -242,6 +317,7 @@ def main():
     if w is None:
         print(json.dumps({"error": "окно не найдено в AT-SPI"}))
         return
+    CTX["gtk4"] = toolkit_is_gtk4(w)
     if mode == "tree":
         query, role = (sys.argv[4:] + ["", ""])[:2]
         out, count = [], [0, BUDGET]
@@ -261,6 +337,9 @@ def main():
         node = target(w, req) if req.get("role") else _resolve_or_none(w, req.get("path", ""))
         if node is None:
             print(json.dumps({"error": "stale"}))
+            return
+        if req.get("role") == "password text":
+            print(json.dumps({"error": "password"}))
             return
         text(node, out, set(), [SEARCH_BUDGET, 0])
         print(json.dumps({"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}, ensure_ascii=False))

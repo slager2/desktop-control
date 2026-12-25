@@ -134,3 +134,86 @@ def test_focus_gtk4_reports_failure_not_success(win):
         assert r["ok"] is False and r["error"]
         assert "focused" not in next(i for i in w.tree() if i["role"] in ("entry", "text"))["states"]
     assert w.close() == []
+
+
+# ---------------- 1.6 passwords never leak ----------------
+
+TYPE_SECRETS = r'''
+import sys, pyatspi
+pid, prefix = int(sys.argv[1]), sys.argv[2]
+n = 0
+def walk(node):
+    global n
+    for i in range(node.childCount):
+        c = node.getChildAtIndex(i)
+        if c is None:
+            continue
+        st = c.getState()
+        if c.getRoleName() in ("text", "entry", "password text") and st.contains(pyatspi.STATE_EDITABLE) \
+                and not st.contains(pyatspi.STATE_MULTI_LINE):
+            n += 1
+            c.queryEditableText().setTextContents(f"{prefix}{n}")
+        walk(c)
+for app in pyatspi.Registry.getDesktop(0):
+    if app is not None and app.get_process_id() == pid:
+        walk(app)
+print(n)
+'''
+
+
+def _type_secrets(pid: int, prefix: str) -> int:
+    """Put a secret into every single-line field via AT-SPI (no keyboard)."""
+    p = subprocess.run([SYS_PY, "-c", TYPE_SECRETS, str(pid), prefix], capture_output=True, text=True, timeout=30)
+    return int(p.stdout.strip() or 0)
+
+
+def _no_leak(w, prefix: str) -> None:
+    dump = json.dumps(w.helper("tree"), ensure_ascii=False) + json.dumps(w.helper("text"), ensure_ascii=False)
+    dump += json.dumps(w.helper("tree", prefix), ensure_ascii=False)  # a search by value finds nothing
+    assert prefix not in dump
+
+
+class Zenity(Win):
+    def __init__(self, args: list[str], title: str):
+        if not shutil.which("zenity"):
+            pytest.skip("no zenity")
+        self.title, self.log = title, []
+        self.p = subprocess.Popen(["zenity", *args, "--title", title], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True)
+        time.sleep(2)
+
+
+@pytest.mark.parametrize("args", [["--password"], ["--entry", "--hide-text", "--text", "Введите токен"]])
+def test_zenity_secret_never_in_output(args):
+    w = Zenity(args, "dc-zenity-" + args[0].strip("-"))
+    try:
+        assert _type_secrets(w.p.pid, "Zs3cr3t") >= 1
+        _no_leak(w, "Zs3cr3t")
+        pw = [i for i in w.tree() if i["role"] == "password text"]
+        assert pw and w.helper("set", req=req(pw[0], text="x")) == {"error": "password"}
+    finally:
+        w.p.kill()
+        w.p.wait()
+
+
+@pytest.mark.parametrize("gtk", ["3", "4"])
+def test_testwin_hidden_fields_never_in_output(win, gtk):
+    w = win(gtk, "password", f"dc-pw-{gtk}")
+    assert _type_secrets(w.p.pid, "S3cr3tQ") >= 4
+    if gtk == "3":  # GTK 3 marks every hidden entry: the 3 hidden ones never leak, "Город" (4th) shows
+        for k in range(1, 4):
+            _no_leak(w, f"S3cr3tQ{k}")
+        assert "S3cr3tQ4" in json.dumps(w.helper("tree"), ensure_ascii=False)
+    else:  # GTK 4: no single-line field returns its text
+        _no_leak(w, "S3cr3tQ")
+    items = w.tree()
+    by_name = {i["name"]: i for i in items}
+    assert by_name["API token"]["role"] == "password text"
+    city = by_name["Город"]
+    assert city["role"] in ("text", "entry")
+    r = w.helper("set", req=req(city, text="Алматы"))
+    assert r["ok"] is True and r["match"] is True
+    nameless = [i for i in items if i["name"] == "" and i["role"] == "password text"]
+    assert nameless and all(w.helper(m, req=req(nameless[0], text="x")) == {"error": "password"}
+                            for m in ("set", "act", "focus", "text"))
+    assert any("многострочный" in i.get("value", "") for i in items)  # multi-line text still readable

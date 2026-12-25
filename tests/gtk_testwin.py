@@ -5,7 +5,8 @@ GTK: 3 or 4. MODE:
   focus     an entry and a "Удалить всё" button that has the initial focus
   rows      3 rows "строка N" + an identical "Удалить" button that deletes its row, and
             "Вставить" that inserts a new row at the top
-  password  a labelled "Пароль" field with hidden text, a password entry, a plain entry
+  password  hidden fields: after a "Пароль:" label, named "API token", named "Ключ доступа";
+            a GtkPasswordEntry (GTK 4); a plain "Город" entry; a multi-line text view
 Prints "ready" on stdout once the window is shown. Every action is logged on stdout
 ("deleted строка 2", "inserted строка 0") so a test can check what really happened.
 """
@@ -96,11 +97,15 @@ def build(win):
     elif MODE == "password":
         add(box, Gtk.Label(label="Пароль:"))
         add(box, entry("", hidden=True))  # nameless hidden field right after a "Пароль" label
-        add(box, entry("", hidden=True, name="Ключ доступа"))
+        add(box, entry("", hidden=True, name="API token"))
+        add(box, entry("", hidden=True, name="Ключ доступа"))  # hidden, but no telltale word
         if GTK == "4":
             add(box, Gtk.PasswordEntry())
         add(box, Gtk.Label(label="Город:"))
         add(box, entry("", name="Город"))
+        view = Gtk.TextView()
+        view.get_buffer().set_text("многострочный текст")
+        add(box, view)
     if GTK == "4":
         win.set_child(box)
     else:
