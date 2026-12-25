@@ -272,7 +272,7 @@ def test_launch_adds_accessibility_flag_for_chromium_like(monkeypatch, tmp_path,
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     b.launch(app)
     assert spawned and spawned[0][-1] == "--force-renderer-accessibility"
     assert spawned[0][:-1] == tuple(desktop_entry.parse_exec(exec_line))
@@ -288,7 +288,7 @@ def test_launch_classifies_by_program_not_raw_exec_line(monkeypatch, tmp_path, e
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
     b.launch("tool")
     assert spawned == [("gtk-launch", "tool")]
@@ -299,7 +299,7 @@ def test_launch_plain_app_uses_gtk_launch(monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
     b.launch("gedit")
     assert spawned == [("gtk-launch", "org.gnome.gedit")]
@@ -312,7 +312,7 @@ def test_launch_skips_hidden_and_nodisplay_fuzzy_matches(monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     b = make(monkeypatch, "sway")
     spawned = []
-    monkeypatch.setattr(b, "_spawn", lambda *cmd: spawned.append(cmd))
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, **k: spawned.append(cmd))
     monkeypatch.setattr(b, "_has", lambda tool: tool == "gtk-launch")
     b.launch("t")
     assert spawned == [("gtk-launch", "org.telegram.desktop")]
@@ -340,6 +340,7 @@ def test_type_text_wtype_runs_each_call(monkeypatch):
     runs = []
     monkeypatch.setattr(b, "_has", lambda tool: tool == "wtype")
     monkeypatch.setattr(b, "_run", lambda *cmd, **k: runs.append(cmd) or b"")
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)  # not a terminal (asked since 5.1)
     b.type_text("one\ntwo")
     assert runs == [("wtype", "--", "one"), ("wtype", "-M", "shift", "-k", "Return", "-m", "shift", "--", "two")]
 
@@ -451,7 +452,7 @@ def test_doctor_hyprland_grim_1x1_and_takeover_row(monkeypatch):
     assert ("grim", "-t", "png", "-g", "0,0 1x1", "-") in calls
     assert rows["скриншот"][0] is True and "1x1" in rows["скриншот"][1]
     assert rows["мониторы"] == (True, "1 шт., рабочий стол 1920x1080")
-    assert rows["движение мыши"][0] is True
+    assert rows["движение мыши"][0] is None  # 4.1: not probed, so not a tick
     assert rows["клики, прокрутка, drag"][0] is False  # no ydotool: clicks can't work, say so
     ok, note = rows["детектор человека"]
     assert ok is True and "мышь" in note and "клавиатур" in note

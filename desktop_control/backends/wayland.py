@@ -4,23 +4,43 @@ Wayland has no universal API for screenshots, input or window lists, so every su
 a tool per compositor (detected from the environment) and doctor() reports each choice:
 
   screenshots  grim (wlroots) > spectacle (KDE) > org.gnome.Shell.Screenshot > XDG portal > gnome-screenshot
-  mouse        hyprctl movecursor / swaymsg seat cursor (exact) > ydotool (uinput, needs ydotoold)
-  keys, text   wtype (wlroots virtual keyboard, layout-aware, Unicode) > ydotool + wl-copy paste
+  mouse        hyprctl movecursor / swaymsg seat cursor (exact) > dotool (uinput, absolute device) >
+               ydotool (uinput, needs ydotoold; NOT on KDE, see below)
+  keys, text   wtype (wlroots virtual keyboard, layout-aware; ASCII text) > ydotool + wl-copy paste
+               (non-ASCII text is pasted through wl-copy even with wtype: wtype mangles it in Chromium)
   windows      swaymsg / hyprctl / kdotool / GNOME "Window Calls" extension > AT-SPI frames
 
 Coordinates are compositor LOGICAL pixels (what window rects and cursor commands use). With
 output scaling the captured image is resized to logical size, so pixels stay 1:1 with clicks.
 
 Known limits:
-- cursor(): only Hyprland can report the pointer (cursor_is_real = True). Elsewhere it is the last
-  position WE moved to and cursor_is_real = False.
+- cursor(): Hyprland (hyprctl cursorpos) and KDE with a working kdotool (getmouselocation) report
+  the real pointer (cursor_is_real = True). Elsewhere it is the last position WE moved to and
+  cursor_is_real = False. Where the pointer is real, every move() reads it back (POINTER_TOLERANCE
+  px, up to POINTER_WAIT s) and raises BackendError on a miss, so no click follows a wrong move.
 - idle_ms(): no portable idle query on Wayland, returns None. Human-takeover detection therefore
-  works only on Hyprland, and only for the mouse (the server compares hyprctl cursorpos with where
-  we left the pointer); keyboard use is never noticed. On other compositors there is none.
+  works only where the pointer is real (Hyprland, KDE+kdotool), and only for the mouse (the server
+  compares the pointer with where we left it); keyboard use is never noticed.
 - Key codes for ydotool assume a US layout (wtype is layout-aware).
-- ydotool moves through a virtual relative mouse: pointer acceleration distorts it. Set a flat
-  acceleration profile for the "ydotoold virtual device" or prefer sway/Hyprland native moves.
+- ydotool moves through a virtual relative mouse: pointer acceleration distorts it, and
+  `ydotool mousemove --absolute` on KWin always lands at 0,0 with exit code 0 (the ydotoold device
+  has no EV_ABS: it jumps to the corner, then KWin drops the relative offset). So on KDE the mouse
+  is dotool only and there is no ydotool fallback: a blind click at 0,0 is worse than an error.
+- dotool: `mouseto X Y` takes fractions 0..1 of the whole virtual desktop (monitors()[0]); dotool
+  1.6 clamps an out-of-range value badly (y becomes 0), so dotool_mouseto() clamps first. Actions go
+  as stdin lines, never through a shell. When dotoold is reading its FIFO ($DOTOOL_PIPE or
+  /tmp/dotool-pipe) they are written through dotoolc; otherwise the backend keeps ONE dotool
+  process of its own alive and writes to its stdin. A fresh dotool needs time for the compositor to
+  register its virtual devices (DOTOOL_INIT_DELAY, env DESKTOP_DOTOOL_DELAY, default 0.5 s, paid
+  once), and a long-lived process also keeps a pressed button pressed between calls (drag): a
+  dotool per call would destroy its device, and with it the held button.
+- KDE windows: kdotool lists them; "hidden" (minimized) comes from org.kde.KWin.getWindowInfo over
+  gdbus/qdbus6/qdbus, since KWin keeps a minimized window's geometry. Without that D-Bus call hidden
+  is None (unknown). Untitled plasmashell windows (panels, desktop) are dropped.
 - AT-SPI extents on Wayland are often window-relative (GTK4, some Qt) or 0: see _fix_items().
+  On sway the helper is asked for WINDOW_COORDS (env ATSPI_COORDS=window; it answers "coords":
+  "window" when it honours that) and boxes are offset by the client surface origin (node rect +
+  window_rect), not the container rect: that was a title bar off and hit the neighbouring element.
 - GNOME without the Window Calls extension is the weakest path: windows come from AT-SPI frames,
   whose geometry is frequently 0,0, and focusing relies on AT-SPI grabFocus.
 """
@@ -30,9 +50,12 @@ import ast
 import io
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -56,7 +79,16 @@ INSTALL = {  # package names: apt / dnf / pacman
     "wl-clipboard": "apt install wl-clipboard | dnf install wl-clipboard | pacman -S wl-clipboard",
     "kdotool": "cargo install kdotool (or AUR kdotool-git)",
     "pyatspi": "apt install python3-pyatspi | dnf install python3-pyatspi | pacman -S python-atspi",
+    "dotool": ("Arch: pacman -S dotool или из AUR (yay -S dotool); Debian/Ubuntu/Fedora: собери с "
+               "git.sr.ht/~geb/dotool. Затем доступ к /dev/uinput: sudo usermod -aG input $USER, "
+               "sudo modprobe uinput (навсегда: echo uinput | sudo tee /etc/modules-load.d/uinput.conf), "
+               "перезайди в сеанс. Для скорости: systemctl --user enable --now dotoold"),
 }
+POINTER_TOLERANCE = 2   # px: a move counts as done when the real pointer is this close
+POINTER_WAIT = 0.2      # s: how long move() waits for the real pointer to arrive
+# Seconds a fresh dotool needs before the compositor sees its virtual devices (events sent earlier
+# are lost). Paid once per backend: the dotool process is kept alive afterwards.
+DOTOOL_INIT_DELAY = float(os.environ.get("DESKTOP_DOTOOL_DELAY", "0.5"))
 
 # ---- Linux input event codes (linux/input-event-codes.h) ----
 EVDEV = {"Escape": 1, "BackSpace": 14, "Tab": 15, "Return": 28, "space": 57, "Caps_Lock": 58, "Print": 99,
@@ -78,6 +110,9 @@ for _shifted, _base in zip('!@#$%^&*()_+{}:"~<>?|', "1234567890-=[];'`,./\\"):
     CHARS[_shifted] = (CHARS[_base][0], True)
 CHARS[" "] = (57, False)
 WTYPE_MODS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "logo"}
+# GTK3 ignores a lone Return/BackSpace/ctrl+a from wtype (the virtual keyboard goes away before the
+# key is processed); one more no-op key at the end makes it stick. Verified on headless sway 1.9.
+WTYPE_FLUSH = ["-k", "VoidSymbol"]
 
 
 def _split(combo: str) -> tuple[list[str], str]:
@@ -159,7 +194,44 @@ def wtype_text_calls(text: str) -> list[list[str]]:
     return calls
 
 
+def dotool_pipe() -> str:
+    """The FIFO dotoold reads and dotoolc writes (same rule as both scripts)."""
+    return os.environ.get("DOTOOL_PIPE") or "/tmp/dotool-pipe"
+
+
+def dotool_mouseto(x: int, y: int, root: dict) -> str:
+    """Absolute pixel -> dotool `mouseto` with fractions of the whole virtual desktop (root =
+    monitors()[0]). Clamped here: dotool 1.6 turns an out-of-range y into 0."""
+    fx = min(1.0, max(0.0, (x - root["left"]) / max(1, root["width"])))
+    fy = min(1.0, max(0.0, (y - root["top"]) / max(1, root["height"])))
+    return f"mouseto {fx:.6f} {fy:.6f}"
+
+
 # ---- pure parsers (unit-testable on fabricated JSON) ----
+
+def parse_kwin_info(text: str) -> dict:
+    """org.kde.KWin.getWindowInfo output -> {key: bool|str}. Understands gdbus
+    ("({'minimized': <false>, 'caption': <'x'>},)") and qdbus ("minimized: false") forms;
+    only booleans are converted, the rest stays text."""
+    out: dict = {}
+    for key, val in re.findall(r"'(\w+)': <([^>]*)>", text):
+        out[key] = {"true": True, "false": False}.get(val, val.strip("'"))
+    if not out:
+        for ln in text.splitlines():
+            key, sep, val = ln.partition(":")
+            if sep and re.fullmatch(r"\w+", key.strip()):
+                val = val.strip()
+                out[key.strip()] = {"true": True, "false": False}.get(val, val)
+    return out
+
+
+def parse_kdotool_mouse(text: str) -> tuple[int, int]:
+    """`kdotool getmouselocation --shell` ("X=..", "Y=..", ...) -> (x, y); ValueError if absent."""
+    vals = dict(ln.strip().partition("=")[::2] for ln in text.splitlines() if "=" in ln)
+    if "X" not in vals or "Y" not in vals:
+        raise ValueError(f"kdotool getmouselocation: {text.strip()[:80]!r}")
+    return int(float(vals["X"])), int(float(vals["Y"]))
+
 
 def bbox(mons: list[dict]) -> list[dict]:
     if not mons:
@@ -223,11 +295,15 @@ def parse_sway_tree(tree: dict) -> list[dict]:
         if node.get("type") in ("con", "floating_con") and node.get("pid") and not node.get("nodes"):
             r = node.get("rect", {})
             app = node.get("app_id") or (node.get("window_properties") or {}).get("class") or ""
-            res.append({"id": str(node["id"]), "title": node.get("name") or "", "app": app, "pid": int(node["pid"]),
-                        "x": r.get("x", 0), "y": r.get("y", 0), "w": r.get("width", 0), "h": r.get("height", 0),
-                        "active": bool(node.get("focused")),
-                        "hidden": ws_name == "__i3_scratch" or node.get("visible") is False,
-                        "desk": -1 if ws_name == "__i3_scratch" else int(ws_num or 0)})
+            win = {"id": str(node["id"]), "title": node.get("name") or "", "app": app, "pid": int(node["pid"]),
+                   "x": r.get("x", 0), "y": r.get("y", 0), "w": r.get("width", 0), "h": r.get("height", 0),
+                   "active": bool(node.get("focused")),
+                   "hidden": ws_name == "__i3_scratch" or node.get("visible") is False,
+                   "desk": -1 if ws_name == "__i3_scratch" else int(ws_num or 0)}
+            wr = node.get("window_rect")
+            if wr:  # the client surface inside the container (past border and title bar)
+                win["cx"], win["cy"] = win["x"] + wr.get("x", 0), win["y"] + wr.get("y", 0)
+            res.append(win)
         for child in node.get("nodes", []) + node.get("floating_nodes", []):
             walk(child, ws_num, ws_name)
 
@@ -267,17 +343,23 @@ def window_relative(items: list[dict], win: dict) -> bool:
     return False
 
 
-def _fix_items(items: list[dict], win: dict) -> list[dict]:
-    """Make AT-SPI boxes absolute: drop all-zero geometry, add the window origin to relative boxes."""
+def _fix_items(items: list[dict], win: dict, coords: str = "") -> list[dict]:
+    """Make AT-SPI boxes absolute: drop all-zero geometry, add the window origin to relative boxes.
+
+    coords is what the helper says it returned: "window" (WINDOW_COORDS, asked for with env
+    ATSPI_COORDS=window) is always relative, "desktop" never; "" (an older helper) falls back to the
+    window_relative() heuristic. Relative boxes count from the client surface: the window's
+    content origin "cx","cy" when known (sway window_rect: past border and title bar), else x,y."""
     for i in items:
         if "x" in i and i.get("w", 0) <= 0 and i.get("h", 0) <= 0 and i["x"] == 0 and i["y"] == 0:
             for k in ("x", "y", "w", "h"):
                 i.pop(k, None)
-    if window_relative(items, win):
+    if coords == "window" or (coords != "desktop" and window_relative(items, win)):
+        ox, oy = win.get("cx", win["x"]), win.get("cy", win["y"])
         for i in items:
             if "x" in i:
-                i["x"] += win["x"]
-                i["y"] += win["y"]
+                i["x"] += ox
+                i["y"] += oy
     return items
 
 
@@ -359,6 +441,7 @@ def _atspi_path() -> Path:
 class WaylandBackend(Backend):
     name = "wayland"
     doctor_covers_screenshot = True  # the "скриншот" row; never triggers the portal
+    doctor_covers_takeover = True  # the "детектор человека" row
 
     def __init__(self) -> None:
         env = os.environ
@@ -379,9 +462,15 @@ class WaylandBackend(Backend):
         self._last = (0, 0)
         self._moved = False  # has move() run yet? until then _last means nothing
         # True only where cursor() asks the compositor; elsewhere it echoes our own last move, so the
-        # server's "pointer moved away" takeover check must not trust it.
-        self.cursor_is_real = self.compositor == "hyprland"
+        # server's "pointer moved away" takeover check must not trust it. KDE: probed lazily.
+        self._cursor_real: bool | None = True if self.compositor == "hyprland" else (
+            None if self.compositor == "kde" else False)
         self._ydo_legacy: bool | None = None
+        self._dotool_proc: subprocess.Popen | None = None
+        self._wtype_holder: subprocess.Popen | None = None  # background wtype holding modifiers
+        self._kwin_dbus: bool | None = None  # does org.kde.KWin.getWindowInfo answer?
+        self._gnome_ext_ok: bool | None = None
+        self._dotool_err: list[str] = []
 
     # ---------------- process helpers ----------------
     @staticmethod
@@ -411,10 +500,10 @@ class WaylandBackend(Backend):
             raise BackendError("системный python вернул не JSON (нет pyatspi/gi?)")
 
     @staticmethod
-    def _spawn(*cmd: str) -> None:
+    def _spawn(*cmd: str, env: dict | None = None) -> None:
         """Fully detached: inherited pipes make the MCP stdio transport hang on exit."""
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+                         start_new_session=True, env=env)
 
     @staticmethod
     def _has(tool: str) -> bool:
@@ -532,12 +621,52 @@ class WaylandBackend(Backend):
         x0, y0 = left - root["left"], top - root["top"]
         return full.crop((x0, y0, x0 + width, y0 + height))
 
+    @property
+    def cursor_is_real(self) -> bool:
+        """Does cursor() read the real pointer? KDE: only if `kdotool getmouselocation` answers."""
+        if self._cursor_real is None:
+            self._cursor_real = False
+            if self._has("kdotool"):
+                try:
+                    self._real_cursor()
+                    self._cursor_real = True
+                except (BackendError, ValueError):
+                    pass
+        return self._cursor_real
+
+    @cursor_is_real.setter
+    def cursor_is_real(self, value: bool) -> None:
+        self._cursor_real = bool(value)
+
+    def _real_cursor(self) -> tuple[int, int]:
+        if self.compositor == "kde":
+            return parse_kdotool_mouse(self._run("kdotool", "getmouselocation", "--shell", timeout=3).decode())
+        x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
+        return int(float(x)), int(float(y))
+
+    def _verify_pointer(self, x: int, y: int) -> None:
+        """Read the real pointer back after a move; raise (before any click) if it is not there."""
+        deadline = time.monotonic() + POINTER_WAIT
+        got, err = None, ""
+        while True:
+            try:
+                got = self._real_cursor()
+                if abs(got[0] - x) <= POINTER_TOLERANCE and abs(got[1] - y) <= POINTER_TOLERANCE:
+                    return
+            except (BackendError, ValueError) as e:
+                got, err = None, str(e)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        where = f"он в ({got[0]}, {got[1]})" if got else f"позиция не читается ({err[:150]})"
+        raise BackendError(f"курсор не дошёл до ({x}, {y}): {where}; действие отменено, ничего не нажато. "
+                           "Запусти doctor (DESKTOP_DOCTOR_PROBE=1 проверит мышь)")
+
     def cursor(self) -> tuple[int, int]:
-        """Real pointer position on Hyprland; elsewhere the last position we moved to (see cursor_is_real)."""
+        """Real pointer position on Hyprland/KDE+kdotool; elsewhere the last position we moved to."""
         if self.cursor_is_real:
             try:
-                x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
-                return int(float(x)), int(float(y))
+                return self._real_cursor()
             except (BackendError, ValueError):
                 pass
         if not self._moved:  # nothing known yet: report the centre of the first monitor
@@ -569,6 +698,76 @@ class WaylandBackend(Backend):
         if p.returncode != 0 or "failed to" in err.lower() or "terminate called" in err:
             raise BackendError(f"ydotool: {err.strip()[-300:] or 'ошибка'} (нужен ydotoold и доступ к /dev/uinput)")
 
+    # ---------------- dotool ----------------
+    def _dotoold_pipe(self) -> str | None:
+        """dotoold's FIFO when it exists and we may write it (dotoolc itself checks for a reader)."""
+        p = dotool_pipe()
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None
+        return p if stat.S_ISFIFO(st.st_mode) and os.access(p, os.W_OK) and self._has("dotoolc") else None
+
+    def _no_dotool(self) -> BackendError:
+        return BackendError(f"мышь на {self.compositor} работает только через dotool, а его нет "
+                            f"(ydotool --absolute там уводит курсор в 0,0). Установи: {INSTALL['dotool']}")
+
+    def _dotool(self, *lines: str) -> None:
+        """Send dotool actions (one per line, via stdin, no shell): dotoold if it runs, else our own
+        long-lived dotool. dotool exits 0 even on bad input, so callers validate names first."""
+        if not self._has("dotool"):
+            raise self._no_dotool()
+        if any("\n" in ln or "\r" in ln for ln in lines):
+            raise BackendError("dotool: перевод строки внутри команды")
+        data = ("\n".join(lines) + "\n").encode()
+        if self._dotoold_pipe():
+            try:
+                self._run("dotoolc", stdin=data, timeout=5)
+                return
+            except BackendError:
+                pass  # the FIFO is left over but nobody reads it: use our own dotool
+        self._dotool_child(data)
+
+    @staticmethod
+    def _drain(stream, sink: list[str]) -> None:
+        try:
+            for raw in iter(stream.readline, b""):
+                sink.append(raw.decode(errors="replace").strip())
+        except (OSError, ValueError):
+            pass
+
+    def _dotool_child(self, data: bytes) -> None:
+        p = self._dotool_proc
+        if p is None or p.poll() is not None:
+            try:
+                p = subprocess.Popen(["dotool"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE)
+            except OSError as e:
+                raise BackendError(f"dotool не запустился: {e}")
+            self._dotool_proc, self._dotool_err = p, []
+            threading.Thread(target=self._drain, args=(p.stderr, self._dotool_err), daemon=True).start()
+            time.sleep(DOTOOL_INIT_DELAY)  # let the compositor register the new virtual devices
+            if p.poll() is not None:
+                self._dotool_proc = None
+                time.sleep(0.05)  # let the drain thread catch the last words
+                err = "; ".join(e for e in self._dotool_err if e) or f"код {p.poll()}"
+                raise BackendError(f"dotool завершился: {err[-300:]}. Нужен доступ к /dev/uinput: {INSTALL['dotool']}")
+        try:
+            p.stdin.write(data)
+            p.stdin.flush()
+        except (OSError, ValueError) as e:
+            self._dotool_proc = None
+            raise BackendError(f"dotool не принял команду ({e}): повтори, процесс будет перезапущен")
+        bad = [e for e in self._dotool_err if "WARNING" in e]
+        if bad:
+            del self._dotool_err[:]
+            raise BackendError("dotool: " + "; ".join(bad)[-300:])
+
+    def _mouse_via_dotool(self) -> bool:
+        """dotool moves the pointer everywhere except where the compositor has an exact native
+        command (Hyprland movecursor, sway seat cursor)."""
+        return self.compositor not in ("hyprland", "sway") and self._has("dotool")
+
     # ---------------- input ----------------
     def move(self, x: int, y: int) -> None:
         if self.compositor == "hyprland":
@@ -576,7 +775,15 @@ class WaylandBackend(Backend):
             if out and out != "ok":
                 raise BackendError(f"hyprctl movecursor: {out[:200]}")
         elif self.compositor == "sway":
-            self._run("swaymsg", "seat", "-", "cursor", "set", str(x), str(y), timeout=5)
+            # `seat cursor set` counts from the layout's top-left corner (verified on sway 1.9), and a
+            # negative number would be read as an option anyway: send positions relative to it.
+            root = self.monitors()[0]
+            self._run("swaymsg", "seat", "-", "cursor", "set", str(max(0, x - root["left"])),
+                      str(max(0, y - root["top"])), timeout=5)
+        elif self._mouse_via_dotool():
+            self._dotool(dotool_mouseto(x, y, self.monitors()[0]))
+        elif self.compositor == "kde":
+            raise self._no_dotool()
         elif self._ydo_is_legacy():
             self._ydo_checked("mousemove", str(x), str(y))  # 0.1.x mousemove is absolute (reset + relative)
         else:
@@ -587,10 +794,16 @@ class WaylandBackend(Backend):
                 self._ydo_checked("mousemove", "-x", str(x), "-y", str(y))
         self._last = (x, y)
         self._moved = True
+        if self.cursor_is_real:
+            self._verify_pointer(x, y)
 
     def _hold(self, mods: list[str], down: bool) -> None:
         codes = [EVDEV[m] for m in mods if m in EVDEV]
         if not codes:
+            return
+        if self._has("dotool"):  # k:CODE is unambiguous on any layout; press in order, release reversed
+            order = codes if down else list(reversed(codes))
+            self._dotool(("keydown " if down else "keyup ") + " ".join(f"k:{c}" for c in order))
             return
         if self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x не умеет держать модификаторы: поставь ydotool >= 1.0")
@@ -600,7 +813,11 @@ class WaylandBackend(Backend):
         idx = {"left": 0, "right": 1, "middle": 2}.get(button)
         if idx is None:
             raise BackendError("button: left, right или middle")
-        if self.compositor == "sway":
+        if self._has("dotool"):
+            self._dotool(f"button{'down' if down else 'up'} {button}")
+        elif self.compositor == "kde":
+            raise self._no_dotool()
+        elif self.compositor == "sway":
             self._run("swaymsg", "seat", "-", "cursor", "press" if down else "release", f"button{(1, 3, 2)[idx]}")
         elif self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x не умеет держать кнопку мыши (drag): поставь ydotool >= 1.0")
@@ -616,12 +833,18 @@ class WaylandBackend(Backend):
             raise BackendError(f"неизвестные модификаторы: {bad}")
         self.move(x, y)
         time.sleep(0.03)
-        held = False
+        held = holder = None
         try:
-            if mods:
+            if mods and self._use_wtype_holder():
+                holder = self._wtype_hold(mods)
+            elif mods:
+                held = True  # before pressing: a half-done press is released too
                 self._hold(mods, True)
-                held = True
-            for i in range(max(1, min(clicks, 3))):
+            n = max(1, min(clicks, 3))
+            if self._has("dotool"):  # one write: dotool spaces clicks by 30 ms, a sure double click
+                self._dotool(*[f"click {button}"] * n)
+                n = 0
+            for i in range(n):
                 if i:
                     time.sleep(0.08)
                 if self.compositor == "sway":
@@ -633,17 +856,57 @@ class WaylandBackend(Backend):
                     idx = {"left": 0, "right": 1, "middle": 2}[button]
                     self._ydo_checked("click", hex(idx | 0xC0))
         finally:
+            if holder is not None:
+                self._wtype_release(holder)
             if held:
                 try:
                     self._hold(mods, False)
                 except BackendError:
                     pass
 
+    def _use_wtype_holder(self) -> bool:
+        """wlroots without dotool/ydotool: modifiers for a click come from a background wtype."""
+        return self._use_wtype() and not self._has("dotool") and not self._has("ydotool")
+
+    def _wtype_hold(self, mods: list[str]) -> subprocess.Popen:
+        """Hold modifiers with a background `wtype -M ... -s N -m ...` (verified on sway 1.9). Its
+        virtual keyboard keeps them down until we stop it; the trailing -m releases them anyway
+        if we never get to (the sleep is the upper bound)."""
+        names = [WTYPE_MODS[m] for m in mods]
+        cmd = ["wtype"] + [a for n in names for a in ("-M", n)] + ["-s", "20000"] + \
+              [a for n in reversed(names) for a in ("-m", n)]
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            raise BackendError(f"wtype не запустился: {e}")
+        time.sleep(0.15)  # let it press
+        if p.poll() is not None:
+            raise BackendError(f"wtype не удержал модификаторы (код {p.poll()}); ничего не нажато")
+        self._wtype_holder = p
+        return p
+
+    def _wtype_release(self, p) -> None:
+        try:
+            p.terminate()
+            p.wait(timeout=2)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        self._wtype_holder = None
+
     def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
         if direction not in ("up", "down", "left", "right"):
             raise BackendError("direction: up, down, left или right")
         self.move(x, y)
         n = max(1, min(amount, 30))
+        if self._has("dotool"):
+            # dotool 1.6 writes `wheel N` as REL_WHEEL = N and `hwheel N` as REL_HWHEEL = N: by the
+            # evdev convention positive is up / right. (Read from dotool's source, not yet seen live.)
+            line = {"up": "wheel 1", "down": "wheel -1", "left": "hwheel -1", "right": "hwheel 1"}[direction]
+            self._dotool(*[line] * n)
+            return
         if self.compositor == "sway":  # sway maps button4..7 to wheel axis events
             b = {"up": "button4", "down": "button5", "left": "button6", "right": "button7"}[direction]
             for _ in range(n):
@@ -667,7 +930,7 @@ class WaylandBackend(Backend):
             if i:
                 time.sleep(0.06)
             if wtype:
-                self._run("wtype", *wtype_args(combo), timeout=10)
+                self._run("wtype", *wtype_args(combo), *WTYPE_FLUSH, timeout=10)
             elif self._ydo_is_legacy():
                 raise BackendError("ydotool 0.1.x не принимает коды клавиш: поставь ydotool >= 1.0 или wtype")
             else:
@@ -675,16 +938,12 @@ class WaylandBackend(Backend):
 
     def type_text(self, text: str) -> None:
         """Newline contract (as on Windows/macOS): "\n" is Shift+Enter, "\t" is Tab, "\r\n"/"\r" are
-        one "\n". The wl-copy paste path in a terminal instead allows only one trailing "\n", sent as
-        Return (a pasted newline would run the line). wtype cannot tell terminals apart: there
-        Shift+Enter usually runs the line too, so send commands line by line with key("Return")."""
+        one "\n". In a terminal (wtype and paste paths alike) only one trailing "\n" is allowed and
+        it is sent as Return: Shift+Enter prints garbage in foot, and a pasted newline runs the line."""
         if not text:
             return
-        if self._use_wtype():
-            for args in wtype_text_calls(text):
-                self._run("wtype", *args, timeout=max(10, len(text) / 20))
-            return
-        if not (self._has("wl-copy") and self._has("wl-paste")):
+        wtype = self._use_wtype()
+        if not wtype and not (self._has("wl-copy") and self._has("wl-paste")):
             raise BackendError(f"для ввода текста нужен wl-clipboard ({INSTALL['wl-clipboard']}) или wtype")
         terminal = self.terminal_paste_combo()
         combo = terminal or "ctrl+v"
@@ -693,20 +952,41 @@ class WaylandBackend(Backend):
             plan = ([("text", line)] if line else []) + ([("return", "")] if enter else [])
         else:
             plan = text_plan(text)
+        clip = self._has("wl-copy") and self._has("wl-paste")
+        if wtype and clip and any(k == "text" and not c.isascii() for k, c in plan):
+            wtype = False  # wtype 0.4 mangles non-ASCII in Chromium ("Привет" -> "ривет"): paste instead
+        if wtype:
+            calls = wtype_text_calls(text) if not terminal else (
+                ([["--", plan[0][1]]] if plan[0][0] == "text" else []) + ([["-k", "Return"]] if enter else []))
+            for args in calls:
+                tail = [] if "--" in args else WTYPE_FLUSH  # a call that ends with a key press
+                self._run("wtype", *args, *tail, timeout=max(10, len(text) / 20))
+            return
+        self._paste_plan(plan, combo)
+
+    def _paste_plan(self, plan: list[tuple[str, str]], combo: str) -> None:
+        """Run a text_plan through the clipboard: each text chunk is copied and pasted with combo,
+        the other steps are keys. The previous clipboard comes back in `finally`, so the agent's
+        text never stays there, even when a paste or key press fails halfway."""
         sel = ["--primary"] if combo == "shift+Insert" else []
         saved = self._clip_get(sel) if any(k == "text" for k, _ in plan) else None
         data = None
-        for kind, chunk in plan:
-            if kind == "text":
-                data = chunk.encode()
-                self._clip_set(data, sel)
-                time.sleep(0.05)
-                self.keys([combo])
-                time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
-            else:
-                self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
-        if data is None:
-            return
+        try:
+            for kind, chunk in plan:
+                if kind == "text":
+                    data = chunk.encode()
+                    self._clip_set(data, sel)
+                    time.sleep(0.05)
+                    self.keys([combo])
+                    time.sleep(0.6)  # Electron/Chromium read the clipboard asynchronously
+                else:
+                    self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
+        finally:
+            if data is not None:
+                self._clip_restore(data, saved, sel)
+
+    def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str]) -> None:
+        """Put the saved clipboard back if it still holds our text (else someone copied since). Never raises."""
         try:
             if self._run("wl-paste", "--no-newline", *sel, timeout=2, check=False) == data:
                 if saved:
@@ -721,7 +1001,8 @@ class WaylandBackend(Backend):
             types = self._run("wl-paste", "--list-types", *sel, timeout=2, check=False).decode().split()
         except BackendError:
             return None
-        for t in ("image/png", "text/html", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain"):
+        # text before text/html: restoring HTML alone loses the plain text many apps paste
+        for t in ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html"):
             if t in types:
                 try:
                     return t, self._run("wl-paste", "--no-newline", "--type", t, *sel, timeout=3)
@@ -756,11 +1037,52 @@ class WaylandBackend(Backend):
                 return ws
         return self._atspi_windows()
 
+    @property
+    def active_is_known(self) -> bool:
+        """Does windows() mark the active window reliably? sway/Hyprland IPC and kdotool
+        getactivewindow do; the GNOME Window Calls extension does; AT-SPI STATE_ACTIVE does not."""
+        if self.compositor in ("sway", "hyprland"):
+            return True
+        if self.compositor == "kde":
+            return self._has("kdotool")
+        if self.compositor == "gnome":
+            if self._gnome_ext_ok is None:
+                self._gnome_ext_ok = self._gnome_ext("List") is not None
+            return self._gnome_ext_ok
+        return False
+
+    def _kwin_info(self, wid: str) -> dict | None:
+        """KWin's own window info (has "minimized"), or None when no D-Bus tool answers."""
+        if self._kwin_dbus is False:
+            return None
+        cmds = []
+        if self._has("gdbus"):
+            cmds.append(("gdbus", "call", "--session", "--dest", "org.kde.KWin", "--object-path", "/KWin",
+                         "--method", "org.kde.KWin.getWindowInfo", wid))
+        cmds += [(q, "org.kde.KWin", "/KWin", "org.kde.KWin.getWindowInfo", wid)
+                 for q in ("qdbus6", "qdbus") if self._has(q)]
+        for cmd in cmds:
+            try:
+                info = parse_kwin_info(self._run(*cmd, timeout=3).decode(errors="replace"))
+            except BackendError:
+                continue
+            if "minimized" in info:
+                self._kwin_dbus = True
+                return info
+        if self._kwin_dbus is None:
+            self._kwin_dbus = False  # don't pay for failing calls on every window
+        return None
+
     def _kde_windows(self) -> list[dict]:
+        """kdotool has no minimized flag and KWin keeps a minimized window's geometry, so
+        "hidden" comes from org.kde.KWin.getWindowInfo; without it hidden is None (unknown)."""
         k = lambda *a: self._run("kdotool", *a, timeout=5, check=False).decode().strip()  # noqa: E731
         active = k("getactivewindow")
         res = []
         for wid in k("search", "--limit", "200", ".*").split():
+            title, app = k("getwindowname", wid), k("getwindowclassname", wid)
+            if not title and "plasmashell" in app.lower():
+                continue  # panels, desktop, OSDs
             geo = {}
             for line in k("getwindowgeometry", wid).splitlines():
                 key, _, val = line.strip().partition(":")
@@ -771,9 +1093,10 @@ class WaylandBackend(Backend):
             except ValueError:
                 x = y = w = h = 0
             pid = k("getwindowpid", wid)
-            res.append({"id": wid, "title": k("getwindowname", wid), "app": k("getwindowclassname", wid),
+            info = self._kwin_info(wid)
+            res.append({"id": wid, "title": title, "app": app,
                         "pid": int(pid) if pid.isdigit() else 0, "x": x, "y": y, "w": w, "h": h,
-                        "active": wid == active, "hidden": w <= 0, "desk": 0})
+                        "active": wid == active, "hidden": info["minimized"] if info else None, "desk": 0})
         return res
 
     def _gnome_ext(self, method: str, *args: str) -> str | None:
@@ -843,8 +1166,16 @@ class WaylandBackend(Backend):
 
     # ---------------- launch ----------------
     def launch(self, app: str, accessibility: bool = True) -> str:
+        """accessibility=True also sets ACCESSIBILITY_ENABLED=1 and GNOME_ACCESSIBILITY=1 for the new
+        process (Firefox/Zen, GTK and Qt read them to expose AT-SPI), through gtk-launch and Exec alike.
+        An app that is ALREADY running (e.g. the browser) keeps its old environment: gtk-launch only
+        signals the existing instance, so it must be closed and started again. D-Bus-activated apps
+        are started by the session bus and do not get the variables either."""
+        env = dict(os.environ, ACCESSIBILITY_ENABLED="1", GNOME_ACCESSIBILITY="1") if accessibility else None
+        restart = (" (если оно уже было запущено, закрой и перезапусти его: иначе доступность не включится)"
+                   if accessibility else "")
         if "://" in app or app.startswith(("/", "~")):
-            self._spawn("xdg-open", os.path.expanduser(app))
+            self._spawn("xdg-open", os.path.expanduser(app), env=env)
             return f"открыто {app}"
         ids = desktop_entry.find_ids(app)
         a = app.lower()
@@ -856,19 +1187,19 @@ class WaylandBackend(Backend):
             # classify by the real program (past env/flatpak run/sh -c) and the id, never the raw line
             if accessibility and argv and (is_chromium_like(target)
                                            or is_chromium_like(desktop_entry.desktop_program(argv))):
-                self._spawn(*argv, "--force-renderer-accessibility")
-                return f"запущено {target}.desktop с --force-renderer-accessibility{more}"
+                self._spawn(*argv, "--force-renderer-accessibility", env=env)
+                return f"запущено {target}.desktop с --force-renderer-accessibility{more}{restart}"
             if self._has("gtk-launch"):
-                self._spawn("gtk-launch", target)
+                self._spawn("gtk-launch", target, env=env)
             elif argv:
-                self._spawn(*argv)
+                self._spawn(*argv, env=env)
             else:
                 raise BackendError(f"в {target}.desktop нет строки Exec, а gtk-launch не установлен")
-            return f"запущено {target}.desktop{more}"
+            return f"запущено {target}.desktop{more}{restart}"
         if shutil.which(app):
             extra = ["--force-renderer-accessibility"] if accessibility and is_chromium_like(app) else []
-            self._spawn(app, *extra)
-            return f"запущена программа {app}"
+            self._spawn(app, *extra, env=env)
+            return f"запущена программа {app}{restart}"
         raise BackendError(f"приложение «{app}» не найдено ни среди .desktop, ни в PATH")
 
     # ---------------- accessibility ----------------
@@ -877,6 +1208,10 @@ class WaylandBackend(Backend):
         if not script.exists():
             raise BackendError("не найден atspi.py")
         env = dict(os.environ, ATSPI_GEOM=f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}')
+        if self.compositor == "sway" and "cx" in w:
+            # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
+            # A helper that honours it answers with "coords": "window"; an older one ignores it.
+            env["ATSPI_COORDS"] = "window"
         try:
             p = subprocess.run([SYS_PY, "-I", str(script), args[0], str(w.get("pid", 0)), w.get("title", ""), *args[1:]],
                                capture_output=True, timeout=30, env=env)
@@ -893,14 +1228,15 @@ class WaylandBackend(Backend):
         r = self._atspi(window, "tree", query, role)
         if r.get("error"):
             raise BackendError(r["error"] + " (приложение без AT-SPI: работай по screenshot)")
-        return {"window": r.get("window", ""), "items": _fix_items(r.get("items", []), window), "total": r.get("total", 0)}
+        return {"window": r.get("window", ""), "items": _fix_items(r.get("items", []), window, r.get("coords", "")),
+                "total": r.get("total", 0)}
 
     def a11y_act(self, window: dict, item: dict) -> dict:
         if item.get("role") == "password text":
             return {"error": "password"}
-        r = self._atspi(window, "act", item["path"], item["role"], item["name"])
+        r = self._atspi(window, "act", item["path"], item["role"], item["name"], item.get("ref", ""))
         if not r.get("ok") and "x" in r:
-            r = _fix_items([r], window)[0]
+            r = _fix_items([r], window, r.pop("coords", ""))[0]
             r.setdefault("x", 0)
             r.setdefault("y", 0)
             r.setdefault("w", 0)
@@ -910,7 +1246,19 @@ class WaylandBackend(Backend):
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
         if item.get("role") == "password text":
             return {"error": "password"}
-        return self._atspi(window, "set", item["path"], item["role"], item["name"], text)
+        return self._atspi(window, "set", item["path"], item["role"], item["name"], text, item.get("ref", ""))
+
+    def a11y_focus(self, window: dict, item: dict) -> dict:
+        """Focus the element through the helper's "focus" mode (it compares path, role, name and
+        ref, grabs focus and reads STATE_FOCUSED back): {"ok": True} only when confirmed."""
+        if item.get("role") == "password text":
+            return {"error": "password"}
+        r = self._atspi(window, "focus", item["path"], item["role"], item["name"], item.get("ref", ""))
+        if r.get("error"):
+            return r
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error") or "элемент не подтвердил фокус"}
+        return {"ok": True}
 
     def a11y_text(self, window: dict) -> str:
         r = self._atspi(window, "text")
@@ -919,6 +1267,32 @@ class WaylandBackend(Backend):
         return r.get("text", "")
 
     # ---------------- misc ----------------
+    def release_all(self) -> None:
+        """Release every button and modifier we may hold (shutdown, SIGTERM mid-drag). Never raises.
+        Only through tools that could have pressed something: no dotool is started just for this."""
+        mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
+        steps = []
+        if self._wtype_holder is not None:
+            steps.append(lambda: self._wtype_release(self._wtype_holder))
+        try:
+            p = self._dotool_proc
+            if self._has("dotool") and ((p is not None and p.poll() is None) or self._dotoold_pipe()):
+                steps.append(lambda: self._dotool("buttonup left", "buttonup right", "buttonup middle",
+                                                  "keyup " + " ".join(f"k:{c}" for c in mods)))
+            if self.compositor == "sway":
+                steps += [lambda n=n: self._run("swaymsg", "seat", "-", "cursor", "release", f"button{n}",
+                                                timeout=3, check=False) for n in (1, 2, 3)]
+            if self._has("ydotool") and not self._ydo_is_legacy():
+                steps += [lambda c=c: self._ydo_checked("click", c) for c in ("0x80", "0x81", "0x82")]
+                steps.append(lambda: self._ydo_checked("key", *[f"{c}:0" for c in mods]))
+        except Exception:
+            pass
+        for step in steps:
+            try:
+                step()
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         return None
 
@@ -966,9 +1340,90 @@ class WaylandBackend(Backend):
                 return True, f"{m} (установлен, не проверялся, чтобы не делать снимок){rest}"
         return False, "; ".join(failed) or "нет ни одного способа"
 
-    def doctor(self) -> list[tuple[str, bool, str]]:
+    def _doctor_probe(self) -> tuple[bool | None, str]:
+        """DESKTOP_DOCTOR_PROBE=1: move the pointer 10 px and back, reading it back where possible.
+        Moves only, never clicks."""
+        try:
+            root = self.monitors()[0]
+            x0, y0 = self._real_cursor() if self.cursor_is_real else self.cursor()
+            x1 = x0 + 10 if x0 + 10 < root["left"] + root["width"] else x0 - 10
+            try:
+                self.move(x1, y0)
+            finally:
+                try:
+                    self.move(x0, y0)
+                except BackendError:
+                    pass
+        except (BackendError, ValueError) as e:
+            return False, str(e)
+        if self.cursor_is_real:
+            return True, f"курсор сдвинут на 10 px и возвращён, позиция подтверждена ({x0}, {y0})"
+        return None, "команды прошли, но позицию прочитать нечем: попадание не проверено"
+
+    def _doctor_mouse(self, ydo_ok: bool, ydo_full: bool, ydo_note: str, uinput: bool) -> list:
+        """Mouse rows. The mouse itself is never ✓ without DESKTOP_DOCTOR_PROBE=1: until then it is
+        None (not verified) when the tools exist and False when they don't."""
+        rows: list[tuple[str, bool | None, str]] = []
+        dotool = self._has("dotool")
+        unprobed = " (не проверялась: DESKTOP_DOCTOR_PROBE=1 подвигает курсор на 10 px и вернёт)"
+        name = "мышь"
+        if self.compositor == "kde":
+            mouse = ((None, "dotool: mouseto, клики, прокрутка, drag, модификаторы" + unprobed) if dotool else
+                     (False, f"нужен dotool (ydotool --absolute на KWin уводит курсор в 0,0): {INSTALL['dotool']}"))
+        elif self.compositor == "sway":
+            mouse = (None, "swaymsg seat cursor: движение; " + (
+                "dotool: клики, прокрутка, drag, модификаторы" if dotool else "клики, прокрутка, drag через swaymsg")
+                + unprobed)
+        elif self.compositor == "hyprland":
+            name, mouse = "движение мыши", (None, "hyprctl movecursor" + unprobed)
+            rows.append(("клики, прокрутка, drag", None if (dotool or ydo_full) else False,
+                         "через dotool" if dotool else f"через {ydo_note}"))
+        elif dotool:
+            mouse = (None, f"dotool (на {self.compositor} вживую не проверялся)" + unprobed)
+        else:
+            mouse = ((None, ydo_note + unprobed) if ydo_ok else (False, ydo_note))
+        if os.environ.get("DESKTOP_DOCTOR_PROBE") == "1" and mouse[0] is not False:
+            probe = self._doctor_probe()
+            rows.append(("проба мыши", *probe))
+            mouse = (probe[0], mouse[1].replace(unprobed, ""))
+        rows.insert(0, (name, *mouse))
+        if dotool:
+            rows.append(("dotool", True, "установлен; команды идут строками через stdin"))
+        else:
+            rows.append(("dotool", False if self.compositor == "kde" else None,
+                         f"не установлен{'' if self.compositor == 'kde' else ' (необязателен: чинит drag и прокрутку)'}: "
+                         f"{INSTALL['dotool']}"))
+        pipe = self._dotoold_pipe() if dotool else None
+        if pipe and self._has("pgrep"):
+            try:
+                if not self._run("pgrep", "-x", "dotoold", timeout=3, check=False).strip():
+                    pipe = None
+            except BackendError:
+                pass
+        if not dotool:
+            rows.append(("dotoold", None, "без dotool не нужен"))
+        elif pipe:
+            rows.append(("dotoold", True, f"запущен, FIFO {pipe}: команды идут через dotoolc"))
+        else:
+            rows.append(("dotoold", None, f"не запущен: используется свой процесс dotool, первая команда ждёт "
+                         f"{DOTOOL_INIT_DELAY:g} с. Быстрее: systemctl --user enable --now dotoold"))
+        if self.compositor == "kde":
+            if not self._has("kdotool"):
+                rows.append(("kdotool", False, f"нет: окна, активное окно и позиция курсора недоступны ({INSTALL['kdotool']})"))
+            elif self.cursor_is_real:
+                rows.append(("kdotool", True, "окна, активное окно, позиция курсора (каждое движение проверяется)"))
+            else:
+                rows.append(("kdotool", False, "установлен, но getmouselocation не ответил (старая версия или "
+                             "KWin-скрипт не отработал): движения мыши не проверяются"))
+        rows.append(("/dev/uinput", uinput, "доступен на запись" if uinput else
+                     "нет доступа на запись (нужен dotool/ydotool): sudo usermod -aG input $USER, sudo modprobe uinput, "
+                     "перезайди в сеанс"))
+        return rows
+
+    def doctor(self) -> list[tuple[str, bool | None, str]]:
+        """Rows (name, ok, detail); ok None means "not verified" (e.g. the mouse without a probe)."""
         env = os.environ
-        rows: list[tuple[str, bool, str]] = []
+        rows: list[tuple[str, bool | None, str]] = []
         rows.append(("сеанс Wayland", bool(env.get("WAYLAND_DISPLAY")),
                      f'WAYLAND_DISPLAY={env.get("WAYLAND_DISPLAY")}, композитор: {self.compositor}'))
         mons = self._probe_monitors()  # no screenshot fallback here
@@ -994,19 +1449,16 @@ class WaylandBackend(Backend):
                     if ydo else f"ydotool не установлен: {INSTALL['ydotool']}")
         ydo_ok = ydo and (bool(sock) if not legacy else uinput)
         ydo_full = ydo_ok and not legacy  # keys, held buttons/modifiers and wheel need ydotool 1.x
-        if self.compositor == "sway":
-            rows.append(("мышь", True, "swaymsg seat cursor: движение, клики, прокрутка, drag"))
-        elif self.compositor == "hyprland":
-            rows.append(("движение мыши", True, "hyprctl movecursor"))
-            rows.append(("клики, прокрутка, drag", ydo_full, f"через {ydo_note}"))
-        else:
-            rows.append(("мышь", ydo_ok, ydo_note))
+        rows += self._doctor_mouse(ydo_ok, ydo_full, ydo_note, uinput)
         if ydo:
             rows.append(("ydotool", ydo_ok, ydo_note + "; запусти ydotoold (systemctl --user enable --now ydotool или "
                          "sudo ydotoold) и дай доступ к /dev/uinput (группа input или udev-правило). "
                          "Ускорение указателя искажает движения: поставь flat-профиль"))
         if self._use_wtype():
-            rows.append(("клавиатура и текст", True, "wtype (Unicode, учитывает раскладку)"))
+            clip = self._has("wl-copy") and self._has("wl-paste")
+            rows.append(("клавиатура и текст", True, "wtype (учитывает раскладку); не-ASCII текст " + (
+                "вставляется через wl-copy, буфер восстанавливается" if clip else
+                f"тоже через wtype: в Chromium искажается, поставь wl-clipboard ({INSTALL['wl-clipboard']})")))
         else:
             clip = self._has("wl-copy") and self._has("wl-paste")
             rows.append(("клавиатура", ydo_full, "ydotool (коды US-раскладки)" if ydo_full else
@@ -1020,8 +1472,9 @@ class WaylandBackend(Backend):
             rows.append(("ввод текста", clip and ydo_full, text_note))
             if self.wlroots:
                 rows.append(("wtype", False, f"лучше для wlroots: {INSTALL['wtype']}"))
+        src = "kdotool getmouselocation" if self.compositor == "kde" else "hyprctl cursorpos"
         rows.append(("позиция курсора", self.cursor_is_real,
-                     "hyprctl cursorpos" if self.cursor_is_real else "не читается: запоминается последняя позиция, куда двигали мы"))
+                     src if self.cursor_is_real else "не читается: запоминается последняя позиция, куда двигали мы"))
         win = {"sway": "swaymsg get_tree", "hyprland": "hyprctl clients"}.get(self.compositor)
         if self.compositor == "kde":
             win = "kdotool" if self._has("kdotool") else None
@@ -1046,7 +1499,8 @@ class WaylandBackend(Backend):
                          "агент; клавиатура человека не замечается (на Wayland нет общего счётчика простоя)"))
         else:
             rows.append(("детектор человека", False, f"не работает на {self.compositor}: нет ни счётчика простоя, ни "
-                         "позиции курсора (работает только на Hyprland и только для мыши)"))
+                         "позиции курсора (работает только на Hyprland и KDE с kdotool, и только для мыши; "
+                         "клавиатура не замечается нигде)"))
         rows.append(("запуск приложений", self._has("gtk-launch") and self._has("xdg-open"),
                      "gtk-launch + xdg-open" if self._has("gtk-launch") else "нет gtk-launch (пакет libgtk-3-bin / gtk3)"))
         return rows
