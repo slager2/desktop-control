@@ -167,3 +167,64 @@ def test_focus_other_window_of_same_app_raises(monkeypatch):
 def test_focus_trusted_and_main_returns(monkeypatch):
     b, _ = _focus_backend(monkeypatch, front_pid=42, trusted=True, main=True)
     b.focus(WIN)
+
+
+# ---------- a11y_act: no blind mouse fallback after an AX error ----------
+
+def _act_backend(names, results):
+    """results: action -> AX error code (or an Exception to raise)."""
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    performed = []
+
+    def perform(node, action):
+        performed.append(action)
+        r = results.get(action, 0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    b.AS = SimpleNamespace(AXUIElementCopyActionNames=lambda node, _: (0, names),
+                           AXUIElementPerformAction=perform)
+    b._resolve_safe = lambda window, item: "node"
+    b._secure = lambda node: False
+    b._bounds = lambda node: {"x": 1, "y": 2, "w": 30, "h": 10}
+    return b, performed
+
+
+ITEM = {"role": "push button", "name": "OK", "path": "0"}
+
+
+def test_press_ok():
+    b, _ = _act_backend(["AXPress"], {})
+    assert b.a11y_act({}, ITEM) == {"ok": True, "action": "AXPress"}
+
+
+@pytest.mark.parametrize("result", [m.AX_ERR_CANNOT_COMPLETE, TimeoutError("AX timeout")])
+def test_press_result_unknown_has_no_mouse_fallback(result):
+    b, performed = _act_backend(["AXPress", "AXConfirm"], {"AXPress": result})
+    r = b.a11y_act({}, ITEM)
+    assert r == {"error": "результат неизвестен: нажатие могло сработать, проверь screenshot"}
+    assert performed == ["AXPress"]  # no second action either: it could press twice
+
+
+def test_press_other_error_has_no_mouse_fallback():
+    b, _ = _act_backend(["AXPress"], {"AXPress": -25200})
+    r = b.a11y_act({}, ITEM)
+    assert "error" in r and "ok" not in r and "x" not in r
+
+
+def test_no_press_action_gives_bounds_for_mouse():
+    b, performed = _act_backend(["AXShowMenu"], {})
+    assert b.a11y_act({}, ITEM) == {"ok": False, "x": 1, "y": 2, "w": 30, "h": 10}
+    assert performed == []
+
+
+def test_unsupported_action_falls_through_to_bounds():
+    b, _ = _act_backend([], {"AXPress": m.AX_ERR_ACTION_UNSUPPORTED, "AXConfirm": m.AX_ERR_ACTION_UNSUPPORTED,
+                             "AXPick": m.AX_ERR_ACTION_UNSUPPORTED})
+    assert b.a11y_act({}, ITEM)["ok"] is False
+
+
+def test_invalid_element_is_stale():
+    b, _ = _act_backend(["AXPress"], {"AXPress": m.AX_ERR_INVALID_ELEMENT})
+    assert b.a11y_act({}, ITEM) == {"error": "stale"}

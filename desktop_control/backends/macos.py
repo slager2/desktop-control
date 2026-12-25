@@ -111,6 +111,11 @@ ROLE_MAP = {
 SUBROLE_MAP = {"AXSecureTextField": "password text", "AXTabButton": "page tab", "AXOutlineRow": "tree item",
                "AXSwitch": "check box", "AXToggle": "toggle button", "AXSearchField": "entry"}
 TEXT_ROLES = {"entry", "password text", "text"}
+# AXError codes (HIServices/AXError.h)
+AX_ERR_INVALID_ELEMENT = -25202
+AX_ERR_CANNOT_COMPLETE = -25204  # also what a messaging timeout returns: the action may have run
+AX_ERR_ACTION_UNSUPPORTED = -25206
+UNKNOWN_RESULT_MSG = "результат неизвестен: нажатие могло сработать, проверь screenshot"
 PASSWORD_MSG = "это поле пароля: его заполняет человек"  # a11y_act; a11y_set_text uses the contract's "password"
 CHILD_NAMED = {"push button", "link", "list item", "table cell", "tree item", "menu item", "page tab", "check box",
                "radio button"}
@@ -867,10 +872,20 @@ class MacBackend(Backend):
                 if names and action not in names:
                     continue
                 try:
-                    if self.AS.AXUIElementPerformAction(node, action) == 0:
-                        return {"ok": True, "action": action}
+                    err = self.AS.AXUIElementPerformAction(node, action)
                 except Exception:
-                    pass
+                    return {"error": UNKNOWN_RESULT_MSG}  # the call may have reached the app
+                if err == 0:
+                    return {"ok": True, "action": action}
+                if err == AX_ERR_ACTION_UNSUPPORTED:
+                    continue  # this action does not exist here: nothing happened, try the next
+                if err == AX_ERR_INVALID_ELEMENT:
+                    return {"error": "stale"}
+                if err == AX_ERR_CANNOT_COMPLETE:
+                    return {"error": UNKNOWN_RESULT_MSG}
+                # Any other failure of an action the element has: a mouse click could press it twice.
+                return {"error": f"{action} вернул ошибку AX {err}: нажатие не подтверждено, проверь screenshot"}
+        # Only here: the element has no press action at all, so a mouse click is the only way.
         return {"ok": False, **self._bounds(node)}
 
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
