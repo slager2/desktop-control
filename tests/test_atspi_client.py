@@ -7,10 +7,14 @@ import sys
 import textwrap
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from desktop_control import atspi_client as client
+
+# The worker is Linux-only; its client select()s on pipes, which Windows cannot do.
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes")
 
 FAKE = textwrap.dedent(r'''
     import json, os, select, sys, time
@@ -93,6 +97,7 @@ def test_roundtrip_reuses_one_worker(fake):
     assert "ATSPI_GEOM" not in b["env"]  # per request, not sticky
 
 
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
 def test_secret_text_never_on_worker_argv(fake):
     r = call("echo", stdin={"text": "hunter2"})
     with open(f"/proc/{r['pid']}/cmdline", "rb") as f:
@@ -128,11 +133,8 @@ def test_timeout_kills_worker_and_falls_back_to_oneshot(fake):
 
 def _gone(pid):
     """No such process any more (or only a zombie awaiting its parent)."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().split(") ")[1].startswith("Z")
-    except OSError:
-        return True
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return not stat or stat.startswith("Z")
 
 
 def test_timeout_of_both_paths_is_a_clear_error(fake):
@@ -214,7 +216,7 @@ def test_worker_killed_at_exit(fake, tmp_path):
         c.SCRIPT = Path({str(fake)!r})
         print(c.call(["echo", "1", "T"], {{}}, {{}}, 5)["pid"])
     """)
-    root = client.__file__.rsplit("/desktop_control/", 1)[0]
+    root = str(Path(client.__file__).resolve().parents[1])
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20,
                        env={**os.environ, "PYTHONPATH": root})
     pid = int(p.stdout.strip())
