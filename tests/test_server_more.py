@@ -73,6 +73,7 @@ def test_resume_lifts_pause(fake):
     server._state["t_act"] = time.monotonic() - 3
     with pytest.raises(Exception):
         server.click(10, 10)
+    fake.idle = 5000  # resume refuses while the human is still active (< 3 s idle)
     assert server.resume()
     assert not server._state["paused"]
     server.click(10, 10)
@@ -82,7 +83,8 @@ def test_resume_lifts_pause(fake):
 def test_guard_ignores_input_after_watch_window(fake):
     fake.idle = 0
     server.click(10, 10)
-    server._state["t_act"] = time.monotonic() - server.WATCH_SECONDS - 1
+    # no tool call of any kind for longer than the window: a new task starts
+    server._state["t_act"] = server._state["t_call"] = time.monotonic() - server.WATCH_SECONDS - 1
     server.click(10, 10)  # the human chatting between turns is not a takeover
     assert len(calls(fake, "click")) == 2
 
@@ -142,15 +144,20 @@ def test_pick_view_two_monitors_follows_cursor(fake):
 
 
 def test_focus_window_switches_monitor(fake):
+    """focus_window keeps the coordinate frame; the NEXT screenshot() comes from the window's monitor."""
     fake.mons = TWO_MONITORS
     fake.wins[1].update(x=2000, y=100, w=800, h=600)
     fake.pos = (100, 100)
     server.screenshot()
     assert server.view()["monitor"] == 1
     out = server.focus_window("Терминал")
-    assert server.view()["monitor"] == 2
+    assert server.view()["monitor"] == 1  # old coordinates stay valid until the next screenshot
     assert "монитора 2" in out
-    out = server.focus_window("Firefox")  # window at x=0 -> back to monitor 1
+    server.screenshot()
+    assert server.view()["monitor"] == 2
+    server.focus_window("Firefox")  # window at x=0 -> back to monitor 1, on the next screenshot
+    assert server.view()["monitor"] == 2
+    server.screenshot()
     assert server.view()["monitor"] == 1
 
 
@@ -376,6 +383,7 @@ def test_doctor_row_names_do_not_matter(fake, monkeypatch):
 def test_doctor_no_duplicate_takeover_row(fake, monkeypatch, name, rows):
     fake.name = name
     fake.cursor_is_real = False
+    fake.doctor_covers_takeover = True  # the backend's own rows report takeover detection
     monkeypatch.setattr(fake, "doctor", lambda: list(rows))
     out = server.doctor()
     assert "✗ пауза при вмешательстве" not in out
