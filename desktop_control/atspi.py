@@ -58,11 +58,12 @@ def frame(pid, title):
     tests = [lambda w: w.name == title]
     if title:  # "" is a substring of every name: no fuzzy title match then
         tests.append(lambda w: bool(w.name) and (w.name in title or title in w.name))
-    pools = [(mine, [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True])]
-    if title:  # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last
-        pools.append((others, []))
-    for pool, extra in pools:
-        for test in tests + extra:
+    pools = [(mine, tests + [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True])]
+    if title:  # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last;
+        # in a foreign process only the exact title counts (a partial one could be any app's window)
+        pools.append((others, tests[:1]))
+    for pool, pool_tests in pools:
+        for test in pool_tests:
             for w in pool:
                 try:
                     if test(w):

@@ -108,11 +108,23 @@ def test_frame_empty_title_prefers_own_active_window(atspi):
     assert atspi.frame(10, "") is mine_b
 
 
-def test_frame_title_substring_falls_back_to_other_processes(atspi):
+def test_frame_exact_title_falls_back_to_other_processes(atspi):
     # Flatpak: the WM pid is a sandbox pid, AT-SPI reports another one.
     w = Node("Telegram (5)")
     sys.modules["pyatspi"].apps = [App(99, [w])]
-    assert atspi.frame(10, "Telegram") is w
+    assert atspi.frame(10, "Telegram (5)") is w
+
+
+def test_frame_other_process_needs_exact_title(atspi):
+    # A partial match in a foreign process could be any window ("Telegram" in a browser tab title).
+    sys.modules["pyatspi"].apps = [App(99, [Node("Telegram (5)"), Node("Telegram Web - Browser")]), App(10, [])]
+    assert atspi.frame(10, "Telegram") is None
+
+
+def test_frame_partial_title_within_own_process(atspi):
+    w = Node("Telegram (5)")
+    sys.modules["pyatspi"].apps = [App(99, [Node("Telegram")]), App(10, [w])]
+    assert atspi.frame(10, "Telegram (5) - x") is w
 
 
 # ---------------- text ----------------
