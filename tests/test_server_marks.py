@@ -51,3 +51,18 @@ def test_screenshot_marks_reads_the_window_list_once(fake, monkeypatch):
 def test_font_is_cached():
     assert server.font(12) is server.font(12)
     assert server.font(11) is not server.font(12)
+
+
+def test_screenshot_downscale_bicubic_zoom_lanczos(fake, monkeypatch):
+    from PIL import Image as PILImage
+    used = []
+    real = PILImage.Image.resize
+
+    def spy(self, size, resample=None, *a, **kw):
+        used.append(resample)
+        return real(self, size, resample, *a, **kw)
+    monkeypatch.setattr(PILImage.Image, "resize", spy)
+    server.screenshot()
+    assert used[-1] == PILImage.BICUBIC
+    server.zoom(0, 0, 100, 50)
+    assert used[-1] == PILImage.LANCZOS
