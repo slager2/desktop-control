@@ -618,6 +618,7 @@ class MacBackend(Backend):
             raise
         except Exception as e:
             raise BackendError(f"не удалось активировать приложение: {e}") from e
+        w = None
         if self.AS.AXIsProcessTrusted():
             try:
                 ax_app, w = self._ax_window(window)
@@ -626,8 +627,16 @@ class MacBackend(Backend):
                 self._set(w, "AXMain", True)
                 self._set(ax_app, "AXFrontmost", True)
             except BackendError:
-                pass
-        time.sleep(0.15)
+                w = None
+        # activateWithOptions_ only asks: macOS 14+ may refuse (focus stealing prevention). Confirm that
+        # the app is frontmost and, when AX sees the window, that it is the main/focused one.
+        for _ in range(20):
+            time.sleep(0.05)
+            if self._front_pid() == pid and (w is None or self._get(w, "AXMain") or self._get(w, "AXFocused")):
+                return
+        if self._front_pid() != pid:
+            raise BackendError("macOS не перевёл приложение на передний план (активация отклонена); кликни по окну")
+        raise BackendError("приложение активно, но на переднем плане другое его окно; кликни по нужному окну")
 
     # ================= launch =================
     def _find_app(self, name: str) -> str | None:

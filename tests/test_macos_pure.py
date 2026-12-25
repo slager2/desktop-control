@@ -109,3 +109,61 @@ def test_scroll_clamps_amount(monkeypatch):
 
 def test_doctor_covers_screenshot():
     assert m.MacBackend.doctor_covers_screenshot is True
+
+
+# ---------- focus must be confirmed ----------
+
+class FakeRunningApp:
+    def __init__(self):
+        self.activated = 0
+
+    def isHidden(self):
+        return False
+
+    def unhide(self):
+        pass
+
+    def activateWithOptions_(self, opts):
+        self.activated += 1
+        return True
+
+
+def _focus_backend(monkeypatch, front_pid, trusted=False, main=True):
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    app = FakeRunningApp()
+    b.AppKit = SimpleNamespace(NSRunningApplication=SimpleNamespace(
+        runningApplicationWithProcessIdentifier_=lambda pid: app))
+    b.AS = SimpleNamespace(AXIsProcessTrusted=lambda: trusted, AXUIElementPerformAction=lambda el, a: 0)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    b._front_pid = lambda: front_pid
+    b._ax_window = lambda win: ("app", "win")
+    b._set = lambda el, attr, v: 0
+    b._get = lambda el, attr: main if attr in ("AXMain", "AXFocused") else None
+    return b, app
+
+
+WIN = {"id": "7", "pid": 42, "title": "doc", "x": 0, "y": 0, "w": 100, "h": 100}
+
+
+def test_focus_refused_by_system_raises(monkeypatch):
+    b, app = _focus_backend(monkeypatch, front_pid=1)  # another app stays frontmost
+    with pytest.raises(BackendError):
+        b.focus(WIN)
+    assert app.activated == 1
+
+
+def test_focus_confirmed_returns(monkeypatch):
+    b, _ = _focus_backend(monkeypatch, front_pid=42)
+    b.focus(WIN)
+
+
+def test_focus_other_window_of_same_app_raises(monkeypatch):
+    b, _ = _focus_backend(monkeypatch, front_pid=42, trusted=True, main=False)
+    with pytest.raises(BackendError):
+        b.focus(WIN)
+
+
+def test_focus_trusted_and_main_returns(monkeypatch):
+    b, _ = _focus_backend(monkeypatch, front_pid=42, trusted=True, main=True)
+    b.focus(WIN)
