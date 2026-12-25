@@ -948,6 +948,29 @@ class MacBackend(Backend):
         return "\n".join(out)[:TEXT_LIMIT]
 
     # ================= misc =================
+    def release_all(self) -> None:
+        """Mouse up for every button and key up for every modifier (left and right), each posted on
+        its own so one failure does not keep the rest held. Never raises."""
+        self._held = None
+        try:
+            Q = self.Q
+            loc = Q.CGEventGetLocation(Q.CGEventCreate(None))
+            p = (loc.x, loc.y)
+        except Exception:
+            return
+        makers = [lambda t=t, btn=btn: Q.CGEventCreateMouseEvent(None, t, p, btn)
+                  for t, btn in ((getattr(Q, "kCGEventLeftMouseUp", 2), getattr(Q, "kCGMouseButtonLeft", 0)),
+                                 (getattr(Q, "kCGEventRightMouseUp", 4), getattr(Q, "kCGMouseButtonRight", 1)),
+                                 (getattr(Q, "kCGEventOtherMouseUp", 26), getattr(Q, "kCGMouseButtonCenter", 2)))]
+        # MOD_KEY holds the left keycodes; 0x3E/0x3D/0x3C/0x36 are right ctrl/alt/shift/cmd
+        makers += [lambda c=c: Q.CGEventCreateKeyboardEvent(None, c, False)
+                   for c in [*MOD_KEY.values(), 0x3E, 0x3D, 0x3C, 0x36]]
+        for make in makers:
+            try:
+                self._post(make(), 0)
+            except Exception:
+                pass
+
     def idle_ms(self) -> int | None:
         Q = self.Q
         try:

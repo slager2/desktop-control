@@ -263,3 +263,35 @@ def test_mac_a11y_focus_set_refused(monkeypatch):
 def test_mac_a11y_focus_stale(monkeypatch):
     b, _ = _mac_focus(monkeypatch, node=None)
     assert b.a11y_focus({}, {"path": "0"}) == {"error": "stale"}
+
+
+# ---------- release_all ----------
+
+def test_mac_release_all(monkeypatch):
+    from types import SimpleNamespace
+    b = object.__new__(m.MacBackend)
+    b._held = "left"
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    Q = SimpleNamespace(kCGEventLeftMouseUp=2, kCGEventRightMouseUp=4, kCGEventOtherMouseUp=26,
+                        kCGMouseButtonLeft=0, kCGMouseButtonRight=1, kCGMouseButtonCenter=2,
+                        CGEventCreate=lambda src: "ev", CGEventGetLocation=lambda ev: SimpleNamespace(x=5, y=6),
+                        CGEventCreateMouseEvent=lambda src, t, p, btn: ("mouse", t, btn),
+                        CGEventCreateKeyboardEvent=lambda src, code, down: ("key", code, down))
+    b.Q = Q
+    posted = []
+
+    def post(ev, flags=None):
+        posted.append(ev)
+        if len(posted) == 1:
+            raise BackendError("no permission")  # one failure does not stop the rest
+    b._post = post
+    b.release_all()
+    assert b._held is None
+    assert {("mouse", 2, 0), ("mouse", 4, 1), ("mouse", 26, 2)} <= set(posted)
+    assert {("key", c, False) for c in m.MOD_KEY.values()} <= set(posted)
+
+
+def test_mac_release_all_never_raises():
+    b = object.__new__(m.MacBackend)
+    b._held = None
+    b.release_all()  # no Quartz at all: still silent
