@@ -63,8 +63,13 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            xvfb openbox dbus-x11 at-spi2-core libatk-adaptor python3-pyatspi python3-tk \
+            xvfb metacity dbus-x11 at-spi2-core libatk-adaptor python3-pyatspi python3-tk \
+            gir1.2-gtk-3.0 gir1.2-gtk-4.0 \
             xdotool xclip wmctrl x11-utils libgtk-3-bin libxss1 zenity fonts-dejavu-core
+          # Without these the GTK tests skip themselves and the job checks almost nothing: fail here instead.
+          for v in 3.0 4.0; do
+            /usr/bin/python3 -c "import gi, pyatspi; gi.require_version('Gtk', '$v'); from gi.repository import Gtk"
+          done
       - run: pip install -e ".[all]" pytest pytest-timeout ruff
       # rapidocr keeps its downloaded models inside its own package directory.
       - name: Locate OCR model dir
@@ -81,10 +86,12 @@ jobs:
         with:
           path: ${{ steps.ocr.outputs.dir }}
           key: rapidocr-models-${{ runner.os }}-${{ steps.ocr.outputs.ver }}-eslav-v5
-      - name: Live tests under Xvfb + openbox + AT-SPI
+      - name: Live tests under Xvfb + metacity + AT-SPI
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1920x1080x24" bash -euc '
-            openbox &
+            # metacity, not openbox: it composites and supports _GTK_FRAME_EXTENTS, so GTK windows with
+            # client-side decorations get a real shadow (test_x11_live_coords needs one)
+            metacity --composite &
             # wmctrl fails (empty stderr) until the WM has set up EWMH: wait for it
             for i in $(seq 1 50); do wmctrl -m >/dev/null 2>&1 && break; sleep 0.2; done
             wmctrl -m
