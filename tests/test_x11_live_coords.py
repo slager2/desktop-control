@@ -39,6 +39,9 @@ def test_first_widget_at_content_origin(gtk, csd):
         b = X11Backend()
         win = next(w for w in b.windows() if w["title"] == title)
         left, right, top, bottom = b._frame_extents(win["id"])
+        if csd and not any((left, right, top, bottom)):
+            pytest.skip("no _GTK_FRAME_EXTENTS: GTK draws the CSD shadow only with a compositor and a window "
+                        "manager that supports the property (metacity does, openbox does not)")
         cx, cy, cw = win["x"] + left, win["y"] + top, win["w"] - left - right
         ins = b.a11y_tree(win, "Вставить", "push button")["items"][0]
         assert ins["x"] == cx and ins["w"] == cw
