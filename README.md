@@ -157,6 +157,30 @@ click lands in the wrong place. Portrait and stacked monitors hit this first. Op
 accept larger images, so there you can raise the caps for sharper screenshots, for example
 `DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000` with a larger `DESKTOP_SHOT_WIDTH`.
 
+### The agent's cursor
+
+`DESKTOP_CURSOR=1` shows where the agent points and what it is doing (Linux: X11 with a compositor, Wayland with
+layer-shell). It never takes clicks or keys. Off by default.
+
+| Variable | Default | Values |
+|---|---|---|
+| `DESKTOP_CURSOR_SHAPE` | `shard` | `shard`, `fin`, `notch` |
+| `DESKTOP_CURSOR_COLOR` | `#14c8a8` | any `#rrggbb` |
+| `DESKTOP_CURSOR_SIZE` | 34 | 20-64 px |
+| `DESKTOP_CURSOR_GLOW` | 40 | 0-100 |
+| `DESKTOP_CURSOR_TRAIL` | 50 | 0-100, 0 turns it off |
+| `DESKTOP_CURSOR_LABEL` | empty | up to 16 characters |
+
+The badge: a turning arc is a tool at work, three dots are the 20 s after it, one dot is waiting, two bars are the
+pause after you took over, a red mark is an error, a tick is the end of the session.
+
+It needs GTK 3 and pycairo for the system Python, on Wayland also gtk-layer-shell
+(Debian/Ubuntu: `sudo apt install python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1`); `doctor` names what is missing.
+The agent's own screenshots never contain it: it hides while they are taken, about 35 ms more per click on X11.
+On KDE the server asks KWin to leave it out of captures instead, if a test picture proves that this works; then it is
+missing from your own screen recordings too. Checked on X11 (metacity) and sway, **not on KDE**.
+Your normal pointer stays visible as well: a program cannot hide it on Wayland.
+
 ## Limitations
 
 - **Chromium and Electron that are already running** don't expose their pages to the
