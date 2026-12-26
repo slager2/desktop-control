@@ -63,3 +63,14 @@ def test_merged_and_nested_and_empty_are_honest():
     m = "<table><tr><td colspan=2>w</td></tr><tr><td>a</td><td>b</td></tr></table>"
     assert compare(m, "", "w a b", [["w"], ["a", "b"]])[1].endswith("(merged cells not checked)")
     assert compare("<img src=x>", "", "", []) == (False, "the HTML has no text to check: result NOT verified")
+
+
+def test_replaced_selection_is_success():
+    """ctrl+a, then a paste: the old content held the same table and more, now the field is exactly the paste."""
+    old = "Имя Год Анна 1990 хвост"
+    assert compare(T, "", "Имя Год Анна 1990", ROWS, was=old) == (
+        True, "text verified, table rows and cells verified, replaced the previous content")
+    assert compare("<b>new</b>", "", "new", [], was="старое") == (True, "text verified, replaced the previous content")
+    assert compare("<b>new</b>", "", "new", [], was="") == (True, "text verified")
+    ok, note = compare(T, "", "Имя Год Анна 1990 ещё", ROWS, was=old)  # not exactly the paste
+    assert not ok and "other text besides" in note

@@ -238,7 +238,100 @@ def _hide_text(role, st):
     return role == "password text" or (CTX["gtk4"] and _single_line_field(role, st))
 
 
-def walk(node, path, out, count, match=None):
+# ---------------- editors without a role (contenteditable) ----------------
+
+OBJ = "\ufffc"          # stands for a child element in the text of its parent
+FIELD_ROLES = {"entry", "password text", "spin button", "combo box", "terminal"}
+NO_LABEL = {"push button", "toggle button", "check box", "radio button", "menu", "menu bar", "menu item", "tool bar",
+            "link", "image", "icon", "slider", "list box", "page tab", "page tab list", "status bar", "scroll bar",
+            "check menu item", "radio menu item"}  # text of controls does not describe the field after them
+TOP = {"frame", "window", "dialog", "application", "desktop frame"}
+LABEL_NODES = 300       # nodes looked at for one label
+
+
+def _takes_text(st):
+    """Editable and focusable at once: a field. The cells and paragraphs inside a rich editor are
+    editable too, but only the editor itself takes the focus."""
+    return st.contains(pyatspi.STATE_EDITABLE) and st.contains(pyatspi.STATE_FOCUSABLE)
+
+
+def _is_editor(role, st):
+    return role not in ROLES and role not in ("text", "terminal") and _takes_text(st)
+
+
+def _clean_label(s):
+    s = " ".join(sanitize(s, 500).split()).strip(" :*")[:80]
+    return s if re.search(r"\w", s) else ""
+
+
+def _own_text(node):
+    try:
+        t = node.queryText()
+        return t.getText(0, t.characterCount) or ""
+    except Exception:
+        return ""
+
+
+def _last_text(node, left):
+    """The last text inside node; "" when there is none, None when another field comes first."""
+    left[0] -= 1
+    if left[0] < 0:
+        return None
+    st, role = node.getState(), role_of(node)
+    if not st.contains(pyatspi.STATE_SHOWING) or role in NO_LABEL:
+        return ""
+    if role in FIELD_ROLES or st.contains(pyatspi.STATE_EDITABLE):
+        return None
+    own, n = _own_text(node), node.childCount
+    if own and OBJ not in own or not n:
+        return _clean_label(own or (node.name or "" if role in ("label", "static", "heading") else ""))
+    runs = own.split(OBJ) if own.count(OBJ) == n else [""] * (n + 1)
+    for i in range(n, -1, -1):
+        t = _clean_label(runs[i])
+        if not t and i:
+            child = node.getChildAtIndex(i - 1)
+            t = _last_text(child, left) if child is not None else ""
+        if t or t is None:
+            return t
+    return ""
+
+
+def nearby_label(node):
+    """The text right before a field on its page, "" when there is none or another field stands in
+    between (then the text belongs to that one)."""
+    left = [LABEL_NODES]
+    try:
+        cur = node
+        for _ in range(20):
+            parent, idx = cur.parent, cur.getIndexInParent()
+            if parent is None or idx is None or idx < 0 or role_of(cur) in TOP:
+                return ""
+            if role_of(cur).startswith("document") and role_of(parent) != "internal frame":
+                return ""  # above the page there is only the browser itself
+            own, n = _own_text(parent), parent.childCount
+            runs = own.split(OBJ) if own.count(OBJ) == n else [""] * (n + 1)
+            for i in range(idx, -1, -1):
+                t = _clean_label(runs[i])
+                if not t and i:
+                    sib = parent.getChildAtIndex(i - 1)
+                    t = _last_text(sib, left) if sib is not None else ""
+                if t is None:
+                    return ""
+                if t:
+                    return t
+            cur = parent
+    except Exception:
+        pass
+    return ""
+
+
+def _secret_editor(node, st, label):
+    """A one-line editor described as a password, token...: like a single-line field."""
+    return not st.contains(pyatspi.STATE_MULTI_LINE) and any(SECRET.search(t) for t in [*_labels(node), label] if t)
+
+
+def walk(node, path, out, count, match=None, inside=False):
+    """inside: within a rich editor, whose own cells and paragraphs are not fields."""
     if count[1] <= 0:
         return
     count[1] -= 1
@@ -250,7 +343,9 @@ def walk(node, path, out, count, match=None):
     except Exception:
         return
     editable = st.contains(pyatspi.STATE_EDITABLE)
-    if role in ROLES or (role == "text" and editable):
+    takes_text = _takes_text(st)
+    editor = not inside and _is_editor(role, st)
+    if editor or ((role in ROLES or (role == "text" and editable)) and not (inside and editable and not takes_text)):
         role = secret_role(node, role, st)
         item = {"path": ".".join(map(str, path)), "role": role, "name": sanitize(node.name, 80)}
         ref = ref_of(node)
@@ -270,8 +365,17 @@ def walk(node, path, out, count, match=None):
                 item["value"] = sanitize(t.getText(0, min(t.characterCount, 80)), 80)
             except Exception:
                 pass
+        if editor:  # role and name stay what they are: target() compares them
+            item["kind"] = "editor"
+            label = "" if item["name"] else nearby_label(node)
+            if label:
+                item["label"] = label
+            if not _secret_editor(node, st, label):
+                parts = []
+                _field_text(node, parts, [200, 80])
+                item["value"] = sanitize(" ".join(parts), 80)
         # Unnamed cells and icon buttons are noise the model cannot use.
-        named = item["name"] or item.get("value") or role in TEXT_ROLES
+        named = item["name"] or item.get("value") or role in TEXT_ROLES or editor
         if named and item.get("w", 1) > 0 and item.get("h", 1) > 0:
             count[0] += 1
             if match is not None:
@@ -290,7 +394,7 @@ def walk(node, path, out, count, match=None):
         except Exception:
             continue
         if child is not None:
-            walk(child, path + [i], out, count, match)
+            walk(child, path + [i], out, count, match, inside or takes_text)
 
 
 def text(node, out, seen, budget):
@@ -493,14 +597,20 @@ def _handle(argv, stdin, env, find):
     if mode == "set":
         want = req["text"]
         try:
-            ok = node.queryEditableText().setTextContents(want)
+            writer = node.queryEditableText()
+        except NotImplementedError:  # Chromium: nothing was touched, the caller may type instead
+            return {"error": "the field does not accept input through AT-SPI", "code": "unsupported"}
+        except Exception as e:
+            return {"error": f"the field does not accept input through AT-SPI: {e}"}
+        try:
+            ok = writer.setTextContents(want)
             t = node.queryText()
             got = t.getText(0, t.characterCount)
             return {"ok": bool(ok), "value": got, "match": got == want}
         except Exception as e:
             return {"error": f"the field does not accept input through AT-SPI: {e}"}
     out = {"ok": False, **tag}
-    if role not in TEXT_ROLES:  # "activate" on an entry would submit it; a mouse click just focuses
+    if role not in TEXT_ROLES and not _takes_text(node.getState()):  # "activate" on an entry would submit it; a mouse click just focuses
         try:
             a = node.queryAction()
             names = [a.getName(i).lower() for i in range(a.nActions)]
@@ -525,7 +635,6 @@ def _handle(argv, stdin, env, find):
 
 FIELD_NODES = 30000    # nodes read below one field (a 200-row table has ~1500)
 FIELD_CHARS = 400000
-OBJ = "\ufffc"          # stands for a child element in the text of its parent
 
 
 def _field_text(node, out, left):
@@ -631,12 +740,13 @@ def field(w, a):
     role = secret_role(node, role_of(node), st)
     # wider than secret_role: on every toolkit a single-line field labelled "token", "PIN"... counts
     secret = role == "password text" or (
-        _single_line_field(role, st) and any(SECRET.search(t) for t in _labels(node) if t))
+        _single_line_field(role, st) and any(SECRET.search(t) for t in _labels(node) if t)) or (
+        _is_editor(role, st) and _secret_editor(node, st, nearby_label(node)))
     states = [n for n, s in STATES if st.contains(s)]
     if not st.contains(pyatspi.STATE_SENSITIVE):
         states.append("disabled")
     out = {"role": role, "name": sanitize(node.name, 80), "path": path, "ref": ref_of(node), "states": states,
-           "secret": secret, "value": "", "rows": [], "truncated": False}
+           "secret": secret, "multiline": st.contains(pyatspi.STATE_MULTI_LINE), "value": "", "rows": [], "truncated": False}
     if secret or role == "terminal":
         return out
     if _hide_text(role, st):

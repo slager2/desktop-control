@@ -15,7 +15,9 @@ Window dicts: {"id": str, "title": str, "app": str, "pid": int, "x": int, "y": i
 "h": int, "active": bool, "hidden": bool, "desk": int}. "id" is the backend's own handle as text.
 
 Accessibility items: {"path": str, "role": str, "name": str, "states": [str], "x": int, "y": int,
-"w": int, "h": int, "value": str (optional), "ref": str (optional)}. "path" is an opaque string
+"w": int, "h": int, "value": str (optional), "ref": str (optional), "kind": str and
+"label": str (optional)}. "kind": "editor" marks a rich editor whose role says nothing ("section"),
+"label" is text found next to a field without a name; actions compare "role" and "name", never these. "path" is an opaque string
 the same backend can resolve again; "ref" is a stable identity of the element (AT-SPI object path,
 UIA RuntimeId...) that actions compare before acting, so a list that changed (a row deleted or
 inserted) yields {"error": "stale"} instead of acting on a neighbour; roles use AT-SPI-like lowercase names where possible ("push button", "entry",
@@ -149,7 +151,9 @@ class Backend(ABC):
         raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     def a11y_set_text(self, window: dict, item: dict, text: str) -> dict:
-        """Replace a field's text and read it back: {"ok", "value", "match"} or {"error": "stale"|"password"|text}."""
+        """Replace a field's text and read it back: {"ok", "value", "match"} or {"error": "stale"|"password"|text}.
+        With "code": "unsupported" next to the error the element has no way to be written through the
+        API and was not touched: the server may type into it (that needs a11y_field)."""
         raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     def a11y_focus(self, window: dict, item: dict) -> dict:
@@ -161,7 +165,7 @@ class Backend(ABC):
     def a11y_field(self, window: dict, item: dict | None = None) -> dict:
         """The editable field `item`, or without item the one that has keyboard focus, read whole
         (parts scrolled out of view included): {"role", "name", "path", "ref", "states",
-        "value", "rows": [[cell text]], "secret": bool, "truncated": bool}, or {"error":
+        "value", "rows": [[cell text]], "secret": bool, "multiline": bool, "truncated": bool}, or {"error":
         "stale"|"no focused field"|text}. The value of a secret field is never returned."""
         raise BackendError(f"{self.name}: reading a field is not supported")
 

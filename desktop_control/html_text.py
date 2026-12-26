@@ -138,7 +138,7 @@ def compare(html: str, text: str, value: str, rows: list[list[str]], was: str | 
     """(verified, note) for a field that shows `value` and table `rows` after pasting html with the
     plain text `text`. was=None: the paste replaced everything, so the field must hold exactly this
     content. was=old value: the paste went into existing content, so the text must be there once more
-    than before. The note never claims more than what was compared."""
+    than before, or, when a selection was replaced, be all there is. The note never claims more than what was compared."""
     p = Parsed(html)
     got, markup = norm(value), norm(html)
     old = norm(was) if was is not None else ""
@@ -146,7 +146,12 @@ def compare(html: str, text: str, value: str, rows: list[list[str]], was: str | 
     if not wanted:
         return False, "the HTML has no text to check: result NOT verified"
 
+    replaced = bool(old) and got != old and got in wanted
+    tail = ", replaced the previous content" if replaced else ""
+
     def found(w: str) -> bool:
+        if replaced:
+            return got == w
         return got == w if was is None else got.count(w) > old.count(w)
     if "<" in markup and markup not in wanted and got.count(markup) > old.count(markup):
         return False, "WARNING: the field took the HTML markup as plain text"
@@ -160,11 +165,11 @@ def compare(html: str, text: str, value: str, rows: list[list[str]], was: str | 
             return False, "WARNING: the field holds other text besides the pasted one"
         return False, "WARNING: the field does not hold the pasted text"
     if not p.has_table:
-        return True, "text verified"
+        return True, "text verified" + tail
     want = [[norm(c) for c in r] for r in p.rows]
     have = [[norm(c) for c in r] for r in rows]
     n = len(want)
-    same = have == want if was is None else any(have[i:i + n] == want for i in range(len(have) - n + 1))
+    same = have == want if was is None or replaced else any(have[i:i + n] == want for i in range(len(have) - n + 1))
     if not want or not same or p.nested:
-        return True, "text verified, table structure not verified"
-    return True, "text verified, table rows and cells verified" + (" (merged cells not checked)" if p.spans else "")
+        return True, "text verified, table structure not verified" + tail
+    return True, "text verified, table rows and cells verified" + (" (merged cells not checked)" if p.spans else "") + tail

@@ -48,7 +48,7 @@ OTHER = "<table><tr><th>Город</th><th>Код</th></tr><tr><td>Уфа</td><t
 
 
 class Page:
-    def __init__(self):
+    def __init__(self, html=PAGE):
         page = self
         self.last, self.cmd = {}, {"n": 0, "js": ""}
 
@@ -63,7 +63,7 @@ class Page:
                 if self.path == "/cmd":
                     self._send(json.dumps(page.cmd), "application/json")
                 else:
-                    self._send(PAGE, "text/html; charset=utf-8")
+                    self._send(html, "text/html; charset=utf-8")
 
             def do_POST(self):
                 page.last = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -109,13 +109,13 @@ def diagnosis(p) -> str:
     return f"{out(CHROME, '--version')}, pid {p.pid}, status {status}, apps: {out('/usr/bin/python3', '-c', SEEN)}"
 
 
-@pytest.fixture(scope="module")
-def chrome(tmp_path_factory):
+def open_page(profile, html, title, field):
+    """Chrome showing `html` until the generator is closed; ready when `field` is in the tree."""
     if subprocess.run(["/usr/bin/python3", "-c", "import gi, pyatspi; gi.require_version('Gtk', '3.0')"],
                       capture_output=True, timeout=20).returncode:
         pytest.skip("no GTK 3 or pyatspi for the system python")
-    page = Page()
-    p = subprocess.Popen([CHROME, f"--user-data-dir={tmp_path_factory.mktemp('chrome')}", "--no-first-run",
+    page = Page(html)
+    p = subprocess.Popen([CHROME, f"--user-data-dir={profile}", "--no-first-run",
                           "--no-default-browser-check", "--password-store=basic", "--force-renderer-accessibility",
                           # no "Chrome is outdated" bubble: it takes the keyboard focus a second after the start
                           "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT",
@@ -128,9 +128,9 @@ def chrome(tmp_path_factory):
         end, why = time.monotonic() + 25, ""
         while True:
             try:
-                if page.last and server.load_tree("dc-html-test", "Editor")["items"]:
+                if page.last and server.load_tree(title, field)["items"]:
                     break
-                why = "no Editor field in the accessibility tree"
+                why = f"no {field} field in the accessibility tree"
             except BackendError as e:
                 why = str(e)
             if time.monotonic() > end:
@@ -146,6 +146,11 @@ def chrome(tmp_path_factory):
             p.kill()
         page.srv.shutdown()
         server.set_backend(None)
+
+
+@pytest.fixture(scope="module")
+def chrome(tmp_path_factory):
+    yield from open_page(tmp_path_factory.mktemp("chrome"), PAGE, "dc-html-test", "Editor")
 
 
 @pytest.fixture(autouse=True)

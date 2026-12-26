@@ -738,6 +738,11 @@ def chromium_content_region(t: dict) -> tuple[int, int, int, int] | None:
     return w["x"], top, w["w"], bottom - top
 
 
+def name_of(it: dict) -> str:
+    """How an element is called in replies: its name, or the label found near a field without one."""
+    return it["name"] or it.get("label", "")
+
+
 def format_tree(t: dict) -> str:
     more = "; narrow with query or role" if len(t["items"]) < t["total"] else ""
     lines = [f'"{t["window"]}": found {t["total"]}, shown {len(t["items"])}{more}']
@@ -748,8 +753,9 @@ def format_tree(t: dict) -> str:
             pos = f" @{cx},{cy}"
         st = f' [{", ".join(it["states"])}]' if it.get("states") else ""
         val = f' = "{it["value"]}"' if it.get("value") else ""
-        kind = "text (OCR)" if it.get("ocr") else it["role"]
-        lines.append(f'{i}. {kind} "{it["name"]}"{val}{st}{pos}')
+        kind = "text (OCR)" if it.get("ocr") else it.get("kind") or it["role"]
+        near = " (label from nearby text)" if it.get("label") and not it["name"] else ""
+        lines.append(f'{i}. {kind} "{name_of(it)}"{near}{val}{st}{pos}')
     return "\n".join(lines)
 
 
@@ -1054,15 +1060,19 @@ def read_field(w: dict, it: dict | None = None) -> dict:
         return {"error": str(e)}
 
 
-def refuse_field(f: dict) -> None:
-    """Raise unless HTML may go into field f (from a11y_field)."""
+TERMINAL_HTML = "a terminal does not take HTML: nothing pasted, use type_text without html"
+TERMINAL_FIELD = "a terminal is not a text field: nothing typed, use type_text"
+
+
+def refuse_field(f: dict, nothing: str = "nothing pasted", terminal: str = TERMINAL_HTML) -> None:
+    """Raise unless text or HTML may go into field f (from a11y_field)."""
     if f.get("secret") or f.get("role") == "password text":
-        raise BackendError("password or other secret field: the human must fill it, nothing pasted")
+        raise BackendError(f"password or other secret field: the human must fill it, {nothing}")
     if f.get("role") == "terminal":
-        raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+        raise BackendError(terminal)
     states = f.get("states") or []
     if "editable" not in states or "disabled" in states:
-        raise BackendError("the field is not editable or is disabled: nothing pasted")
+        raise BackendError(f"the field is not editable or is disabled: {nothing}")
 
 
 MAX_HTML = 1024 * 1024  # bytes of UTF-8
@@ -1075,13 +1085,13 @@ def check_html(html: str) -> None:
         raise BackendError(f"html is {size / MAX_HTML:.2f} MB, the limit is 1 MB: nothing pasted, split it into parts")
 
 
-HTML_READBACK = 1.0  # s: how long a pasted field may take to show its content
+READBACK = 1.0  # s: how long a field may take to show its new content
 
 
 def verify_html(w: dict, it: dict, html: str, text: str, was: str | None) -> tuple[bool, str, dict]:
-    """Read field `it` back for up to HTML_READBACK s: (verified, note, the last reading). The table
+    """Read field `it` back for up to READBACK s: (verified, note, the last reading). The table
     may show up in the tree a moment after its text, so an unconfirmed structure is read again too."""
-    end = time.monotonic() + HTML_READBACK
+    end = time.monotonic() + READBACK
     for _ in range(20):
         f = read_field(w, it)
         if f.get("error"):
@@ -1100,7 +1110,7 @@ def paste_html_here(html: str, text: str) -> tuple[str, bool]:
     """type_text(html=...): paste into whatever has focus. (note, whether the text was verified)."""
     w = find_window("")
     if backend().is_terminal(w):
-        raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+        raise BackendError(TERMINAL_HTML)
     f = read_field(w)
     known = not f.get("error")
     if known:
@@ -1124,23 +1134,27 @@ def paste_html_here(html: str, text: str) -> tuple[str, bool]:
     return note + (f"; {warn}" if warn else "") + "".join(notes), ok
 
 
-def set_field_html(w: dict, it: dict, html: str, text: str, enter: bool) -> str:
-    """ui_set_text(html=...): replace the content of field `it` by a paste. The order matters: no key
-    is pressed before the field itself confirmed focus, otherwise ctrl+a and the paste would erase
-    whatever else has it."""
+def take_field(w: dict, it: dict, nothing: str, terminal: str, multiline: bool = True):
+    """Give field `it` keyboard focus for replacing its content. Returns confirm(), which raises unless
+    the field itself reports the focus right now, its window is active and nobody took over. The order
+    matters: no key may be pressed before confirm(), otherwise ctrl+a and the text would erase whatever
+    else has the focus. nothing: how errors say that nothing happened; multiline: whether a line break
+    is about to be entered (refused for a single-line field, where it can submit a form)."""
     be = backend()
     f = read_field(w, it)  # found again by ref, with the same role and name
     if f.get("error") == "stale":
-        raise BackendError("stale: the UI changed, call ui_find again")
+        raise BackendError(f"stale: the UI changed, {nothing}, call ui_find again")
     if f.get("error"):
-        raise BackendError(f"{f['error']}; nothing pasted")
-    refuse_field(f)
+        raise BackendError(f"{f['error']}; {nothing}")
+    refuse_field(f, nothing, terminal)
     if f.get("truncated") and not f.get("value"):
-        raise BackendError("the field cannot be read back: nothing pasted")
+        raise BackendError(f"the field cannot be read back: {nothing}")
     if be.is_terminal(w):
-        raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+        raise BackendError(terminal)
+    if multiline and not f.get("multiline", True):
+        raise BackendError(f"a line break in a single-line field can submit the form: {nothing}, remove it from the text")
     if not ensure_active(w):
-        raise BackendError(f'could not confirm that window "{w["title"]}" is active: nothing pasted')
+        raise BackendError(f'could not confirm that window "{w["title"]}" is active: {nothing}')
     try:
         focused = be.a11y_focus(w, it).get("ok") is True
     except BackendError:
@@ -1150,39 +1164,107 @@ def set_field_html(w: dict, it: dict, html: str, text: str, enter: bool) -> str:
         x, y = box["x"] + box["w"] // 2, box["y"] + box["h"] // 2
         now = next((v for v in be.windows() if v["id"] == w["id"]), w)
         if not (now["x"] <= x < now["x"] + now["w"] and now["y"] <= y < now["y"] + now["h"]):
-            raise BackendError("the field is scrolled out of the window and did not take focus: nothing pasted")
+            raise BackendError(f"the field is scrolled out of the window and did not take focus: {nothing}")
         guard()
         check_cancel()
         be.click(x, y)
         acted()
-        time.sleep(0.1)
+        for _ in range(10):  # the tree learns about the click a moment later
+            time.sleep(0.05)
+            if "focused" in read_field(w, it).get("states", []):
+                break
 
     def confirm():
         now = read_field(w, it)
         if now.get("error") or "focused" not in now.get("states", []):
-            raise BackendError(f'field "{it["name"]}" did not confirm keyboard focus: nothing pasted')
+            raise BackendError(f'field "{name_of(it)}" did not confirm keyboard focus: {nothing}')
         if not is_active(w):
-            raise BackendError(f'window "{w["title"]}" is not active: nothing pasted')
+            raise BackendError(f'window "{w["title"]}" is not active: {nothing}')
         guard()
         check_cancel()
+    return confirm
+
+
+def hold_focus(confirm) -> None:
+    """The focus must stay for 0.2 s: a page that moves it on is seen in the tree a moment late, and a
+    single look would still find the old state."""
     confirm()
-    be.keys(["ctrl+a"])
+    for _ in range(2):
+        time.sleep(0.1)
+        confirm()
+
+
+def select_all(confirm) -> None:
+    """ctrl+a in the field that holds the focus, which must still have it afterwards."""
+    hold_focus(confirm)
+    be = backend()
+    be.keys(["cmd+a" if be.name == "macos" else "ctrl+a"])
     acted()
-    with clip_notes() as notes:  # confirm runs again right before the paste key: focus may move meanwhile
-        warn = be.paste_html(html, text or H.Parsed(html).plain, confirm)
-    acted()
-    ok, note, f = verify_html(w, it, html, text, None)
-    if not ok and not f.get("error"):
-        note += f'; the field contains "{" ".join(str(f.get("value", "")).split())[:300]}"'
-    note += (f"; {warn}" if warn else "") + "".join(notes)
-    if enter and ok:
+    hold_focus(confirm)
+
+
+def enter_if_focused(note: str, ok: bool, confirm, nothing: str) -> str:
+    """note plus Enter, pressed only for a verified field that still has the focus."""
+    if ok:
         try:
             confirm()
         except Cancelled:
             raise
         except BackendError as e:
-            return f"{note}; Enter was NOT pressed: {str(e).replace(': nothing pasted', '')}"
-    return note + (press_enter_if(ok) if enter else "")
+            return f"{note}; Enter was NOT pressed: {str(e).replace(f': {nothing}', '')}"
+    return note + press_enter_if(ok)
+
+
+def shown(f: dict) -> str:
+    return f'the field contains "{" ".join(str(f.get("value", "")).split())[:300]}"'
+
+
+def set_field_html(w: dict, it: dict, html: str, text: str, enter: bool) -> str:
+    """ui_set_text(html=...): replace the content of field `it` by a paste."""
+    confirm = take_field(w, it, "nothing pasted", TERMINAL_HTML, multiline=False)
+    select_all(confirm)
+    with clip_notes() as notes:  # confirm runs again right before the paste key: focus may move meanwhile
+        warn = backend().paste_html(html, text or H.Parsed(html).plain, confirm)
+    acted()
+    ok, note, f = verify_html(w, it, html, text, None)
+    if not ok and not f.get("error"):
+        note += f"; {shown(f)}"
+    note += (f"; {warn}" if warn else "") + "".join(notes)
+    return enter_if_focused(note, ok, confirm, "nothing pasted") if enter else note
+
+
+def same_text(value: str, text: str, multiline: bool) -> bool:
+    """A rich editor lays lines out as elements of its own: there only the words are compared."""
+    return value == text or (multiline and value.split() == text.split())
+
+
+def set_field_keys(w: dict, it: dict, text: str, enter: bool) -> str:
+    """ui_set_text for a field that cannot be written through the API (browsers): select all and type.
+    One attempt: when a mask or an autocorrect changed the text, the reply gives what is there."""
+    nothing = "nothing typed"
+    confirm = take_field(w, it, nothing, TERMINAL_FIELD, multiline=bool(re.search(r"[\r\n]", text)))
+    select_all(confirm)
+    with clip_notes() as notes:
+        if text:
+            backend().type_text(text)
+        else:
+            backend().keys(["BackSpace"])
+    acted()
+    end = time.monotonic() + READBACK
+    for _ in range(20):
+        f = read_field(w, it)
+        ok = not f.get("error") and not f.get("truncated") and same_text(f.get("value", ""), text, f.get("multiline", False))
+        if ok or time.monotonic() >= end:
+            break
+        time.sleep(0.1)
+    if ok:
+        note = "the value matches"
+    elif f.get("error") or f.get("truncated"):
+        note = f"result NOT verified: the field cannot be read ({f.get('error') or 'too long'})"
+    else:
+        note = f"WARNING: {shown(f)}"
+    note += " (typed via keyboard)" + "".join(notes)
+    return enter_if_focused(note, ok, confirm, nothing) if enter else note
 
 
 @contextlib.contextmanager
@@ -1342,7 +1424,8 @@ def launch(app: str, accessibility: bool = True) -> str:
 @tool(READ)
 def ui_find(query: str = "", role: str = "", window: str = "") -> str:
     """Find clickable/typeable elements via the accessibility tree. query: text in the name;
-    role: e.g. "push button", "entry", "link", "menu item", "check box". Empty query+role lists
+    role: e.g. "push button", "entry", "editor" (a rich-text editor of a web page), "link", "menu item",
+    "check box". An editor without a name is called by the text before it. Empty query+role lists
     the window's controls. window: id or title/app part, empty = active window. Numbers are valid
     for ui_click/ui_set_text until the next action. If an app shows nothing (Chrome/Electron
     started without accessibility, games), use find_text."""
@@ -1382,7 +1465,7 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
         return after(look, f'"{it["name"]}": performed {r.get("action", "action")}', marks)
     box = mouse_box(w, it, r if r.get("w", 0) > 0 else None)
     backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
-    return after(look, f'"{it["name"]}": mouse click', marks)
+    return after(look, f'"{name_of(it)}": mouse click', marks)
 
 
 def same_element(a: dict, b: dict) -> bool:
@@ -1420,7 +1503,8 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
 @tool(ACT)
 def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False, html: str = ""):
     """Replace the text of field number `index` (from ui_find) through the accessibility API and
-    read it back. Works with any language and never touches the clipboard. Refuses password fields.
+    read it back. Works with any language. Refuses password fields. A browser field that cannot be
+    written that way is focused, selected and typed into instead ("typed via keyboard" in the reply).
     enter=True presses Enter afterwards (submit a search, send a form) only if the value was set and
     the field confirmed it has keyboard focus; otherwise the reply says Enter was NOT pressed.
     html: replace the content of a rich-text field with this HTML (the way to fill in tables); `text` is
@@ -1429,17 +1513,25 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False, 
     check_html(html)
     before()
     it, w = tree_item(index)
+    return after(look, set_field(w, it, text, html, enter))
+
+
+def set_field(w: dict, it: dict, text: str, html: str = "", enter: bool = False) -> str:
+    """Replace the content of element `it` of window `w`: through the accessibility API, by keyboard
+    where that cannot write, or by a paste for html. Returns the reply text."""
     if it.get("ocr"):
         raise BackendError("this is OCR text, not a field: click the field and use type_text")
     if it["role"] == "password text":
         raise BackendError("password field: the human must fill it")
     if html:
-        return after(look, f'field "{it["name"]}": pasted HTML, {set_field_html(w, it, html, text, enter)}')
+        return f'field "{name_of(it)}": pasted HTML, {set_field_html(w, it, html, text, enter)}'
     r = backend().a11y_set_text(w, it, text)
     if r.get("error") == "stale":
         raise BackendError("stale: the UI changed, call ui_find again")
     if r.get("error") == "password":
         raise BackendError("password field: the human must fill it")
+    if r.get("code") == "unsupported":
+        return f'field "{name_of(it)}" filled, {set_field_keys(w, it, text, enter)}'
     if r.get("error"):
         raise BackendError(r["error"] + "; try ui_click on the field and type_text")
     note = "the value matches" if r.get("match") else f'WARNING: the field contains "{str(r.get("value", ""))[:120]}"'
@@ -1464,7 +1556,7 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False, 
                 note += f"; Enter was NOT pressed: {why} (click the field, then key Return)"
     elif enter:
         note += "; Enter was NOT pressed because the value does not match"
-    return after(look, f'field "{it["name"]}" filled, {note}')
+    return f'field "{name_of(it)}" filled, {note}'
 
 
 def is_active(w: dict) -> bool:
