@@ -1,8 +1,8 @@
 """GTK 4 reports a hidden-text Gtk.Entry as a plain "text" with no marker at all (checked live on
 GTK 4.14: same role, states, attributes and interfaces as a visible entry, and getText returns the
 secret). So for GTK 4: single-line text fields never return their text, and a field whose name,
-description, label or nearest preceding label says password/пароль/PIN/passphrase/token/secret is
-treated as "password text" (refused by set/act/focus/text)."""
+description, label or nearest preceding label has a telltale word (atspi.SECRET: password, пароль, PIN,
+token, токен, OTP, CVV, код подтверждения...) is treated as "password text" (refused by set/act/focus/text)."""
 import importlib.util
 import io
 import json
@@ -151,6 +151,31 @@ def test_pin_matches_only_as_a_word(atspi):
     assert atspi.SECRET.search("PIN-код") and atspi.SECRET.search("Enter PIN")
     assert not atspi.SECRET.search("Spinning") and not atspi.SECRET.search("Shipping")
     assert atspi.SECRET.search("Пароля нет") and atspi.SECRET.search("Passphrase")
+
+
+@pytest.mark.parametrize("label", [
+    "Введите токен", "Токен доступа", "Секрет", "Секретный вопрос", "API key", "api_key", "API-KEY", "ApiKey:",
+    "OTP", "Enter OTP code", "TOTP", "2FA code", "Код 2FA", "CVV", "CVC", "CVV/CVC",
+    "Одноразовый код", "Введите код подтверждения", "Код подтверждения:",
+    "Password", "passwd", "Пароль:", "PIN-код", "Passphrase", "API token", "Client secret",
+])
+def test_secret_words_match(atspi, label):
+    assert atspi.SECRET.search(label)
+    atspi.CTX["gtk4"] = True
+    root = N("Вход", children=[N(label, "label"), N("", "text")])
+    assert [i["role"] for i in items(atspi, root)] == ["password text"]
+
+
+@pytest.mark.parametrize("label", [
+    "Код", "Почтовый код", "Код города", "Промокод", "Ключевые слова", "Ключ", "Ключ доступа",
+    "Laptop", "Options", "Adopt", "Capital", "Keyboard", "Map key", "Therapist", "Подтверждение заказа",
+    "Spinning", "Shipping", "Город", "Поиск", "",
+])
+def test_ordinary_words_do_not_match(atspi, label):
+    assert not atspi.SECRET.search(label)
+    atspi.CTX["gtk4"] = True
+    root = N("Форма", children=[N(label, "label"), N("", "text")])
+    assert [i["role"] for i in items(atspi, root)] == ["text"]
 
 
 def run(atspi, monkeypatch, capsys, root, mode, req):
