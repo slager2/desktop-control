@@ -1304,6 +1304,7 @@ def batch(actions: list[dict], look: bool = True):
 
 
 WAIT_FOR_POLL = 0.3  # how often wait_for looks again
+_wait_clock = time.monotonic  # wait_for's timeout; tests swap it, like _settle_clock
 
 
 def in_region(it: dict, region: tuple[int, int, int, int] | None) -> bool:
@@ -1332,12 +1333,12 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
         region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
-    t0, napped, tree_error = time.monotonic(), 0.0, ""
+    t0, napped, tree_error = _wait_clock(), 0.0, ""
     use_ocr = bool(text) and OCR.available()
     while True:
         check_cancel()
         guard()
-        elapsed = max(time.monotonic() - t0, napped)
+        elapsed = max(_wait_clock() - t0, napped)
         try:
             t = load_tree(window, text, role)
             items = [i for i in t["items"] if in_region(i, region)]
@@ -1352,7 +1353,7 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
             if t["items"]:
                 return f"found after {elapsed:.1f} s\n" + format_tree(t)
         _state["tree"] = None
-        elapsed = max(time.monotonic() - t0, napped)
+        elapsed = max(_wait_clock() - t0, napped)
         if elapsed >= timeout:
             break
         step = min(WAIT_FOR_POLL, timeout - elapsed)

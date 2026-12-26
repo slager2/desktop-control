@@ -192,13 +192,14 @@ class FakeClock:
 @pytest.fixture
 def fake(monkeypatch):
     """A FakeBackend injected into the server; sleeps are skipped to keep tests fast. The settle
-    loop runs on a fake clock (fake.clock) that advances only when it sleeps."""
+    loop and wait_for run on a fake clock (fake.clock); only settle sleeps advance it."""
     import desktop_control.server as server
 
     monkeypatch.setattr(time, "sleep", lambda s: None)
     clock = FakeClock()
     monkeypatch.setattr(server, "_settle_clock", clock.now)
     monkeypatch.setattr(server, "_settle_sleep", clock.sleep)
+    monkeypatch.setattr(server, "_wait_clock", clock.now)  # sleeps are skipped: real time must not count either
     b = FakeBackend()
     b.clock = clock
     server.set_backend(b)
