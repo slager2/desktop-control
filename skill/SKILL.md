@@ -37,6 +37,7 @@ with a human, so be precise and brief, and stop when they take over.
    probably missed: look again instead of repeating it blindly. "changed area (x0,y0)-(x1,y1)" tells
    where to look, "still changing" means loading or animation, and "screen change not checked" means
    you must look yourself.
+   `new window: "Save changes?" (active)` means the next key or text goes there: deal with it first.
 4. **Chain** steps you are sure of with `batch([...])`. Element numbers inside a batch refer to
    the list you had *before* the batch, and the batch stops at the first error.
 

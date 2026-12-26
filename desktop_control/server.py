@@ -11,6 +11,7 @@ import asyncio
 import atexit
 import concurrent.futures
 import contextlib
+import copy
 import dataclasses
 import functools
 import importlib.util
@@ -35,6 +36,7 @@ from . import html_text as H
 from . import keys as K
 from . import ocr as OCR
 from . import settle as S
+from .a11y import sanitize
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
 
@@ -82,9 +84,10 @@ _backend: Backend | None = None
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
 _FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "last_pos": None,
           "kind": None, "before": None, "noise": None, "frame": None, "shot": None,
+          "wins": None, "titles": {}, "late": "", "wins_slow": 0,
           "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None,
           "released": False}
-_state: dict = dict(_FRESH)
+_state: dict = copy.deepcopy(_FRESH)
 
 
 class Cancelled(BackendError):
@@ -177,7 +180,7 @@ def set_backend(b: Backend | None) -> None:
     if b is not None:
         b.paste_settle = paste_settle
     _state.clear()
-    _state.update(_FRESH)
+    _state.update(copy.deepcopy(_FRESH))
 
 
 # ---------------- coordinates (pure) ----------------
@@ -396,6 +399,7 @@ def note_call() -> None:
     prev = _state["t_call"]
     if prev is None or now - prev > WATCH_SECONDS:
         _state["t_act"] = now
+        _state["wins"], _state["late"], _state["wins_slow"] = None, "", 0  # what the human opened meanwhile is no news
     _state["t_call"] = now
 
 
@@ -461,6 +465,72 @@ def settle_profile(kind: str) -> S.Profile:
     return p
 
 
+SLOW_WINDOW_LIST = 0.05  # s: slower than this twice in a row and only the active window is asked for
+MAX_WINDOW_NEWS = 5  # windows named in one reply
+_windows_clock = time.perf_counter
+
+
+def window_news() -> str:
+    """What changed among the windows since the last look ("" if nothing or unknown), and remember the
+    present state. Never raises: this is a courtesy of the action, not a part of it."""
+    try:
+        t0 = _windows_clock()
+        now = backend().window_ids(active_only=_state["wins_slow"] >= 2)
+        if _state["wins_slow"] < 2:
+            _state["wins_slow"] = _state["wins_slow"] + 1 if _windows_clock() - t0 > SLOW_WINDOW_LIST else 0
+        if now is None:
+            return ""
+        old, titles = _state["wins"], _state["titles"]
+        if now["ids"] is None:
+            now["ids"] = old["ids"] if old else None
+        titles.update({i: t for i, t in (now["ids"] or {}).items() if t is not None})
+        _state["wins"] = now
+        if old is None:
+            return ""
+
+        def title(i: str) -> str | None:
+            if i not in titles:
+                titles[i] = backend().window_title(i)
+            return titles[i]
+
+        def quoted(i: str) -> str:
+            return f'"{sanitize(titles.get(i) or "", 80)}"'
+        a, b = old["ids"] or {}, now["ids"] or {}
+        opened = [i for i in b if i not in a and title(i) is not None] if a else []
+        # a title of None: a panel or a popup of the desktop itself, never announced
+        closed = [i for i in a if i not in b and titles.get(i, "") is not None] if b else []
+        active = now["active"]
+        news = [f"new window: {quoted(i)}" + (" (active)" if i == active else "") for i in opened]
+        news += [f"window closed: {quoted(i) if i in titles else 'title not known'}" for i in closed]
+        extra = len(news) - MAX_WINDOW_NEWS
+        if extra > 0:
+            news[MAX_WINDOW_NEWS:] = [f"and {extra} more"]
+        if active and active != old["active"] and active not in opened and title(active):
+            news.append(f"active window is now {quoted(active)}")
+        return "; ".join(news)
+    except Exception:
+        return ""
+
+
+def late_window_news() -> None:
+    """At the start of a call: a window that came up after the previous action had already answered.
+    Kept until a reply carries it."""
+    news = window_news()
+    if news:
+        _state["late"] += f"; since the previous action: {news}"
+
+
+def take_late_news() -> str:
+    news, _state["late"] = _state["late"], ""
+    return news
+
+
+def expect_active(w: dict) -> None:
+    """We brought window w forward ourselves: that is no news."""
+    if _state["wins"]:
+        _state["wins"]["active"] = w["id"]
+
+
 def before(kind: str = "click", window: str = "") -> None:
     """Start of an action: check for a human takeover, bring the keyboard target `window` forward
     (before the frames: a window switch must not pass for the effect of the typing) and take the before-frame(s) the settle
@@ -468,6 +538,8 @@ def before(kind: str = "click", window: str = "") -> None:
     between them (video, spinner, clock) are ignored afterwards. A batch click takes none (it
     only waits for quiet afterwards)."""
     guard()
+    if not _state["batch"] or _state["wins"] is None:  # a batch looks once at its start, then after each step
+        late_window_news()
     input_target(window)
     _state["kind"], _state["before"], _state["noise"] = kind, None, None
     if settle_profile(kind).skip_first or not cheap_frames():
@@ -551,6 +623,9 @@ def after(look: bool, msg: str, marks: bool = False):
         look = False
     else:
         msg += change_note(r)
+    msg += take_late_news()
+    news = window_news()
+    msg += f"; {news}" if news else ""
     _state["before"] = _state["noise"] = None
     if not _state["guard_noted"]:
         _state["guard_noted"] = True
@@ -796,6 +871,9 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         at = f"; the cursor is now at {cursor_position()}" if getattr(backend(), "cursor_is_real", True) else ""
         return ("the screen has not changed since the previous screenshot: no picture sent, its coordinates"
                 + (" and numbers" if items else "") + " are still valid" + at)
+    if _state["wins"] is not None:
+        late_window_news()
+    info += take_late_news().replace("; ", "\n", 1)
     try:
         active = active or find_window("")  # marks already looked it up: no second window list
         info += f"\nactive window: \"{active['title']}\""
@@ -1202,6 +1280,7 @@ def focus_window(window: str, look: bool = False, marks: bool = False):
     be = backend()
     be.focus(w)
     if wait_active(w):
+        expect_active(w)
         msg = f'activated "{w["title"]}"'
     elif not getattr(be, "active_is_known", True):
         msg = f'focus sent to window "{w["title"]}", but activation cannot be verified on this system: check a screenshot'
@@ -1247,6 +1326,7 @@ def launch(app: str, accessibility: bool = True) -> str:
     Slack, Discord...) with web-content accessibility on, so ui_find sees their pages.
     An already running instance usually ignores the flag: restart that app for it."""
     guard()
+    late_window_news()  # what the new window is compared with: the next action reports it
     _state["tree"] = None  # a new window may come up over the old one: old numbers point at nothing
     msg = backend().launch(app, accessibility)
     return msg + "; wait 2-3 s and take a screenshot"
@@ -1404,7 +1484,10 @@ def ensure_active(w: dict) -> bool:
         if getattr(backend(), "active_is_known", True) and is_active(w):
             return True
         backend().focus(w)
-        return wait_active(w)
+        if not wait_active(w):
+            return False
+        expect_active(w)
+        return True
     except Exception:
         return False
 
@@ -1515,6 +1598,7 @@ def batch(actions: list[dict], look: bool = True):
     end when look=True."""
     check_batch(actions)
     log = []
+    late_window_news()
     _state["batch"], _state["batch_tree"] = True, _state["tree"]
     try:
         for n, a in enumerate(actions, 1):
@@ -1539,12 +1623,14 @@ def batch(actions: list[dict], look: bool = True):
     finally:
         # every action step already cleared _state["tree"], so the numbers expire here
         _state["batch"], _state["batch_tree"] = False, None
-    text = "\n".join(log)
+    def finish() -> str:
+        news = (take_late_news() + "; " + window_news()).strip("; ")  # opened during a wait at the end
+        return "\n".join([*log, news] if news else log)
     if look:  # one picture once the screen is quiet (the last step waited at most 250 ms)
         _state["before"] = _state["noise"] = None
         r = settle(BATCH_LOOK)
-        return [text, render(img=r.frame if r is not None else None)]
-    return text
+        return [finish(), render(img=r.frame if r is not None else None)]
+    return finish()
 
 
 WAIT_FOR_POLL = 0.3  # how often wait_for looks again

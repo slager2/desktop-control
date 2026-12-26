@@ -1128,6 +1128,30 @@ class WaylandBackend(Backend):
                 return ws
         return self._atspi_windows()
 
+    def window_ids(self, active_only: bool = False) -> dict | None:
+        """KDE: two kdotool calls (one for the active window alone) instead of several per window.
+        GNOME: one call to the extension; the AT-SPI list is too slow to read around every action."""
+        if self.compositor in ("sway", "hyprland"):
+            return super().window_ids(active_only)
+        if self.compositor == "kde" and self._has("kdotool"):
+            active = self._run("kdotool", "getactivewindow", timeout=5, check=False).decode().strip()
+            if active_only:
+                return {"active": active, "ids": None}
+            ids = self._run("kdotool", "search", "--limit", "200", ".*", timeout=5).decode().split()
+            return {"active": active, "ids": dict.fromkeys(ids)} if ids else None
+        raw = self._gnome_ext("List") if self.compositor == "gnome" and not active_only else None
+        rows = [w for w in json.loads(raw or "[]") if w.get("window_type", 0) in (0, "0", "NORMAL", None)]
+        return {"active": next((str(w["id"]) for w in rows if w.get("focus")), ""),
+                "ids": {str(w["id"]): w.get("title") for w in rows}} if rows else None
+
+    def window_title(self, wid: str) -> str | None:
+        if self.compositor != "kde":
+            return super().window_title(wid)
+        title = self._run("kdotool", "getwindowname", wid, timeout=5).decode().strip()
+        if not title and "plasmashell" in self._run("kdotool", "getwindowclassname", wid, timeout=5).decode().lower():
+            return None  # panels, desktop, OSDs
+        return title
+
     @property
     def active_is_known(self) -> bool:
         """Does windows() mark the active window reliably? sway/Hyprland IPC and kdotool

@@ -107,6 +107,20 @@ class Backend(ABC):
     def windows(self) -> list[dict]:
         """Normal application windows only (no docks/desktop), front-to-back order not required."""
 
+    def window_ids(self, active_only: bool = False) -> dict | None:
+        """The cheap question asked around every action: {"active": id, "" if none or unknown; "ids":
+        {id: title, None if it costs extra: see window_title}}. active_only=True: only the active window
+        ("ids": None). None when this backend has no cheap answer. The default suits a cheap windows()."""
+        if active_only:
+            return None
+        rows = self.windows()
+        active = next((w["id"] for w in rows if w["active"]), "") if self.active_is_known else ""
+        return {"active": active, "ids": {w["id"]: w["title"] for w in rows}} if rows else None
+
+    def window_title(self, wid: str) -> str | None:
+        """The title of one window from window_ids(); None if it is gone or not an application window."""
+        return next((w["title"] for w in self.windows() if w["id"] == wid), None)
+
     def covering(self, window: dict) -> list[str] | None:
         """Titles of the windows that lie over any part of `window`; None when the window order is
         not known. Raises BackendError if the window is not on the screen at all (another desktop)."""
