@@ -542,8 +542,10 @@ class Acceptance:
         x, y, w, h = self.geometry
         origins = []
         for dx, dy in ((0, 0), (90, 60)):
-            m = self.win.mark()
-            try:
+            try:  # step aside first: a pointer that is already there gives no motion event
+                self.be.move(round(x + w / 2) + dx - 25, round(y + h / 2) + dy - 15)
+                time.sleep(0.05)
+                m = self.win.mark()
                 self.be.move(round(x + w / 2) + dx, round(y + h / 2) + dy)
             except BackendError as e:
                 raise Abort(f"the very first move failed: {str(e)[:200]}")

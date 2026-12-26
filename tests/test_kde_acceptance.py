@@ -217,7 +217,9 @@ class Sim:
         self.mods = mods if down else []
 
     def move(self, x, y):
-        self.pos = (x, y)
+        still, self.pos = self.pos == (x, y), (x, y)
+        if still:
+            return  # like a real compositor: no motion, no event
         self.emit("motion")
         if "left" in self.held:
             self.value = max(0, min(100, (x - self.LEFT - 20) / 5))
@@ -306,6 +308,12 @@ def test_backend_error_is_a_failure_and_the_run_goes_on(sim, monkeypatch):
     monkeypatch.setattr(sim, "scroll", refuse)
     rows, stopped = run(sim)
     assert not stopped and failed(rows) == SCROLLS and "no wheel" in rows["scroll-up"].got
+
+
+def test_pointer_already_at_the_calibration_point(sim):
+    sim.pos = (sim.LEFT + 320, sim.TOP + 240)  # the middle of the window
+    rows, stopped = run(sim, groups=("clicks",))
+    assert not stopped and rows["click-left"].status == "PASS"
 
 
 def test_human_step(sim, monkeypatch):
