@@ -12,6 +12,8 @@ import desktop_control.server as server
 from desktop_control.backends import wayland as wl
 from desktop_control.backends import x11
 from desktop_control.backends.base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, BackendError
+from desktop_control.clip_owner import ClipOwnerError
+from desktop_control.wl_clip_owner import UNSUPPORTED
 
 PASSWORD = b"hunter2"
 
@@ -105,7 +107,12 @@ def wl_backend(monkeypatch, clip):
     monkeypatch.setattr(b, "_run", clip.run)
     monkeypatch.setattr(subprocess, "run", clip.copy)
     monkeypatch.setattr(wl.time, "sleep", lambda s: None)
+    monkeypatch.setattr(wl, "WlClipOwner", no_data_control)  # never the real clipboard of the machine running this
     return b
+
+
+def no_data_control(offers):
+    raise ClipOwnerError(UNSUPPORTED)
 
 
 def test_wayland_marked_secret_is_cleared_not_restored(monkeypatch):

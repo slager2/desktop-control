@@ -31,9 +31,9 @@ class ClipOwnerError(RuntimeError):
 class ClipOwner:
     """Owns the clipboard from the constructor's return until release() or until someone copies."""
 
-    def __init__(self, offers: dict[str, str], python: str, timeout: float = START_TIMEOUT):
+    def __init__(self, offers: dict[str, str], python: str, timeout: float = START_TIMEOUT, script: str = ""):
         try:
-            self.proc = subprocess.Popen([python, "-I", os.path.abspath(__file__)], stdin=subprocess.PIPE,
+            self.proc = subprocess.Popen([python, "-I", os.path.abspath(script or __file__)], stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
                                          start_new_session=True, env={**os.environ, "GDK_BACKEND": "x11"})
         except OSError as e:

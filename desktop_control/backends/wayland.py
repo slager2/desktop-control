@@ -66,7 +66,9 @@ from .. import desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
+from ..clip_owner import ClipOwnerError
 from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
+from ..wl_clip_owner import UNSUPPORTED, WlClipOwner
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
@@ -1003,8 +1005,8 @@ class WaylandBackend(Backend):
                 self._clip_restore(data, saved, sel)
 
     def paste_html(self, html: str, text: str, confirm=None) -> str:
-        """wl-copy offers the HTML only: a helper that offers plain text too would need keyboard
-        focus to own the clipboard on compositors without data-control."""
+        """Through the data-control helper the clipboard offers HTML and plain text at once. Without it
+        wl-copy offers the HTML only, and the returned note warns about that."""
         if not (self._has("wl-copy") and self._has("wl-paste")):
             raise BackendError(f"nothing pasted: HTML needs wl-clipboard ({INSTALL['wl-clipboard']})")
         app = self._active_app()
@@ -1012,7 +1014,25 @@ class WaylandBackend(Backend):
             raise BackendError("could not tell which window is active: nothing pasted")
         if self._paste_combo_for(app):
             raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
-        data, saved = html.encode(), self._clip_get([])
+        saved = self._clip_get([])
+        try:
+            owner = WlClipOwner({"text/html": html, "text/plain;charset=utf-8": text, "UTF8_STRING": text,
+                                 SECRET_HINT: "secret"})
+        except ClipOwnerError as e:
+            return self._paste_html_wl_copy(html.encode(), saved, "" if str(e) == UNSUPPORTED else f" ({e})", confirm)
+        try:
+            if confirm:
+                confirm()
+            if not owner.owns():
+                raise BackendError("something else took the clipboard over: nothing pasted")
+            self.keys(["ctrl+v"])
+            self.wait_after_paste(0.6)
+        finally:
+            self._clip_restore(b"", saved, [], ours=owner.owns)
+            owner.release()
+        return ""
+
+    def _paste_html_wl_copy(self, data: bytes, saved: tuple[str, bytes] | None, why: str, confirm) -> str:
         try:
             self._clip_set(data, self._sensitive(), "text/html")
             time.sleep(0.05)
@@ -1023,20 +1043,21 @@ class WaylandBackend(Backend):
         finally:
             self._clip_restore(data, saved, [], "text/html")
         return ("Wayland: the clipboard offered the HTML without a plain-text form, a plain-text field may get "
-                "nothing or the markup")
+                "nothing or the markup" + why)
 
     def is_terminal(self, window: dict) -> bool:
         return self._paste_combo_for(str(window.get("app", "")).casefold()) is not None
 
-    def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str], mime: str = "") -> None:
-        """Put the saved clipboard back if it still holds our text (else someone copied since). A
+    def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str], mime: str = "", ours=None) -> None:
+        """Put the saved clipboard back if it still holds our text (else someone copied since): ours()
+        says so, or without it the content is compared with data. A
         secret was never read: the clipboard is cleared instead and clip_note says so. Never raises."""
         secret = saved is not None and saved[0] == SECRET_HINT
         if secret:
             saved, self.clip_note = None, SECRET_GONE
         try:
             kind = ["--type", mime] if mime else []
-            if self._run("wl-paste", "--no-newline", *kind, *sel, timeout=2, check=False) == data:
+            if ours() if ours else self._run("wl-paste", "--no-newline", *kind, *sel, timeout=2, check=False) == data:
                 if saved:
                     self._clip_set(saved[1], sel, saved[0])
                 else:
