@@ -42,7 +42,7 @@ BUDGET = 4000   # nodes visited; big web pages are slow over D-Bus
 SEARCH_BUDGET = 20000  # a search must see the whole tree (Telegram Desktop has thousands of nodes)
 TEXT_LIMIT = 6000      # characters read_text returns
 # Per-window context, set in handle(): GTK 4 hides nothing about hidden-text entries (see secret_role).
-CTX = {"gtk4": False, "rel": False, "origin": (0, 0)}
+CTX = {"gtk4": False, "label_origin": False, "rel": False, "origin": (0, 0)}
 # The ATSPI_* settings of the request being handled: os.environ in one-shot mode, the request's
 # "env" in serve mode (never the worker's own environment).
 REQ_ENV = {"env": os.environ}
@@ -103,7 +103,7 @@ def _geom_score(w):
 
 
 def _gtk4_child_origin_fix(node, x, y, w, h):
-    """GTK 4.14 reports a button with its own size but at its (centered) label's origin: when the
+    """GTK 4 before 4.14.6 reports a button with its own size but at its (centered) label's origin: when the
     first child starts exactly there and is smaller both ways, move back by half the difference."""
     try:
         if node.childCount < 1:
@@ -121,7 +121,7 @@ def extents(node):
     (X window minus the CSD shadow, from the backend) for window-relative toolkits (GTK 4)."""
     if CTX["rel"]:
         x, y, w, h = _ext(node, pyatspi.WINDOW_COORDS)
-        if CTX["gtk4"]:
+        if CTX["label_origin"]:
             x, y = _gtk4_child_origin_fix(node, x, y, w, h)
         ox, oy = CTX["origin"]
         return x + ox, y + oy, w, h
@@ -166,6 +166,16 @@ def toolkit_is_gtk4(w):
     except Exception:
         return False
     return name.lower() == "gtk" and (ver.startswith("4.") or (name == "GTK" and not ver))
+
+
+def _label_origin_bug(w):
+    """True for GTK 4 before 4.14.6 (or of unknown version): see _gtk4_child_origin_fix."""
+    try:
+        app = w.getApplication() if hasattr(w, "getApplication") else w.get_application()
+        ver = tuple(int(n) for n in re.findall(r"\d+", app.get_toolkit_version() or "")[:3])
+    except Exception:
+        return True
+    return not ver or ver < (4, 14, 6)
 
 
 def _single_line_field(role, st):
@@ -436,6 +446,7 @@ def _handle(argv, stdin, env, find):
     if found is None:
         return {"error": "window not found in AT-SPI"}
     w, CTX["gtk4"], rel = found
+    CTX["label_origin"] = CTX["gtk4"] and _label_origin_bug(w)
     window_only = env.get("ATSPI_COORDS") == "window"
     if window_only:  # Wayland: no global coordinates; the caller maps window coordinates itself
         CTX["rel"], CTX["origin"] = True, (0, 0)

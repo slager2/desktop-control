@@ -133,3 +133,14 @@ def test_gtk4_button_origin_reported_at_its_label_is_corrected(atspi, monkeypatc
     row = N("", "label", (0, 0, 53, 34), (0, 40, 53, 34), toolkit=("GTK", "4.14.5"))
     win = N("w", "frame", (0, 0, 420, 260), (0, 0, 420, 260), [row, btn], toolkit=("GTK", "4.14.5"))
     assert tree(atspi, monkeypatch, capsys, win, "0,37,420,260", "0,37,420,260")["Удалить"] == (59, 40 + 37, 88, 34)
+
+
+@pytest.mark.parametrize("ver,x", [("4.14.5", 59), ("4.14.6", 76), ("4.22.4", 76), ("", 59)])
+def test_gtk4_button_origin_is_corrected_only_before_4_14_6(atspi, monkeypatch, capsys, ver, x):
+    # 4.14.6 reports the button itself right, and still puts its label at the same point
+    kit = ("GTK", ver)
+    label = N("Удалить", "label", (0, 0, 54, 24), (76, 45, 54, 24), toolkit=kit)
+    btn = N("Удалить", "push button", (0, 0, 88, 34), (76, 45, 88, 34), [label], toolkit=kit)
+    win = N("w", "frame", (0, 0, 420, 260), (0, 0, 420, 260), [btn], toolkit=kit)
+    got = tree(atspi, monkeypatch, capsys, win, "0,37,420,260", "0,37,420,260")["Удалить"]
+    assert got == (x, (40 if x == 59 else 45) + 37, 88, 34)
