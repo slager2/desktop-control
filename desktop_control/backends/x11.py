@@ -667,6 +667,37 @@ class X11Backend(Backend):
                         "hidden": "_NET_WM_STATE_HIDDEN" in xl.prop_atoms(w, "_NET_WM_STATE"), "desk": int(desk)})
         return res
 
+    def covering(self, window: dict) -> list[str] | None:
+        """From _NET_CLIENT_LIST_STACKING (bottom to top). Menus and tooltips are not in that list."""
+        xl = self._x()
+        if not xl:
+            return None
+        me = int(window["id"], 16)
+        stack = xl.prop_ints(xl.root, "_NET_CLIENT_LIST_STACKING") or []
+        if me not in stack:
+            return None
+        current = (xl.prop_ints(xl.root, "_NET_CURRENT_DESKTOP") or [None])[0]
+
+        def elsewhere(w: int) -> bool:
+            desk = (xl.prop_ints(w, "_NET_WM_DESKTOP") or [None])[0]
+            return None not in (desk, current) and desk not in (current, 0xFFFFFFFF)
+
+        def box(w: int, geo) -> tuple[int, int, int, int]:
+            left, right, top, bottom = (*(xl.prop_ints(w, "_GTK_FRAME_EXTENTS") or ()), 0, 0, 0, 0)[:4]
+            return geo[0] + left, geo[1] + top, geo[0] + geo[2] - right, geo[1] + geo[3] - bottom
+        if elsewhere(me):
+            raise BackendError(f'window "{window["title"]}" is on another desktop: it is not on the screen')
+        a = box(me, (window["x"], window["y"], window["w"], window["h"]))
+        over = []
+        for w in stack[stack.index(me) + 1:]:
+            geo = xl.geometry(w)
+            if geo is None or elsewhere(w) or "_NET_WM_STATE_HIDDEN" in xl.prop_atoms(w, "_NET_WM_STATE"):
+                continue
+            b = box(w, geo)
+            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                over.append(sanitize(xl.prop_text(w, "_NET_WM_NAME") or ""))
+        return over
+
     def _windows_subprocess(self) -> list[dict]:
         try:
             active = int(run("xdotool", "getactivewindow", check=False).strip() or 0)

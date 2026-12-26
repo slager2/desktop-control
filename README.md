@@ -31,17 +31,17 @@ are welcome.
 
 | Tool | What it does |
 |---|---|
-| `screenshot(grid, marks, monitor, x0, y0, x1, y1)` | Screenshot, 1366 px wide by default, with the cursor marked; if the backend can't read the real pointer, no crosshair is drawn and the reply says so. `marks=True` numbers the buttons and fields of the active window, from the accessibility tree or, if the app has none, from OCR (green marks, 120 at most). `grid=True` adds an aiming grid. `x0..y1` return only that crop to save tokens; coordinates stay those of the full screenshot |
+| `screenshot(grid, marks, monitor, x0, y0, x1, y1, window, skip_if_unchanged)` | Screenshot, 1366 px wide by default, with the cursor marked; if the backend can't read the real pointer, no crosshair is drawn and the reply says so. `marks=True` numbers the buttons and fields of the active window, from the accessibility tree or, if the app has none, from OCR (green marks, 120 at most). `grid=True` adds an aiming grid. `x0..y1` return only that crop to save tokens; coordinates stay those of the full screenshot. `window=` crops to one window without bringing it forward and says when it is covered (on X11; elsewhere that the order is unknown). `skip_if_unchanged=True` returns one line of text if the picture would be exactly the previous one |
 | `find_text(query, region)` | OCR: finds text anywhere (browser pages, Electron, games, images) so `ui_click` can press it. Reads Russian and Latin, ignores Latin/Cyrillic lookalike letters, and joins phrases split into adjacent boxes |
 | `zoom` | Shows a region at full resolution |
-| `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. Points outside the latest screenshot are an error |
+| `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. Points outside the latest screenshot are an error. Every action also names the windows it opened, closed or made active (not where only AT-SPI lists windows; on KDE not checked live) |
 | `type_text(text, enter, window)` | Types any text, including Cyrillic and emoji. `\n` is a line break without submitting (Shift+Enter in chats). In terminals, multi-line text is refused because a pasted newline would run it. `window=` brings that window forward first and types nothing if it can't. `html=` pastes a table or formatted text at the caret (Linux) |
 | `key(combo, repeat, window)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text` |
 | `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus. `ui_set_text(n, "", html="<table>...")` replaces a rich-text field's content, tables included (Linux), and reads it back |
 | `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
-| `wait_for(text, role, window, timeout, region)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click` |
+| `wait_for(text, role, window, timeout, region, gone)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click`. `gone=True` waits until it disappears (two looks in a row without it; a failed read does not count) |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; the batch stops at the first error and can be cancelled from the client |
-| `doctor` | Checks what works on this machine |
+| `doctor` | Checks what works on this machine. The first line is the version, the commit and the number of tools |
 
 Every action can return a screenshot right away (`look=True`); clicks, typing, keys, scrolling and
 window switches can also number its elements for the next `ui_click` (`marks=True`). If the screen
@@ -118,6 +118,10 @@ The installer does the following:
 2. registers the MCP server `desktop` in Claude Code (user scope);
 3. links the skill into `~/.claude/skills/desktop-control`;
 4. runs `doctor`.
+
+After an update (`git pull` and the installer again) reconnect the server (`/mcp` in Claude Code) or open
+a new chat: until then the old process keeps running and the client may keep the old tool descriptions.
+`doctor` shows which commit is running.
 
 On Linux it prints the apt/dnf/pacman packages if any are missing. On macOS it reminds you to
 grant Screen Recording and Accessibility.

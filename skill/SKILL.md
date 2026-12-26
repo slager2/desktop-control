@@ -16,6 +16,8 @@ with a human, so be precise and brief, and stop when they take over.
    - `grid=True` adds a 100 px grid for aiming by pixels. `zoom(x0, y0, x1, y1)` reads small text.
    - `screenshot(x0=.., y0=.., x1=.., y1=..)` returns only that part of the screen (cheaper in
      tokens when you only need to check one area). Coordinates stay those of the full screenshot.
+   - `screenshot(window="active")` returns only one window, `skip_if_unchanged=True` no picture at all
+     when nothing changed since the previous screenshot (only while you still have that one).
 2. **Act** with the most robust tool that fits:
    | Goal | Tool |
    |---|---|
@@ -28,12 +30,14 @@ with a human, so be precise and brief, and stop when they take over.
    | Shortcuts | `key("ctrl+l", window="Firefox")`, `key("Down Down Return")`, `key("ctrl++")` |
    | Switch or start apps | `list_windows`, `focus_window`, `launch` |
    | Wait for something to load or appear | `wait_for("Готово", timeout=10)` → `ui_click(n)` (instead of `wait` + `screenshot`) |
+   | Wait for a spinner or "Saving..." to disappear | `wait_for("Saving", gone=True, timeout=20)` |
    | Read a window without a screenshot | `read_text(window)`, and `read_text(window, offset=N)` for the rest |
 3. **Verify.** `look=True` returns a screenshot after the action; add `marks=True` to get it numbered
    for the next `ui_click` in the same call. If a reply says "screen did not change", the action
    probably missed: look again instead of repeating it blindly. "changed area (x0,y0)-(x1,y1)" tells
    where to look, "still changing" means loading or animation, and "screen change not checked" means
    you must look yourself.
+   `new window: "Save changes?" (active)` means the next key or text goes there: deal with it first.
 4. **Chain** steps you are sure of with `batch([...])`. Element numbers inside a batch refer to
    the list you had *before* the batch, and the batch stops at the first error.
 
