@@ -83,6 +83,27 @@ class Page:
         time.sleep(0.4)
 
 
+SEEN = """
+import pyatspi
+for a in pyatspi.Registry.getDesktop(0):
+    if a is not None:
+        print(a.name, a.get_process_id(), a.get_toolkit_name(), [w.name for w in a if w is not None], sep="|")
+"""
+
+
+def diagnosis(p) -> str:
+    """What the accessibility bus shows when Chrome's window is not there."""
+    def out(*cmd):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            return " / ".join((r.stdout.strip() or r.stderr.strip()[-300:]).splitlines())
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return str(e)
+    status = out("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method",
+                 "org.freedesktop.DBus.Properties.GetAll", "org.a11y.Status")
+    return f"{out(CHROME, '--version')}, pid {p.pid}, status {status}, apps: {out('/usr/bin/python3', '-c', SEEN)}"
+
+
 @pytest.fixture(scope="module")
 def chrome(tmp_path_factory):
     if subprocess.run(["/usr/bin/python3", "-c", "import gi, pyatspi; gi.require_version('Gtk', '3.0')"],
@@ -107,7 +128,7 @@ def chrome(tmp_path_factory):
                 why = str(e)
             if time.monotonic() > end:
                 pytest.skip(f"Chrome did not show the page in 25 s: exit code {p.poll()}, page script "
-                            f"{'ran' if page.last else 'did not run'}, {why}")
+                            f"{'ran' if page.last else 'did not run'}, {why}; {diagnosis(p)}")
             time.sleep(0.3)
         yield page
     finally:
