@@ -880,7 +880,9 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click.
     html: paste this HTML (a table, formatted text) into the focused rich editor as one action; `text`
     is then its plain-text form (empty = made from the HTML). The reply says what was verified; Enter
-    is pressed only if the text was. To replace a field's content use ui_set_text(html=...). Linux only."""
+    is pressed only if the text was. To replace a field's content use ui_set_text(html=...). Linux only,
+    up to 1 MB."""
+    check_html(html)
     before("type_text", window)
     if html:
         note, ok = paste_html_here(html, text)
@@ -930,6 +932,16 @@ def refuse_field(f: dict) -> None:
     states = f.get("states") or []
     if "editable" not in states or "disabled" in states:
         raise BackendError("the field is not editable or is disabled: nothing pasted")
+
+
+MAX_HTML = 1024 * 1024  # bytes of UTF-8
+
+
+def check_html(html: str) -> None:
+    """Refuse too much HTML before a window is brought forward or the clipboard is read."""
+    size = len(html.encode("utf-8", "replace"))
+    if size > MAX_HTML:
+        raise BackendError(f"html is {size / MAX_HTML:.2f} MB, the limit is 1 MB: nothing pasted, split it into parts")
 
 
 HTML_READBACK = 1.0  # s: how long a pasted field may take to show its content
@@ -1280,7 +1292,8 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False, 
     the field confirmed it has keyboard focus; otherwise the reply says Enter was NOT pressed.
     html: replace the content of a rich-text field with this HTML (the way to fill in tables); `text` is
     then its plain-text form (empty = made from the HTML). This one focuses the field and pastes through
-    the clipboard, which is restored; the reply says what was verified and what was not. Linux only."""
+    the clipboard, which is restored; the reply says what was verified and what was not. Linux only, up to 1 MB."""
+    check_html(html)
     before()
     it, w = tree_item(index)
     if it.get("ocr"):

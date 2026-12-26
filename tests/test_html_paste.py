@@ -272,3 +272,32 @@ def test_wayland_refuses_terminal_and_unknown_window(monkeypatch, app, why):
     with pytest.raises(BackendError, match=why):
         b.paste_html(T, "x")
     assert clip.copies == []
+
+
+# ---------------- size limit, scripts and styles ----------------
+
+@pytest.mark.parametrize("call", [lambda h: server.type_text("", html=h, window="Editor"),
+                                  lambda h: server.ui_set_text(1, "", html=h)])
+def test_html_over_1_mb_is_refused_before_anything_is_touched(hb, call):
+    server.ui_find("Редактор")
+    hb.calls.clear()
+    big = "<p>" + "я" * (server.MAX_HTML // 2) + "</p>"  # fewer characters than the limit, more UTF-8 bytes
+    assert len(big) < server.MAX_HTML
+    with pytest.raises(BackendError, match="1 MB.*nothing pasted"):
+        call(big)
+    assert hb.calls == []
+
+
+def test_html_of_exactly_1_mb_is_pasted(hb):
+    hb.states = ["editable", "focused"]
+    big = "<p>" + "x" * (server.MAX_HTML - 7) + "</p>"
+    server.type_text("", html=big)
+    assert [c[1] for c in hb.calls if c[0] == "paste_html"] == [big]
+
+
+def test_scripts_and_styles_do_not_reach_the_plain_text_form(hb):
+    hb.states = ["editable", "focused"]
+    html = f"<style>td{{color:red}}</style><script>if (a < b) steal('td')</script>{T}<script>x()</script>"
+    out = server.type_text("", html=html)
+    assert ("paste_html", html, "Имя\tГод") in hb.calls
+    assert "text verified, table rows and cells verified" in out

@@ -162,7 +162,7 @@ accept larger images, so there you can raise the caps for sharper screenshots, f
 - **Chromium and Electron that are already running** don't expose their pages to the
   accessibility tree. Close the app fully and start it through `launch`, or use `find_text`.
   Firefox-based browsers get `GNOME_ACCESSIBILITY=1` at launch; this hasn't been checked yet.
-- **Pasting HTML** (`html=`) works on Linux only and needs GTK 3 for the system Python on X11
+- **Pasting HTML** (`html=`, up to 1 MB) works on Linux only and needs GTK 3 for the system Python on X11
   (`sudo apt install python3-gi gir1.2-gtk-3.0`), or wl-clipboard on Wayland. A terminal or a secret
   field is refused. The reply says what was read back: the text, the table rows and cells, or
   "NOT verified". Merged cells are pasted but not checked. On Wayland, where this has not been tried
