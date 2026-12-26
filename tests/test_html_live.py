@@ -156,8 +156,10 @@ def chrome(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def fresh(chrome):
+def fresh(chrome, monkeypatch):
     server.set_backend(None)
+    # a nested X server (Xephyr) resets its idle clock now and then with no input at all: a false takeover
+    monkeypatch.setattr(server.backend(), "idle_ms", lambda: None)
     server.focus_window("dc-html-test")
     chrome.js("$('ed').innerHTML='';$('ta').value='';$('nb').value='keep';$('raw').textContent='start ';keys=0;window.steal=0;"
               "document.activeElement.blur()")
