@@ -41,7 +41,7 @@ are welcome.
 | `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
 | `wait_for(text, role, window, timeout, region, gone)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click`. `gone=True` waits until it disappears (two looks in a row without it; a failed read does not count) |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; the batch stops at the first error and can be cancelled from the client |
-| `doctor` | Checks what works on this machine |
+| `doctor` | Checks what works on this machine. The first line is the version, the commit and the number of tools |
 
 Every action can return a screenshot right away (`look=True`); clicks, typing, keys, scrolling and
 window switches can also number its elements for the next `ui_click` (`marks=True`). If the screen
@@ -118,6 +118,10 @@ The installer does the following:
 2. registers the MCP server `desktop` in Claude Code (user scope);
 3. links the skill into `~/.claude/skills/desktop-control`;
 4. runs `doctor`.
+
+After an update (`git pull` and the installer again) reconnect the server (`/mcp` in Claude Code) or open
+a new chat: until then the old process keeps running and the client may keep the old tool descriptions.
+`doctor` shows which commit is running.
 
 On Linux it prints the apt/dnf/pacman packages if any are missing. On macOS it reminds you to
 grant Screen Recording and Accessibility.

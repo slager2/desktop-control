@@ -32,6 +32,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 from PIL import ImageChops, ImageDraw, ImageFont
 
+from . import __version__
 from . import html_text as H
 from . import keys as K
 from . import ocr as OCR
@@ -611,17 +612,18 @@ def change_note(r: S.Result | None) -> str:
     return note
 
 
-def after(look: bool, msg: str, marks: bool = False):
+def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
     """Finish an action: forget stale element numbers, wait for the screen to settle (see
     settle.py, profile by the action kind given to before()), note no-op actions, optionally
     show the screen from the last settle frame (no extra screenshot). marks=True with look:
-    the picture carries fresh numbered marks and the reply their list, valid for ui_click."""
+    the picture carries fresh numbered marks and the reply their list, valid for ui_click.
+    judge=False: say nothing about changes on the screen (the action happened on another monitor)."""
     _state["tree"] = None
     r = settle(settle_profile(_state["kind"] or "click"))
     img = r.frame if r is not None else None
     if _state["batch"]:
         look = False
-    else:
+    elif judge:
         msg += change_note(r)
     msg += take_late_news()
     news = window_news()
@@ -737,7 +739,8 @@ def chromium_content_region(t: dict) -> tuple[int, int, int, int] | None:
 
 
 def format_tree(t: dict) -> str:
-    lines = [f'"{t["window"]}": found {t["total"]}, shown {len(t["items"])}']
+    more = "; narrow with query or role" if len(t["items"]) < t["total"] else ""
+    lines = [f'"{t["window"]}": found {t["total"]}, shown {len(t["items"])}{more}']
     for i, it in enumerate(t["items"], 1):
         pos = ""
         if it.get("w", 0) > 0:
@@ -943,11 +946,13 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
     modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click; with
     marks=True too it is numbered like screenshot(marks=True), ready for ui_click."""
     check_xy((x, y))
-    before()
+    if button not in BUTTONS:
+        raise BackendError(f"button: left, right or middle, not {button}")
     mods = [K.canon_key(m) for m in modifiers.replace("+", " ").split()]
     bad = [m for m in mods if m not in K.MODIFIERS]
     if bad:
         raise BackendError(f"modifiers: ctrl, alt, shift, super (not {bad})")
+    before()
     clicks = max(1, min(clicks, 3))
     backend().click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
     return after(look, f"clicked {button}×{clicks} at {x},{y}", marks)
@@ -985,9 +990,9 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
     """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches.
     look=True returns a screenshot after; marks=True numbers it for ui_click."""
     check_xy((x, y))
-    before("scroll")
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
+    before("scroll")
     amount = max(1, min(amount, 30))
     backend().scroll(*real(x, y), direction, amount)
     return after(look, f"scrolled {direction}×{amount} at {x},{y}", marks)
@@ -1290,13 +1295,13 @@ def focus_window(window: str, look: bool = False, marks: bool = False):
     mon = follow_window(w)
     if mon is not None:
         if look and marks and not _state["batch"]:  # numbered marks need a picture of that monitor
-            r = after(False, msg)
+            r = after(False, msg, judge=False)
             _state["view"], _state["next_monitor"] = pick_view(mon), None
             t, note, _ = load_marks(view())
             return [r + f", the window is on monitor {mon}: this picture and all coordinates are now of monitor {mon}"
                     + note, render(marks=t["items"] if t else None)]
         msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
-    return after(look, msg, marks)
+    return after(look, msg, marks, judge=mon is None)
 
 
 def follow_window(w: dict) -> int | None:
@@ -1827,9 +1832,38 @@ def resume() -> str:
     return "resumed"
 
 
+def read_commit(root: Path = Path(__file__).resolve().parent.parent) -> str:
+    """Short commit of the checkout at `root`, read from .git without running git; "unknown" if none."""
+    try:
+        git = root / ".git"
+        if git.is_file():  # a worktree: "gitdir: <path>"
+            git = root / git.read_text().partition("gitdir:")[2].strip()
+        head = (git / "HEAD").read_text().strip()
+        if head.startswith("ref:"):
+            ref = head[4:].strip()
+            common = git / (git / "commondir").read_text().strip() if (git / "commondir").is_file() else git
+            if (common / ref).is_file():
+                head = (common / ref).read_text().strip()
+            else:
+                packed = (common / "packed-refs").read_text().splitlines()
+                head = next(ln.split()[0] for ln in packed if ln.endswith(" " + ref))
+        return head[:7]
+    except (OSError, StopIteration, UnicodeDecodeError):
+        return "unknown"
+
+
+COMMIT = read_commit()  # of the code this process runs: the files may be updated under it
+
+
+def about() -> str:
+    now = read_commit()
+    newer = f" (the files are now at {now}: reconnect the server to run them)" if now != COMMIT else ""
+    return f"desktop-control {__version__}, commit {COMMIT}{newer}, {len(mcp._tool_manager.list_tools())} tools"
+
+
 @tool(READ)
 def doctor() -> str:
-    """Check that everything this machine needs is installed and allowed.
+    """Check that everything this machine needs is installed and allowed. The first line is the version.
     ✓ works, ? not verified (present but untested here), ✗ broken or missing."""
     rows: list[tuple[str, bool | None, str]] = []
     be = None
@@ -1856,7 +1890,7 @@ def doctor() -> str:
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("pause on takeover", False, "the backend sees neither idle time nor the real cursor"))
     rows += ocr_rows()
-    return "\n".join(f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows)
+    return "\n".join([about()] + [f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows])
 
 
 def ocr_models_dir() -> Path | None:
