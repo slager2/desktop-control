@@ -199,8 +199,8 @@ def test_kde_scroll_sign_convention(monkeypatch, direction, line):
     assert sent == ["mouseto 0.500000 0.500000"] + [line] * 3
 
 
-def test_sway_with_dotool_uses_it_for_buttons_and_wheel_but_moves_natively(monkeypatch):
-    b = make(monkeypatch, "sway")
+def test_sway_without_virtual_pointer_scrolls_and_clicks_with_dotool_but_refuses_to_drag(monkeypatch):
+    b = make(monkeypatch, "sway")  # no compositor to connect to
     b._mon_cache = (float("inf"), ROOT)
     monkeypatch.setattr(b, "_has", lambda tool: tool == "dotool")
     monkeypatch.setattr(wl.time, "sleep", lambda s: None)
@@ -208,20 +208,25 @@ def test_sway_with_dotool_uses_it_for_buttons_and_wheel_but_moves_natively(monke
     monkeypatch.setattr(b, "_run", lambda *cmd, **k: runs.append(cmd) or b"")
     sent = record(monkeypatch, b)
     b.scroll(100, 100, "down", 2)
-    b.button("left", True)
     b.click(5, 5, modifiers=["ctrl"])
+    with pytest.raises(BackendError, match="drag.*nothing was pressed"):
+        b.button("left", True)
     assert all(c[:4] == ("swaymsg", "seat", "-", "cursor") and c[4] == "set" for c in runs)
-    assert sent == ["wheel -1", "wheel -1", "buttondown left", "keydown k:29", "click left", "keyup k:29"]
+    assert sent == ["wheel -1", "wheel -1", "keydown k:29", "click left", "keyup k:29"]
 
 
-def test_sway_without_dotool_keeps_seat_cursor_buttons(monkeypatch):
+def test_sway_without_virtual_pointer_and_dotool_clicks_but_refuses_drag_and_scroll(monkeypatch):
     b = make(monkeypatch, "sway")
     b._mon_cache = (float("inf"), ROOT)
     monkeypatch.setattr(wl.time, "sleep", lambda s: None)
     runs = []
     monkeypatch.setattr(b, "_run", lambda *cmd, **k: runs.append(cmd) or b"")
-    b.scroll(100, 100, "up", 1)
-    assert ("swaymsg", "seat", "-", "cursor", "press", "button4") in runs
+    for refused in (lambda: b.scroll(100, 100, "up", 1), lambda: b.button("left", True)):
+        with pytest.raises(BackendError, match="not possible here"):
+            refused()
+    assert runs == []
+    b.click(100, 100)
+    assert [c[4:] for c in runs] == [("set", "100", "100"), ("press", "button1"), ("release", "button1")]
 
 
 def test_hyprland_with_dotool_clicks_through_it(monkeypatch):

@@ -4,7 +4,8 @@ Wayland has no universal API for screenshots, input or window lists, so every su
 a tool per compositor (detected from the environment) and doctor() reports each choice:
 
   screenshots  grim (wlroots) > spectacle (KDE) > org.gnome.Shell.Screenshot > XDG portal > gnome-screenshot
-  mouse        hyprctl movecursor / swaymsg seat cursor (exact) > dotool (uinput, absolute device) >
+  mouse        hyprctl movecursor > zwlr_virtual_pointer_v1 (sway and other wlroots compositors that list
+               it, see wl_pointer.py) > dotool (uinput, absolute device) >
                ydotool (uinput, needs ydotoold; NOT on KDE, see below)
   keys, text   wtype (wlroots virtual keyboard, layout-aware; ASCII text) > ydotool + wl-copy paste
                (non-ASCII text is pasted through wl-copy even with wtype: wtype mangles it in Chromium)
@@ -41,6 +42,8 @@ Known limits:
   On sway the helper is asked for WINDOW_COORDS (env ATSPI_COORDS=window; it answers "coords":
   "window" when it honours that) and boxes are offset by the client surface origin (node rect +
   window_rect), not the container rect: that was a title bar off and hit the neighbouring element.
+- sway without zwlr_virtual_pointer_v1: `swaymsg seat cursor` moves and clicks, but windows see no motion
+  while a button is held and no wheel events: drag is refused, and so is scroll without dotool.
 - GNOME without the Window Calls extension is the weakest path: windows come from AT-SPI frames,
   whose geometry is frequently 0,0, and focusing relies on AT-SPI grabFocus.
 """
@@ -69,6 +72,7 @@ from ..atspi_client import call as atspi_call
 from ..clip_owner import ClipOwnerError
 from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
 from ..wl_clip_owner import UNSUPPORTED, WlClipOwner
+from ..wl_pointer import MANAGER, PointerError, Unsupported, VirtualPointer
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
@@ -471,6 +475,8 @@ class WaylandBackend(Backend):
             None if self.compositor == "kde" else False)
         self._ydo_legacy: bool | None = None
         self._dotool_proc: subprocess.Popen | None = None
+        self._pointer: VirtualPointer | None = None
+        self._pointer_why = ""  # why there is no virtual pointer
         self._wtype_holder: subprocess.Popen | None = None  # background wtype holding modifiers
         self._kwin_dbus: bool | None = None  # does org.kde.KWin.getWindowInfo answer?
         self._gnome_ext_ok: bool | None = None
@@ -784,12 +790,41 @@ class WaylandBackend(Backend):
         command (Hyprland movecursor, sway seat cursor)."""
         return self.compositor not in ("hyprland", "sway") and self._has("dotool")
 
+    # ---------------- virtual pointer (wlroots) ----------------
+    def _vptr(self) -> VirtualPointer | None:
+        """The virtual mouse if the compositor lists the protocol (its registry decides), else None and
+        the reason in _pointer_why. Hyprland, KDE and GNOME have their own ways and are not asked."""
+        if self.compositor in ("hyprland", "kde", "gnome") or self._pointer_why == MANAGER:
+            return None
+        if self._pointer is None or self._pointer.closed:
+            self._pointer = None
+            try:
+                self._pointer, self._pointer_why = VirtualPointer(), ""
+            except Unsupported:
+                self._pointer_why = MANAGER  # it will not appear later: do not ask again
+            except PointerError as e:
+                self._pointer_why = str(e)
+        return self._pointer
+
+    def _via_pointer(self, action, *args) -> None:
+        try:
+            action(*args)
+        except PointerError as e:
+            raise BackendError(str(e))
+
+    def _no_pointer(self, what: str) -> BackendError:
+        why = f"the compositor has no {MANAGER}" if self._pointer_why == MANAGER else self._pointer_why
+        return BackendError(f"{what} is not possible here: {why}; nothing was pressed")
+
     # ---------------- input ----------------
     def move(self, x: int, y: int) -> None:
         if self.compositor == "hyprland":
             out = self._run("hyprctl", "dispatch", "movecursor", str(x), str(y), timeout=5).decode().strip()
             if out and out != "ok":
                 raise BackendError(f"hyprctl movecursor: {out[:200]}")
+        elif (ptr := self._vptr()) is not None:
+            root = self.monitors()[0]
+            self._via_pointer(ptr.move, x - root["left"], y - root["top"], root["width"], root["height"])
         elif self.compositor == "sway":
             # `seat cursor set` counts from the layout's top-left corner (verified on sway 1.9), and a
             # negative number would be read as an option anyway: send positions relative to it.
@@ -829,12 +864,14 @@ class WaylandBackend(Backend):
         idx = {"left": 0, "right": 1, "middle": 2}.get(button)
         if idx is None:
             raise BackendError("button: left, right or middle")
-        if self._has("dotool"):
+        if (ptr := self._vptr()) is not None:
+            self._via_pointer(ptr.button, button, down)
+        elif self.compositor == "sway":  # a held button is for a drag, and windows would see no motion
+            raise self._no_pointer("holding a mouse button (drag)")
+        elif self._has("dotool"):
             self._dotool(f"button{'down' if down else 'up'} {button}")
         elif self.compositor == "kde":
             raise self._no_dotool()
-        elif self.compositor == "sway":
-            self._run("swaymsg", "seat", "-", "cursor", "press" if down else "release", f"button{(1, 3, 2)[idx]}")
         elif self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x cannot hold a mouse button (drag): install ydotool >= 1.0")
         else:
@@ -858,15 +895,21 @@ class WaylandBackend(Backend):
                 held = True  # before pressing: a half-done press is released too
                 self._hold(mods, True)
             n = max(1, min(clicks, 3))
-            if self._has("dotool"):  # one write: dotool spaces clicks by 30 ms, a sure double click
+            if self._vptr() is None and self._has("dotool"):  # one write: dotool spaces clicks by 30 ms, a sure double click
                 self._dotool(*[f"click {button}"] * n)
                 n = 0
             for i in range(n):
                 if i:
                     time.sleep(0.08)
-                if self.compositor == "sway":
-                    self.button(button, True)
-                    self.button(button, False)
+                if self._vptr() is not None:
+                    try:
+                        self.button(button, True)
+                    finally:
+                        self.button(button, False)
+                elif self.compositor == "sway":
+                    b = {"left": "button1", "right": "button3", "middle": "button2"}[button]
+                    self._run("swaymsg", "seat", "-", "cursor", "press", b)
+                    self._run("swaymsg", "seat", "-", "cursor", "release", b)
                 elif self._ydo_is_legacy():
                     self._ydo_checked("click", str({"left": 1, "right": 2, "middle": 3}[button]))
                 else:
@@ -916,19 +959,19 @@ class WaylandBackend(Backend):
     def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
         if direction not in ("up", "down", "left", "right"):
             raise BackendError("direction: up, down, left or right")
+        ptr = self._vptr()
+        if ptr is None and self.compositor == "sway" and not self._has("dotool"):
+            raise self._no_pointer("scroll (without dotool)")
         self.move(x, y)
         n = max(1, min(amount, 30))
+        if ptr is not None:
+            self._via_pointer(ptr.scroll, direction, n)
+            return
         if self._has("dotool"):
             # dotool 1.6 writes `wheel N` as REL_WHEEL = N and `hwheel N` as REL_HWHEEL = N: by the
             # evdev convention positive is up / right. (Read from dotool's source, not yet seen live.)
             line = {"up": "wheel 1", "down": "wheel -1", "left": "hwheel -1", "right": "hwheel 1"}[direction]
             self._dotool(*[line] * n)
-            return
-        if self.compositor == "sway":  # sway maps button4..7 to wheel axis events
-            b = {"up": "button4", "down": "button5", "left": "button6", "right": "button7"}[direction]
-            for _ in range(n):
-                self._run("swaymsg", "seat", "-", "cursor", "press", b)
-                self._run("swaymsg", "seat", "-", "cursor", "release", b)
             return
         if self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x cannot scroll: install ydotool >= 1.0 or use the Page_Down key")
@@ -1362,6 +1405,8 @@ class WaylandBackend(Backend):
         Only through tools that could have pressed something: no dotool is started just for this."""
         mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
         steps = []
+        if self._pointer is not None:
+            steps.append(self._pointer.release)
         if self._wtype_holder is not None:
             steps.append(lambda: self._wtype_release(self._wtype_holder))
         try:
@@ -1471,10 +1516,11 @@ class WaylandBackend(Backend):
         if self.compositor == "kde":
             mouse = ((None, "dotool: mouseto, clicks, scroll, drag, modifiers" + unprobed) if dotool else
                      (False, f"dotool is needed (ydotool --absolute sends the cursor to 0,0 on KWin): {INSTALL['dotool']}"))
+        elif self._vptr() is not None:
+            mouse = (None, "zwlr_virtual_pointer_v1: movement, clicks, scroll, drag" + unprobed)
         elif self.compositor == "sway":
-            mouse = (None, "swaymsg seat cursor: movement; " + (
-                "dotool: clicks, scroll, drag, modifiers" if dotool else "clicks, scroll, drag through swaymsg")
-                + unprobed)
+            mouse = (None, "swaymsg seat cursor: movement, clicks" + ("; dotool: scroll" if dotool else "") + unprobed)
+            rows.append(("drag" if dotool else "drag, scroll", False, str(self._no_pointer("this"))))
         elif self.compositor == "hyprland":
             name, mouse = "mouse movement", (None, "hyprctl movecursor" + unprobed)
             rows.append(("clicks, scroll, drag", None if (dotool or ydo_full) else False,
@@ -1492,7 +1538,7 @@ class WaylandBackend(Backend):
             rows.append(("dotool", True, "installed; commands go line by line through stdin"))
         else:
             rows.append(("dotool", False if self.compositor == "kde" else None,
-                         f"not installed{'' if self.compositor == 'kde' else ' (optional: fixes drag and scroll)'}: "
+                         f"not installed{'' if self.compositor == 'kde' else ' (optional)'}: "
                          f"{INSTALL['dotool']}"))
         pipe = self._dotoold_pipe() if dotool else None
         if pipe and self._has("pgrep"):
