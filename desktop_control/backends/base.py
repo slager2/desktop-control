@@ -33,6 +33,13 @@ class BackendError(RuntimeError):
     """A readable failure to report to the model (Russian or English text is fine)."""
 
 
+# Password managers offer this clipboard type (value "secret") so that clipboard histories (Klipper)
+# do not store the content. Its presence alone counts: such content is never read or restored.
+SECRET_HINT = "x-kde-passwordManagerHint"
+SECRET_CLEARED = "clipboard held a secret and was cleared"
+SECRET_GONE = "clipboard held a secret and was not restored"
+
+
 class Backend(ABC):
     name: str = "base"
     doctor_covers_screenshot: bool = False
@@ -84,6 +91,17 @@ class Backend(ABC):
         """Type arbitrary Unicode into the focused control. May use the clipboard; if so it must
         restore the previous clipboard content afterwards."""
 
+    def paste_html(self, html: str, text: str, confirm=None) -> str:
+        """Paste html into the focused control as ONE action, with `text` as its plain-text form;
+        the previous clipboard comes back as after type_text. Refuses a terminal and an unknown
+        active window. confirm() is called right before the paste key: if it raises, nothing is
+        pasted. Returns a warning for the reply ("" if none)."""
+        raise BackendError(f"{self.name}: pasting HTML is not supported, nothing was pasted")
+
+    def is_terminal(self, window: dict) -> bool:
+        """Whether this window belongs to a terminal emulator."""
+        return False
+
     # ---- windows & apps ----
     @abstractmethod
     def windows(self) -> list[dict]:
@@ -121,6 +139,13 @@ class Backend(ABC):
         when the element is gone. Used before pressing Enter after a11y_set_text."""
         raise BackendError(f"{self.name}: focusing an element is not supported")
 
+    def a11y_field(self, window: dict, item: dict | None = None) -> dict:
+        """The editable field `item`, or without item the one that has keyboard focus, read whole
+        (parts scrolled out of view included): {"role", "name", "path", "ref", "states",
+        "value", "rows": [[cell text]], "secret": bool, "truncated": bool}, or {"error":
+        "stale"|"no focused field"|text}. The value of a secret field is never returned."""
+        raise BackendError(f"{self.name}: reading a field is not supported")
+
     def a11y_text(self, window: dict) -> str:
         """Visible text of the window in reading order (<= ~6000 chars)."""
         raise BackendError(f"{self.name}: accessibility tree is not supported")
@@ -147,6 +172,13 @@ class Backend(ABC):
             hook(cap_s)
         except Exception:
             time.sleep(cap_s)
+
+    clip_note = ""  # what the last paste did to the user's clipboard, when they should know
+
+    def take_clip_note(self) -> str:
+        """The note about the clipboard since the last call ("" if none), forgotten once taken."""
+        note, self.clip_note = self.clip_note, ""
+        return note
 
     def release_all(self) -> None:
         """Release every mouse button and modifier this backend may hold (called on shutdown,

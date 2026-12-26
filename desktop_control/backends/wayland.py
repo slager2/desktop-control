@@ -67,7 +67,7 @@ from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
 from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
-from .base import Backend, BackendError, terminal_line, text_plan
+from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
 WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
@@ -990,7 +990,7 @@ class WaylandBackend(Backend):
             for kind, chunk in plan:
                 if kind == "text":
                     data = chunk.encode()
-                    self._clip_set(data, sel)
+                    self._clip_set(data, sel + self._sensitive())
                     time.sleep(0.05)
                     self.keys([combo])
                     # Electron/Chromium read the clipboard asynchronously: wait until the screen
@@ -1002,22 +1002,71 @@ class WaylandBackend(Backend):
             if data is not None:
                 self._clip_restore(data, saved, sel)
 
-    def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str]) -> None:
-        """Put the saved clipboard back if it still holds our text (else someone copied since). Never raises."""
+    def paste_html(self, html: str, text: str, confirm=None) -> str:
+        """wl-copy offers the HTML only: a helper that offers plain text too would need keyboard
+        focus to own the clipboard on compositors without data-control."""
+        if not (self._has("wl-copy") and self._has("wl-paste")):
+            raise BackendError(f"nothing pasted: HTML needs wl-clipboard ({INSTALL['wl-clipboard']})")
+        app = self._active_app()
+        if not app:
+            raise BackendError("could not tell which window is active: nothing pasted")
+        if self._paste_combo_for(app):
+            raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+        data, saved = html.encode(), self._clip_get([])
         try:
-            if self._run("wl-paste", "--no-newline", *sel, timeout=2, check=False) == data:
+            self._clip_set(data, self._sensitive(), "text/html")
+            time.sleep(0.05)
+            if confirm:
+                confirm()
+            self.keys(["ctrl+v"])
+            self.wait_after_paste(0.6)
+        finally:
+            self._clip_restore(data, saved, [], "text/html")
+        return ("Wayland: the clipboard offered the HTML without a plain-text form, a plain-text field may get "
+                "nothing or the markup")
+
+    def is_terminal(self, window: dict) -> bool:
+        return self._paste_combo_for(str(window.get("app", "")).casefold()) is not None
+
+    def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str], mime: str = "") -> None:
+        """Put the saved clipboard back if it still holds our text (else someone copied since). A
+        secret was never read: the clipboard is cleared instead and clip_note says so. Never raises."""
+        secret = saved is not None and saved[0] == SECRET_HINT
+        if secret:
+            saved, self.clip_note = None, SECRET_GONE
+        try:
+            kind = ["--type", mime] if mime else []
+            if self._run("wl-paste", "--no-newline", *kind, *sel, timeout=2, check=False) == data:
                 if saved:
                     self._clip_set(saved[1], sel, saved[0])
                 else:
-                    self._run("wl-copy", "--clear", *sel, timeout=3, check=False)
+                    self._run("wl-copy", "--clear", *sel, timeout=3)
+                    if secret:
+                        self.clip_note = SECRET_CLEARED
         except BackendError:
             pass
 
+    def _sensitive(self) -> list[str]:
+        """["--sensitive"] when wl-copy has it (wl-clipboard >= 2.3.0): it adds the password-manager
+        mark, so clipboard histories do not keep the agent's temporary text."""
+        if self._wl_sensitive is None:
+            try:
+                self._wl_sensitive = b"--sensitive" in self._run("wl-copy", "--help", timeout=3, check=False)
+            except BackendError:
+                self._wl_sensitive = False
+        return ["--sensitive"] if self._wl_sensitive else []
+
+    _wl_sensitive: bool | None = None  # does wl-copy know --sensitive (asked once)
+
     def _clip_get(self, sel: list[str]) -> tuple[str, bytes] | None:
+        """(type, data) to restore later, (SECRET_HINT, b"") without reading anything when a
+        password manager marked the content as secret, None when there is nothing to restore."""
         try:
             types = self._run("wl-paste", "--list-types", *sel, timeout=2, check=False).decode().split()
         except BackendError:
             return None
+        if SECRET_HINT in types:
+            return SECRET_HINT, b""
         # text before text/html: restoring HTML alone loses the plain text many apps paste
         for t in ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html"):
             if t in types:
@@ -1276,6 +1325,10 @@ class WaylandBackend(Backend):
             return {"ok": False, "error": r.get("error") or "the element did not confirm focus"}
         return {"ok": True}
 
+    def a11y_field(self, window: dict, item: dict | None = None) -> dict:
+        args = (item["path"], item["role"], item["name"], item.get("ref", "")) if item else ()
+        return self._atspi(window, "field", *args)
+
     def a11y_text(self, window: dict) -> str:
         r = self._atspi(window, "text")
         if r.get("error"):
@@ -1313,15 +1366,21 @@ class WaylandBackend(Backend):
         return None
 
     def terminal_paste_combo(self) -> str | None:
+        return self._paste_combo_for(self._active_app())
+
+    def _active_app(self) -> str:
+        """App name of the active window, casefolded; "" when unknown."""
         try:
             if self.compositor == "kde" and self._has("kdotool"):  # two calls, not the whole list
                 k = lambda *a: self._run("kdotool", *a, timeout=5, check=False).decode().strip()  # noqa: E731
                 wid = k("getactivewindow")
-                app = k("getwindowclassname", wid).casefold() if wid else ""
-            else:
-                app = next((w["app"] for w in self.windows() if w["active"]), "").casefold()
+                return k("getwindowclassname", wid).casefold() if wid else ""
+            return next((w["app"] for w in self.windows() if w["active"]), "").casefold()
         except BackendError:
-            return None
+            return ""
+
+    @staticmethod
+    def _paste_combo_for(app: str) -> str | None:
         if any(t in app for t in LEGACY_TERMINALS):
             return "shift+Insert"
         if any(t in app for t in TERMINALS) or app.endswith(("ptyxis", "console")):

@@ -35,9 +35,9 @@ are welcome.
 | `find_text(query, region)` | OCR: finds text anywhere (browser pages, Electron, games, images) so `ui_click` can press it. Reads Russian and Latin, ignores Latin/Cyrillic lookalike letters, and joins phrases split into adjacent boxes |
 | `zoom` | Shows a region at full resolution |
 | `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. Points outside the latest screenshot are an error |
-| `type_text(text, enter, window)` | Types any text, including Cyrillic and emoji. `\n` is a line break without submitting (Shift+Enter in chats). In terminals, multi-line text is refused because a pasted newline would run it. `window=` brings that window forward first and types nothing if it can't |
+| `type_text(text, enter, window)` | Types any text, including Cyrillic and emoji. `\n` is a line break without submitting (Shift+Enter in chats). In terminals, multi-line text is refused because a pasted newline would run it. `window=` brings that window forward first and types nothing if it can't. `html=` pastes a table or formatted text at the caret (Linux) |
 | `key(combo, repeat, window)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text` |
-| `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus |
+| `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus. `ui_set_text(n, "", html="<table>...")` replaces a rich-text field's content, tables included (Linux), and reads it back |
 | `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
 | `wait_for(text, role, window, timeout, region)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click` |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; the batch stops at the first error and can be cancelled from the client |
@@ -162,6 +162,15 @@ accept larger images, so there you can raise the caps for sharper screenshots, f
 - **Chromium and Electron that are already running** don't expose their pages to the
   accessibility tree. Close the app fully and start it through `launch`, or use `find_text`.
   Firefox-based browsers get `GNOME_ACCESSIBILITY=1` at launch; this hasn't been checked yet.
+- **Pasting HTML** (`html=`) works on Linux only and needs GTK 3 for the system Python on X11
+  (`sudo apt install python3-gi gir1.2-gtk-3.0`), or wl-clipboard on Wayland. A terminal or a secret
+  field is refused. The reply says what was read back: the text, the table rows and cells, or
+  "NOT verified". Merged cells are pasted but not checked. On Wayland, where this has not been tried
+  live, the clipboard offers the HTML without a plain-text form, so a plain-text field may get
+  nothing or the markup itself; the check after the paste reports that.
+- **A password in the clipboard is not kept.** If a password manager marked the clipboard content as
+  secret (`x-kde-passwordManagerHint`), `type_text` neither reads nor restores it: the clipboard is
+  cleared after the paste and the reply says so. Not every password manager sets that mark.
 - **The clipboard is restored as plain text** after typing on Linux. If it held formatted HTML,
   the formatting is lost and the text stays. Images are restored.
 - **GTK 4** doesn't support moving focus to an element through AT-SPI (GTK 4.14), so
