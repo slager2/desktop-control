@@ -21,7 +21,7 @@ with a human, so be precise and brief, and stop when they take over.
    |---|---|
    | Press a named button or menu item | `ui_find("Сохранить")` → `ui_click(n)` |
    | Fill a text field | `ui_find(role="entry")` → `ui_set_text(n, text, enter=False)` (reads the value back; works in browser pages too, `WARNING: the field contains ...` = a mask or autocorrect changed it) |
-   | Fill in a table or formatted text in a web editor (Linux) | `ui_find(...)` → `ui_set_text(n, "", html="<table>...</table>")` replaces the field's content; `type_text("", html=...)` inserts at the caret. Read the reply: "NOT verified" or "WARNING" means look yourself |
+   | Fill in a table or formatted text in a web editor (Linux) | `ui_find("text before the field", role="editor")` or `ui_find(...)` → `ui_set_text(n, "", html="<table>...</table>")` replaces the field's content; `type_text("", html=...)` inserts at the caret. Read the reply: "NOT verified" or "WARNING" means look yourself |
    | A visible label in a browser page, Electron app, game or image | `find_text("Войти")` → `ui_click(n)` (right-click: `button="right"`) |
    | Anything else | `click(x, y)` |
    | Type into a window | `type_text(text, enter=..., window="Telegram")` (it brings that window forward first and types nothing if it can't; always pass `window` when a permission prompt or another window may have taken focus) |

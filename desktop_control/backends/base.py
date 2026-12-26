@@ -15,7 +15,9 @@ Window dicts: {"id": str, "title": str, "app": str, "pid": int, "x": int, "y": i
 "h": int, "active": bool, "hidden": bool, "desk": int}. "id" is the backend's own handle as text.
 
 Accessibility items: {"path": str, "role": str, "name": str, "states": [str], "x": int, "y": int,
-"w": int, "h": int, "value": str (optional), "ref": str (optional)}. "path" is an opaque string
+"w": int, "h": int, "value": str (optional), "ref": str (optional), "kind": str and
+"label": str (optional)}. "kind": "editor" marks a rich editor whose role says nothing ("section"),
+"label" is text found next to a field without a name; actions compare "role" and "name", never these. "path" is an opaque string
 the same backend can resolve again; "ref" is a stable identity of the element (AT-SPI object path,
 UIA RuntimeId...) that actions compare before acting, so a list that changed (a row deleted or
 inserted) yields {"error": "stale"} instead of acting on a neighbour; roles use AT-SPI-like lowercase names where possible ("push button", "entry",

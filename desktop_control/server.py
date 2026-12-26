@@ -661,6 +661,11 @@ def chromium_content_region(t: dict) -> tuple[int, int, int, int] | None:
     return w["x"], top, w["w"], bottom - top
 
 
+def name_of(it: dict) -> str:
+    """How an element is called in replies: its name, or the label found near a field without one."""
+    return it["name"] or it.get("label", "")
+
+
 def format_tree(t: dict) -> str:
     lines = [f'"{t["window"]}": found {t["total"]}, shown {len(t["items"])}']
     for i, it in enumerate(t["items"], 1):
@@ -670,8 +675,9 @@ def format_tree(t: dict) -> str:
             pos = f" @{cx},{cy}"
         st = f' [{", ".join(it["states"])}]' if it.get("states") else ""
         val = f' = "{it["value"]}"' if it.get("value") else ""
-        kind = "text (OCR)" if it.get("ocr") else it["role"]
-        lines.append(f'{i}. {kind} "{it["name"]}"{val}{st}{pos}')
+        kind = "text (OCR)" if it.get("ocr") else it.get("kind") or it["role"]
+        near = " (label from nearby text)" if it.get("label") and not it["name"] else ""
+        lines.append(f'{i}. {kind} "{name_of(it)}"{near}{val}{st}{pos}')
     return "\n".join(lines)
 
 
@@ -1040,7 +1046,7 @@ def take_field(w: dict, it: dict, nothing: str, terminal: str, multiline: bool =
     def confirm():
         now = read_field(w, it)
         if now.get("error") or "focused" not in now.get("states", []):
-            raise BackendError(f'field "{it["name"]}" did not confirm keyboard focus: {nothing}')
+            raise BackendError(f'field "{name_of(it)}" did not confirm keyboard focus: {nothing}')
         if not is_active(w):
             raise BackendError(f'window "{w["title"]}" is not active: {nothing}')
         guard()
@@ -1285,7 +1291,8 @@ def launch(app: str, accessibility: bool = True) -> str:
 @tool(READ)
 def ui_find(query: str = "", role: str = "", window: str = "") -> str:
     """Find clickable/typeable elements via the accessibility tree. query: text in the name;
-    role: e.g. "push button", "entry", "link", "menu item", "check box". Empty query+role lists
+    role: e.g. "push button", "entry", "editor" (a rich-text editor of a web page), "link", "menu item",
+    "check box". An editor without a name is called by the text before it. Empty query+role lists
     the window's controls. window: id or title/app part, empty = active window. Numbers are valid
     for ui_click/ui_set_text until the next action. If an app shows nothing (Chrome/Electron
     started without accessibility, games), use find_text."""
@@ -1325,7 +1332,7 @@ def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = Fal
         return after(look, f'"{it["name"]}": performed {r.get("action", "action")}', marks)
     box = mouse_box(w, it, r if r.get("w", 0) > 0 else None)
     backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
-    return after(look, f'"{it["name"]}": mouse click', marks)
+    return after(look, f'"{name_of(it)}": mouse click', marks)
 
 
 def same_element(a: dict, b: dict) -> bool:
@@ -1384,14 +1391,14 @@ def set_field(w: dict, it: dict, text: str, html: str = "", enter: bool = False)
     if it["role"] == "password text":
         raise BackendError("password field: the human must fill it")
     if html:
-        return f'field "{it["name"]}": pasted HTML, {set_field_html(w, it, html, text, enter)}'
+        return f'field "{name_of(it)}": pasted HTML, {set_field_html(w, it, html, text, enter)}'
     r = backend().a11y_set_text(w, it, text)
     if r.get("error") == "stale":
         raise BackendError("stale: the UI changed, call ui_find again")
     if r.get("error") == "password":
         raise BackendError("password field: the human must fill it")
     if r.get("code") == "unsupported":
-        return f'field "{it["name"]}" filled, {set_field_keys(w, it, text, enter)}'
+        return f'field "{name_of(it)}" filled, {set_field_keys(w, it, text, enter)}'
     if r.get("error"):
         raise BackendError(r["error"] + "; try ui_click on the field and type_text")
     note = "the value matches" if r.get("match") else f'WARNING: the field contains "{str(r.get("value", ""))[:120]}"'
@@ -1416,7 +1423,7 @@ def set_field(w: dict, it: dict, text: str, html: str = "", enter: bool = False)
                 note += f"; Enter was NOT pressed: {why} (click the field, then key Return)"
     elif enter:
         note += "; Enter was NOT pressed because the value does not match"
-    return f'field "{it["name"]}" filled, {note}'
+    return f'field "{name_of(it)}" filled, {note}'
 
 
 def is_active(w: dict) -> bool:

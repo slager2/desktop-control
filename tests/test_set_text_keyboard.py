@@ -247,3 +247,26 @@ def test_atspi_helper_says_unsupported_as_a_code(atspi, monkeypatch, capsys):  #
 def atspi_window(cls):
     from test_atspi_helper import Node
     return Node("Win", children=[cls("Имя", role="entry", path="/a/1")])
+
+
+# ---------------- editors found by a label from the nearby text ----------------
+
+def test_editor_is_shown_and_filled_by_its_label(wb):
+    wb.items[0].update(name="", role="section", label="Цели обучения", kind="editor")
+    out = server.ui_find()
+    assert '1. editor "Цели обучения" (label from nearby text) [editable]' in out
+    seen = []
+    real = wb.a11y_field
+
+    def field(w, item=None):
+        seen.append((item["name"], item["role"]))
+        return real(w, item)
+    wb.a11y_field = field
+    out = server.ui_set_text(1, "Знать формулы")
+    assert out.startswith('field "Цели обучения" filled, the value matches (typed via keyboard)')
+    assert set(seen) == {("", "section")}  # the real name and role go to the helper
+
+
+def test_editor_without_a_label(wb):
+    wb.items[0].update(name="", role="section", kind="editor")
+    assert '1. editor "" [editable]' in server.ui_find()
