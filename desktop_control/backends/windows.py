@@ -317,6 +317,15 @@ class _Api:
             setattr(self, name, f)
 
 
+def _keep_mta() -> None:
+    """Keep COM's multithreaded apartment alive until the process exits. Without this it is torn down with
+    the last UIA worker thread, and an element that Python frees later, in any thread, is an access violation."""
+    try:
+        ctypes.WinDLL("ole32").CoIncrementMTAUsage(ctypes.byref(ctypes.c_void_p()))
+    except (OSError, AttributeError):
+        pass  # before Windows 8
+
+
 class WindowsBackend(Backend):
     name = "windows"
     doctor_covers_screenshot = True  # doctor() grabs 32x32 through mss
@@ -685,6 +694,7 @@ class WindowsBackend(Backend):
                 comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
             except (OSError, AttributeError):
                 pass  # already initialised in this thread
+            _keep_mta()
             comtypes.client.GetModule("UIAutomationCore.dll")
             from comtypes.gen import UIAutomationClient as UIA
             auto = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)

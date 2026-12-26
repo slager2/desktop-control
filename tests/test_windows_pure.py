@@ -1,4 +1,7 @@
 """Pure helpers of the Windows backend: run on any OS (the module loads Windows APIs lazily)."""
+import subprocess
+import sys
+
 import pytest
 
 from desktop_control.backends import windows as w
@@ -655,3 +658,27 @@ def test_mss_is_recreated_when_monitors_change(monkeypatch):
     box["sig"] = [-1920, 0, 3840, 1080, 2]  # a second monitor was plugged in
     b.monitors()
     assert log["made"] == 2 and log["closed"] == 1
+
+
+# ---------------- COM lifetime ----------------
+
+LATE_RELEASE = """
+import gc
+from desktop_control.backends.windows import WindowsBackend
+b = WindowsBackend()
+class Loop: pass
+def grab():
+    loop = Loop()
+    loop.me, loop.els = loop, [b._uia()[1].GetRootElement() for _ in range(50)]
+gc.disable()
+b._run_uia(grab)
+b._pool.shutdown(wait=True)
+gc.collect()
+print("alive")
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_elements_freed_after_the_uia_thread_ended_do_not_crash():
+    p = subprocess.run([sys.executable, "-X", "faulthandler", "-c", LATE_RELEASE], capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and p.stdout.strip() == "alive" and "fatal exception" not in p.stderr, p.stderr[-2000:]
