@@ -493,7 +493,13 @@ def _handle(argv, stdin, env, find):
     if mode == "set":
         want = req["text"]
         try:
-            ok = node.queryEditableText().setTextContents(want)
+            writer = node.queryEditableText()
+        except NotImplementedError:  # Chromium: nothing was touched, the caller may type instead
+            return {"error": "the field does not accept input through AT-SPI", "code": "unsupported"}
+        except Exception as e:
+            return {"error": f"the field does not accept input through AT-SPI: {e}"}
+        try:
+            ok = writer.setTextContents(want)
             t = node.queryText()
             got = t.getText(0, t.characterCount)
             return {"ok": bool(ok), "value": got, "match": got == want}
@@ -636,7 +642,7 @@ def field(w, a):
     if not st.contains(pyatspi.STATE_SENSITIVE):
         states.append("disabled")
     out = {"role": role, "name": sanitize(node.name, 80), "path": path, "ref": ref_of(node), "states": states,
-           "secret": secret, "value": "", "rows": [], "truncated": False}
+           "secret": secret, "multiline": not _single_line_field(role, st), "value": "", "rows": [], "truncated": False}
     if secret or role == "terminal":
         return out
     if _hide_text(role, st):
