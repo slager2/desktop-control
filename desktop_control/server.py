@@ -35,6 +35,7 @@ from . import html_text as H
 from . import keys as K
 from . import ocr as OCR
 from . import settle as S
+from .agent_cursor import AgentCursor
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
 
@@ -77,6 +78,7 @@ mcp = FastMCP(
     ),
 )
 
+CURSOR = AgentCursor()  # the visible agent cursor: off unless DESKTOP_CURSOR=1
 _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
@@ -155,7 +157,10 @@ def tool(annotations: ToolAnnotations):
         @functools.wraps(fn)
         def call(*args, **kwargs):
             note_call()
-            return fn(*args, **kwargs)
+            if CURSOR.on:
+                backend()  # so that the cursor knows the display before the first action
+            with CURSOR.tool(lambda: _state["paused"]):
+                return fn(*args, **kwargs)
 
         mcp.tool(annotations=annotations)(mcp_wrapper(call))
         return call
@@ -167,6 +172,8 @@ def backend() -> Backend:
     if _backend is None:
         _backend = detect()
         _backend.paste_settle = paste_settle
+        CURSOR.defer = _worker.submit
+        CURSOR.attach(_backend)
     return _backend
 
 
@@ -176,6 +183,7 @@ def set_backend(b: Backend | None) -> None:
     _backend = b
     if b is not None:
         b.paste_settle = paste_settle
+        CURSOR.attach(b)
     _state.clear()
     _state.update(_FRESH)
 
@@ -446,6 +454,15 @@ _settle_clock = time.monotonic
 _settle_sleep = time.sleep
 
 
+def unseen(fn):
+    """All frames fn grabs are one series for the agent's cursor: hidden once, back at the end."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with CURSOR.one_series():
+            return fn(*args, **kwargs)
+    return run
+
+
 def cheap_frames() -> bool:
     """Whether the settle loop may poll frames. False where a capture is slow or can show a dialog
     (XDG portal, spectacle): then actions wait a fixed time and the change check is skipped."""
@@ -461,6 +478,7 @@ def settle_profile(kind: str) -> S.Profile:
     return p
 
 
+@unseen
 def before(kind: str = "click", window: str = "") -> None:
     """Start of an action: check for a human takeover, bring the keyboard target `window` forward
     (before the frames: a window switch must not pass for the effect of the typing) and take the before-frame(s) the settle
@@ -484,6 +502,7 @@ def before(kind: str = "click", window: str = "") -> None:
         _state["before"] = _state["noise"] = None
 
 
+@unseen
 def settle(profile: S.Profile) -> S.Result | None:
     """Wait for the screen to react and settle (see settle.py); None if no frame could be
     grabbed (then a plain sleep of first_ms stood in) or frames are not cheap (a fixed sleep)."""
@@ -506,6 +525,7 @@ def settle(profile: S.Profile) -> S.Result | None:
     return r
 
 
+@unseen
 def paste_settle(cap_s: float) -> None:
     """Backend hook (Backend.paste_settle): return once the screen reacted to a paste and went
     quiet, at most cap_s. Compares with the latest frame seen (the action's before-frame). With no
@@ -1643,7 +1663,7 @@ def doctor() -> str:
     takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("pause on takeover", False, "the backend sees neither idle time nor the real cursor"))
-    rows += ocr_rows()
+    rows += ocr_rows() + CURSOR.doctor()
     return "\n".join(f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows)
 
 
@@ -1697,6 +1717,7 @@ def shutdown_release() -> None:
     if _cancel is not _NEVER:
         _cancel.set()
     release_input()
+    CURSOR.close()
 
 
 def exit_soon(code: int, grace: float = 1.0) -> None:
