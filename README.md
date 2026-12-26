@@ -165,9 +165,10 @@ accept larger images, so there you can raise the caps for sharper screenshots, f
 - **Pasting HTML** (`html=`) works on Linux only and needs GTK 3 for the system Python on X11
   (`sudo apt install python3-gi gir1.2-gtk-3.0`), or wl-clipboard on Wayland. A terminal or a secret
   field is refused. The reply says what was read back: the text, the table rows and cells, or
-  "NOT verified". Merged cells are pasted but not checked. On Wayland, where this has not been tried
-  live, the clipboard offers the HTML without a plain-text form, so a plain-text field may get
-  nothing or the markup itself; the check after the paste reports that.
+  "NOT verified". Merged cells are pasted but not checked. On Wayland the clipboard offers HTML and
+  plain text together if the compositor has the `ext-data-control-v1` or `wlr-data-control-unstable-v1`
+  protocol (tried on sway 1.9 only). Without either, it offers the HTML alone, so a plain-text field may
+  get nothing or the markup itself: the reply warns about it.
 - **A password in the clipboard is not kept.** If a password manager marked the clipboard content as
   secret (`x-kde-passwordManagerHint`), `type_text` neither reads nor restores it: the clipboard is
   cleared after the paste and the reply says so. Not every password manager sets that mark.
