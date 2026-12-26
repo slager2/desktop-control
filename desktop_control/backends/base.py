@@ -33,6 +33,13 @@ class BackendError(RuntimeError):
     """A readable failure to report to the model (Russian or English text is fine)."""
 
 
+# Password managers offer this clipboard type (value "secret") so that clipboard histories (Klipper)
+# do not store the content. Its presence alone counts: such content is never read or restored.
+SECRET_HINT = "x-kde-passwordManagerHint"
+SECRET_CLEARED = "clipboard held a secret and was cleared"
+SECRET_GONE = "clipboard held a secret and was not restored"
+
+
 class Backend(ABC):
     name: str = "base"
     doctor_covers_screenshot: bool = False
@@ -147,6 +154,13 @@ class Backend(ABC):
             hook(cap_s)
         except Exception:
             time.sleep(cap_s)
+
+    clip_note = ""  # what the last paste did to the user's clipboard, when they should know
+
+    def take_clip_note(self) -> str:
+        """The note about the clipboard since the last call ("" if none), forgotten once taken."""
+        note, self.clip_note = self.clip_note, ""
+        return note
 
     def release_all(self) -> None:
         """Release every mouse button and modifier this backend may hold (called on shutdown,

@@ -162,6 +162,9 @@ accept larger images, so there you can raise the caps for sharper screenshots, f
 - **Chromium and Electron that are already running** don't expose their pages to the
   accessibility tree. Close the app fully and start it through `launch`, or use `find_text`.
   Firefox-based browsers get `GNOME_ACCESSIBILITY=1` at launch; this hasn't been checked yet.
+- **A password in the clipboard is not kept.** If a password manager marked the clipboard content as
+  secret (`x-kde-passwordManagerHint`), `type_text` neither reads nor restores it: the clipboard is
+  cleared after the paste and the reply says so. Not every password manager sets that mark.
 - **The clipboard is restored as plain text** after typing on Linux. If it held formatted HTML,
   the formatting is lost and the text stays. Images are restored.
 - **GTK 4** doesn't support moving focus to an element through AT-SPI (GTK 4.14), so

@@ -67,7 +67,7 @@ from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
 from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
-from .base import Backend, BackendError, terminal_line, text_plan
+from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
 WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
@@ -990,7 +990,7 @@ class WaylandBackend(Backend):
             for kind, chunk in plan:
                 if kind == "text":
                     data = chunk.encode()
-                    self._clip_set(data, sel)
+                    self._clip_set(data, sel + self._sensitive())
                     time.sleep(0.05)
                     self.keys([combo])
                     # Electron/Chromium read the clipboard asynchronously: wait until the screen
@@ -1003,21 +1003,43 @@ class WaylandBackend(Backend):
                 self._clip_restore(data, saved, sel)
 
     def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str]) -> None:
-        """Put the saved clipboard back if it still holds our text (else someone copied since). Never raises."""
+        """Put the saved clipboard back if it still holds our text (else someone copied since). A
+        secret was never read: the clipboard is cleared instead and clip_note says so. Never raises."""
+        secret = saved is not None and saved[0] == SECRET_HINT
+        if secret:
+            saved, self.clip_note = None, SECRET_GONE
         try:
             if self._run("wl-paste", "--no-newline", *sel, timeout=2, check=False) == data:
                 if saved:
                     self._clip_set(saved[1], sel, saved[0])
                 else:
-                    self._run("wl-copy", "--clear", *sel, timeout=3, check=False)
+                    self._run("wl-copy", "--clear", *sel, timeout=3)
+                    if secret:
+                        self.clip_note = SECRET_CLEARED
         except BackendError:
             pass
 
+    def _sensitive(self) -> list[str]:
+        """["--sensitive"] when wl-copy has it (wl-clipboard >= 2.3.0): it adds the password-manager
+        mark, so clipboard histories do not keep the agent's temporary text."""
+        if self._wl_sensitive is None:
+            try:
+                self._wl_sensitive = b"--sensitive" in self._run("wl-copy", "--help", timeout=3, check=False)
+            except BackendError:
+                self._wl_sensitive = False
+        return ["--sensitive"] if self._wl_sensitive else []
+
+    _wl_sensitive: bool | None = None  # does wl-copy know --sensitive (asked once)
+
     def _clip_get(self, sel: list[str]) -> tuple[str, bytes] | None:
+        """(type, data) to restore later, (SECRET_HINT, b"") without reading anything when a
+        password manager marked the content as secret, None when there is nothing to restore."""
         try:
             types = self._run("wl-paste", "--list-types", *sel, timeout=2, check=False).decode().split()
         except BackendError:
             return None
+        if SECRET_HINT in types:
+            return SECRET_HINT, b""
         # text before text/html: restoring HTML alone loses the plain text many apps paste
         for t in ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html"):
             if t in types:

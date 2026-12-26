@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import concurrent.futures
+import contextlib
 import dataclasses
 import functools
 import importlib.util
@@ -876,11 +877,31 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
     it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click."""
     before("type_text", window)
-    backend().type_text(text)
+    with clip_notes() as notes:
+        backend().type_text(text)
     if enter:
         time.sleep(0.15)
         backend().keys(["Return"])
-    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else ""), marks)
+    return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else "") + "".join(notes), marks)
+
+
+@contextlib.contextmanager
+def clip_notes():
+    """Around a paste: collects what it did to the user's clipboard (a password that was cleared)
+    as "; note" strings, and adds that to the error when the paste fails."""
+    be = backend()
+    be.take_clip_note()  # nothing old
+    notes: list[str] = []
+    try:
+        yield notes
+    except BackendError as e:
+        note = be.take_clip_note()
+        if note:
+            raise type(e)(f"{e}; {note}") from e
+        raise
+    note = be.take_clip_note()
+    if note:
+        notes.append(f"; {note}")
 
 
 @tool(ACT)
