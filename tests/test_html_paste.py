@@ -234,7 +234,8 @@ def test_x11_refuses_terminal_and_unknown_window(monkeypatch, owner, cls, why):
     assert clip.keys == [] and clip.sel == {"UTF8_STRING": b"old"} and not Owner.made
 
 
-@pytest.mark.parametrize("python", ["/nonexistent/python3", "no-gtk"])
+@pytest.mark.parametrize("python", ["/nonexistent/python3", pytest.param("no-gtk", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="the X11 helper is read with select() on a pipe: POSIX only"))])
 def test_x11_missing_helper_or_gtk_is_an_error_with_the_install_command(monkeypatch, tmp_path, python):
     if python == "no-gtk":  # a real interpreter that cannot import gi: a stand-in script, run instead of the helper
         fake_script = tmp_path / "clip_owner.py"

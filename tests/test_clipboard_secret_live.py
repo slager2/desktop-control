@@ -1,6 +1,8 @@
 """Live X11: type_text while a password manager owns the clipboard (DESKTOP_LIVE=1)."""
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -8,7 +10,8 @@ from test_x11_live_xtest import entry, last_text  # noqa: F401  (fixture)
 
 import desktop_control.server as server
 
-pytestmark = pytest.mark.live
+pytestmark = [pytest.mark.live,
+              pytest.mark.skipif(not os.environ.get("DISPLAY") or not shutil.which("xclip"), reason="X11 only")]
 PASSWORD = "correct-horse-battery"
 
 OWNER = r'''

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import os
 import shutil
@@ -249,7 +250,13 @@ class Sim:
 @pytest.fixture
 def sim(monkeypatch):
     monkeypatch.setattr(ka, "SETTLE", 0.0)
-    clock = time.monotonic
+    # every reading is later than the one before: the Windows clock stands still for up to 16 ms, and
+    # with sleep() stubbed whole gestures would share one timestamp
+    ticks = itertools.count(1)
+    start = time.monotonic()
+
+    def clock():
+        return start + next(ticks) * 1e-4
     monkeypatch.setattr(time, "sleep", lambda s: None)
     monkeypatch.setattr(ka.time, "monotonic", clock)
     yield Sim()
