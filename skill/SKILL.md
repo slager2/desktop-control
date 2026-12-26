@@ -28,6 +28,7 @@ with a human, so be precise and brief, and stop when they take over.
    | Shortcuts | `key("ctrl+l", window="Firefox")`, `key("Down Down Return")`, `key("ctrl++")` |
    | Switch or start apps | `list_windows`, `focus_window`, `launch` |
    | Wait for something to load or appear | `wait_for("Готово", timeout=10)` → `ui_click(n)` (instead of `wait` + `screenshot`) |
+   | Wait for a spinner or "Saving..." to disappear | `wait_for("Saving", gone=True, timeout=20)` |
    | Read a window without a screenshot | `read_text(window)`, and `read_text(window, offset=N)` for the rest |
 3. **Verify.** `look=True` returns a screenshot after the action; add `marks=True` to get it numbered
    for the next `ui_click` in the same call. If a reply says "screen did not change", the action

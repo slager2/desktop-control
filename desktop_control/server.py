@@ -1515,12 +1515,15 @@ def in_region(it: dict, region: tuple[int, int, int, int] | None) -> bool:
 
 @tool(READ)
 def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
-             x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None) -> str:
+             x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
+             gone: bool = False) -> str:
     """Wait until an element appears, instead of guessing with wait + screenshot. Looks in the
     accessibility tree like ui_find (text: part of the name, role: e.g. "push button"); when text
     is given and the tree has no match, also reads the screen (or the region x0,y0,x1,y1) with OCR (role is ignored there).
     window: id or title/app part, empty = active window. timeout: 0-30 s. Returns the numbered
-    matches, ready for ui_click, or "not found". Stops if the human takes over."""
+    matches, ready for ui_click, or "not found". gone=True waits until it disappears instead (a
+    spinner, a "Saving..." label); "was not present" means it was never seen. Stops if the human
+    takes over."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_WAIT:
         raise BackendError(f"wait_for: timeout must be 0 to {MAX_WAIT:g} s, not {timeout!r}")
     if not text and not role:
@@ -1529,6 +1532,8 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
         region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    if gone:
+        return wait_gone(text, role, window, timeout, region)
     t0, napped, tree_error = _wait_clock(), 0.0, ""
     use_ocr = bool(text) and OCR.available()
     while True:
@@ -1559,6 +1564,79 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
     note = f" (accessibility tree: {tree_error})" if tree_error else ""
     how = "accessibility tree or OCR" if use_ocr else "accessibility tree"
     return f"{what} not found within {timeout:g} s ({how}){note}: take a screenshot to see what is there"
+
+
+GONE_LOOKS = 2  # looks in a row without the element before it counts as gone
+
+
+def wait_gone(text: str, role: str, window: str, timeout: float, region: tuple[int, int, int, int] | None) -> str:
+    """wait_for(gone=True). The window is fixed at the start, by id. The first look that sees the element
+    decides how it is followed: in the tree, or with OCR when only that saw it. A failed read says nothing;
+    a closed window means gone, since it was there at the start."""
+    what = " ".join(x for x in (f'"{text}"' if text else "", role) if x)
+    use_ocr = bool(text) and OCR.available()
+    win = None
+    try:
+        win = find_window(window)
+    except BackendError:
+        if window or not use_ocr:
+            raise
+    by, missing, error, tree_error, items, closed = "", 0, "", "", [], False  # by: "tree" or "OCR" once seen
+    t0, napped = _wait_clock(), 0.0
+
+    def look() -> list[dict]:
+        nonlocal by, closed, tree_error
+        failed = None
+        if win is not None and by != "OCR":
+            now = next((w for w in backend().windows() if w["id"] == win["id"]), None)
+            closed = now is None
+            if closed:
+                return []
+            try:
+                r = backend().a11y_tree(now, text, role)
+                found = [i for i in r["items"] if in_region(i, region)]
+                if found or by:
+                    by = "tree"
+                    return found
+            except BackendError as e:
+                failed, tree_error = e, str(e)
+        if use_ocr and by != "tree":
+            found, _ = ocr_items(text, region)
+            if found:
+                by = "OCR"
+            return found
+        if failed:
+            raise failed
+        return []
+    while True:
+        check_cancel()
+        guard()
+        try:
+            items = look()
+            missing, error = 0 if items else missing + 1, ""
+        except BackendError as e:
+            missing, error = 0, str(e)
+        _state["tree"] = None
+        elapsed = max(_wait_clock() - t0, napped)
+        if missing >= GONE_LOOKS:
+            if not by:
+                note = f" (accessibility tree: {tree_error})" if tree_error else ""
+                return (f"{what} was not present: not seen even once ({'accessibility tree or OCR' if use_ocr else 'accessibility tree'})"
+                        f"{note}. Check the text, role and window, or it was gone before the first look")
+            if closed:
+                return f'{what} is gone after {elapsed:.1f} s: window "{win["title"]}" was closed'
+            return f"{what} is gone after {elapsed:.1f} s" + (" (no longer read on the screen, OCR)" if by == "OCR" else "")
+        if elapsed >= timeout and not 0 < missing < GONE_LOOKS:  # a first miss gets its second look
+            break
+        step = min(WAIT_FOR_POLL, timeout - elapsed) if elapsed < timeout else WAIT_FOR_POLL
+        nap(step)
+        napped += step
+    if error:
+        return f"{what}: NOT confirmed within {timeout:g} s, the last look failed ({error})"
+    ocr = by == "OCR"
+    shown = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0} if ocr else win
+    _state["tree"] = {"win": shown, "items": items, "total": len(items), "window": shown["title"]}
+    return f"{what} is still there after {timeout:g} s\n" + format_tree(_state["tree"])
 
 
 @tool(READ)

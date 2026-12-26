@@ -39,7 +39,7 @@ are welcome.
 | `key(combo, repeat, window)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text` |
 | `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus. `ui_set_text(n, "", html="<table>...")` replaces a rich-text field's content, tables included (Linux), and reads it back |
 | `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
-| `wait_for(text, role, window, timeout, region)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click` |
+| `wait_for(text, role, window, timeout, region, gone)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click`. `gone=True` waits until it disappears (two looks in a row without it; a failed read does not count) |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; the batch stops at the first error and can be cancelled from the client |
 | `doctor` | Checks what works on this machine |
 
