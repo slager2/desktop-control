@@ -39,6 +39,34 @@ def test_waits_until_the_element_appears(fake):
     assert "@325,210" in out  # center in screenshot coordinates (k = 0.5)
 
 
+def test_a_loaded_machine_does_not_eat_the_timeout(fake, monkeypatch):
+    """The fixture skips sleeps, so wait_for must count time on the fixture's clock too: here every
+    look at the real clock is 10 s later than the last one (loading the OCR model on a busy CI runner)."""
+    real = {"t": 0.0}
+
+    def busy():
+        real["t"] += 10
+        return real["t"]
+    monkeypatch.setattr(server.time, "monotonic", busy)
+    count = appear_after(fake, 4, OK)
+    assert '1. push button "Готово"' in server.wait_for("Готово", role="push button", timeout=5)
+    assert count["n"] == 4
+
+
+def test_slow_looks_count_towards_the_timeout(fake, monkeypatch):
+    """The other way round: time spent looking (not only sleeping) is part of the timeout."""
+    monkeypatch.setattr(OCR, "available", lambda: False)
+    real, count = fake.a11y_tree, {"n": 0}
+
+    def slow(window, query="", role=""):
+        count["n"] += 1
+        fake.clock.t += 2
+        return real(window, query, role)
+    fake.a11y_tree = slow
+    assert "not found within 5 s" in server.wait_for("Нет такого", timeout=5)
+    assert count["n"] == 3
+
+
 def test_times_out_with_a_readable_reply(fake):
     out = server.wait_for("Нет такого", timeout=2)
     assert "not found" in out and "2" in out

@@ -47,8 +47,11 @@ CTX = {"gtk4": False, "rel": False, "origin": (0, 0)}
 REQ_ENV = {"env": os.environ}
 # Env ATSPI_COORDS=window (read in handle): report WINDOW_COORDS as is (Wayland has no global coordinates); tree
 # and act replies then carry "coords": "window".
-# Words that mark a secret field (GTK 4 heuristic). "PIN" only as a word: not "Spinning", "Shipping".
-SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|secret", re.IGNORECASE)
+# Words that mark a secret field (GTK 4 heuristic). Short ones only as whole words: "PIN" is not in
+# "Spinning" or "Shipping". Plain "код" and "ключ" are left out on purpose: they would
+# hit "почтовый код" and "ключевые слова".
+SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|токен|secret|секрет|api[_ -]?key"
+                    r"|\botp\b|\btotp\b|\b2fa\b|\bcvv\b|\bcvc\b|одноразов|код подтверждения", re.IGNORECASE)
 STATES = [
     ("focused", pyatspi.STATE_FOCUSED), ("checked", pyatspi.STATE_CHECKED),
     ("selected", pyatspi.STATE_SELECTED), ("expanded", pyatspi.STATE_EXPANDED),

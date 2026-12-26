@@ -1,8 +1,9 @@
-"""Live smoke tests for the Wayland backend under a headless sway (see the live-sway CI job).
+"""Live smoke tests for the Wayland backend under a nested sway (see the live-sway CI job).
 
 Run only with DESKTOP_LIVE=1 inside a sway session (SWAYSOCK and WAYLAND_DISPLAY set), e.g.:
-  WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c tests-sway.conf &
+  DISPLAY=:N WLR_BACKENDS=x11 WLR_RENDERER=pixman sway -c tests-sway.conf &   (:N: a hidden X server)
   DESKTOP_LIVE=1 pytest -m "live and wayland"
+Not WLR_BACKENDS=headless: without input devices its seat has no pointer, so clicks reach no app.
 The sway config must use `default_border none`: the GTK window then fills the output with no title
 bar, so window rect + widget offset inside the window = screen position.
 

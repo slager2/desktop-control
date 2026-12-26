@@ -63,8 +63,13 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            xvfb openbox dbus-x11 at-spi2-core libatk-adaptor python3-pyatspi python3-tk \
+            xvfb metacity dbus-x11 at-spi2-core libatk-adaptor python3-pyatspi python3-tk \
+            gir1.2-gtk-3.0 gir1.2-gtk-4.0 \
             xdotool xclip wmctrl x11-utils libgtk-3-bin libxss1 zenity fonts-dejavu-core
+          # Without these the GTK tests skip themselves and the job checks almost nothing: fail here instead.
+          for v in 3.0 4.0; do
+            /usr/bin/python3 -c "import gi, pyatspi; gi.require_version('Gtk', '$v'); from gi.repository import Gtk"
+          done
       - run: pip install -e ".[all]" pytest pytest-timeout ruff
       # rapidocr keeps its downloaded models inside its own package directory.
       - name: Locate OCR model dir
@@ -81,10 +86,12 @@ jobs:
         with:
           path: ${{ steps.ocr.outputs.dir }}
           key: rapidocr-models-${{ runner.os }}-${{ steps.ocr.outputs.ver }}-eslav-v5
-      - name: Live tests under Xvfb + openbox + AT-SPI
+      - name: Live tests under Xvfb + metacity + AT-SPI
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1920x1080x24" bash -euc '
-            openbox &
+            # metacity, not openbox: it composites and supports _GTK_FRAME_EXTENTS, so GTK windows with
+            # client-side decorations get a real shadow (test_x11_live_coords needs one)
+            metacity --composite &
             # wmctrl fails (empty stderr) until the WM has set up EWMH: wait for it
             for i in $(seq 1 50); do wmctrl -m >/dev/null 2>&1 && break; sleep 0.2; done
             wmctrl -m
@@ -96,19 +103,18 @@ jobs:
           '
 
   live-sway:
-    # Wayland smoke tests (tests/test_wayland_live.py) under a headless sway: grim screenshot, a
-    # click on a GTK3 button, Cyrillic typing into a GTK entry through wtype, and scroll.
-    # continue-on-error for now: headless sway with no input devices is new here and its seat
-    # cursor/virtual keyboard behaviour on GitHub runners is not proven yet. Make it blocking once
-    # it has been green for a while.
+    # Wayland smoke tests (tests/test_wayland_live.py) under sway: grim screenshot, a click on a
+    # GTK3 button, Cyrillic typing into a GTK entry, and scroll.
+    # sway runs nested in Xvfb: the X11 backend gives its seat a pointer. With the headless backend
+    # and no input devices the seat has none, and no app ever sees a click.
+    # continue-on-error for now. Make it blocking once it has been green for a while.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
     env:
       DESKTOP_LIVE: "1"
       XDG_SESSION_TYPE: wayland
-      WLR_BACKENDS: headless
-      WLR_LIBINPUT_NO_DEVICES: "1"
+      WLR_BACKENDS: x11
       WLR_RENDERER: pixman  # no GPU on the runner: software rendering, no Mesa needed
     steps:
       - uses: actions/checkout@v4
@@ -121,9 +127,9 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            sway wtype grim wl-clipboard foot python3-gi gir1.2-gtk-3.0 dbus fonts-dejavu-core
+            xvfb sway wtype grim wl-clipboard foot python3-gi gir1.2-gtk-3.0 dbus fonts-dejavu-core
       - run: pip install -e ".[all]" pytest pytest-timeout ruff
-      - name: Wayland live tests under headless sway
+      - name: Wayland live tests under sway in Xvfb
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
           unset DISPLAY
@@ -132,7 +138,7 @@ jobs:
           printf '%s\n' 'default_border none' 'default_floating_border none' 'focus_follows_mouse no' \
             'output * bg #303030 solid_color' > "$cfg"
           dbus-run-session -- bash -euc '
-            sway -c "$0" > "$RUNNER_TEMP/sway.log" 2>&1 &
+            xvfb-run -a -s "-screen 0 1280x800x24" sway -c "$0" > "$RUNNER_TEMP/sway.log" 2>&1 &
             for i in $(seq 1 50); do
               sock=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock 2>/dev/null | head -1 || true)
               wl=$(cd "$XDG_RUNTIME_DIR" && ls wayland-* 2>/dev/null | grep -v lock | head -1 || true)
@@ -142,6 +148,7 @@ jobs:
             [ -n "$sock" ] && [ -n "$wl" ] || { echo "sway did not start"; cat "$RUNNER_TEMP/sway.log"; exit 1; }
             export SWAYSOCK="$sock" WAYLAND_DISPLAY="$wl"
             swaymsg -t get_outputs
+            swaymsg -r -t get_seats  # capabilities must include the pointer (bit 1)
             pytest -v -m "live and wayland" -rs --timeout=120 || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
           ' "$cfg"
 
@@ -159,7 +166,8 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[all]" pytest pytest-timeout ruff
-      - run: pytest -v -m "live and not wayland" -rs --timeout=120
+      # -u and faulthandler: run 51847631286 exited 1 right after the last test and its summary was lost
+      - run: python -u -X faulthandler -m pytest -v -m "live and not wayland" -rs --timeout=120
 
   live-macos:
     # Expected to fail: GitHub macOS runners have no Screen Recording / Accessibility grant
