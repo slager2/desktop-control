@@ -49,8 +49,8 @@ REQ_ENV = {"env": os.environ}
 # and act replies then carry "coords": "window".
 # Words that mark a secret field (GTK 4 heuristic). Short ones only as whole words: "PIN" is not in
 # "Spinning" or "Shipping". Plain "код" and "ключ" are left out on purpose: they would
-# hit "почтовый код" and "ключевые слова".
-SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|токен|secret|секрет|api[_ -]?key"
+# hit "почтовый код" and "ключевые слова". "Секретарь" is a job, not a secret.
+SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|токен|secret(?!ar)|секрет(?!ар)|api[_ -]?key"
                     r"|\botp\b|\btotp\b|\b2fa\b|\bcvv\b|\bcvc\b|одноразов|код подтверждения", re.IGNORECASE)
 STATES = [
     ("focused", pyatspi.STATE_FOCUSED), ("checked", pyatspi.STATE_CHECKED),

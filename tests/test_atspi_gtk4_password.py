@@ -169,7 +169,7 @@ def test_secret_words_match(atspi, label):
 @pytest.mark.parametrize("label", [
     "Код", "Почтовый код", "Код города", "Промокод", "Ключевые слова", "Ключ", "Ключ доступа",
     "Laptop", "Options", "Adopt", "Capital", "Keyboard", "Map key", "Therapist", "Подтверждение заказа",
-    "Spinning", "Shipping", "Город", "Поиск", "",
+    "Spinning", "Shipping", "Город", "Поиск", "Секретарь", "ФИО секретаря", "Secretary", "",
 ])
 def test_ordinary_words_do_not_match(atspi, label):
     assert not atspi.SECRET.search(label)
