@@ -97,15 +97,17 @@ def chrome(tmp_path_factory):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         server.set_backend(None)
-        end = time.monotonic() + 25
+        end, why = time.monotonic() + 25, ""
         while True:
             try:
                 if page.last and server.load_tree("dc-html-test", "Editor")["items"]:
                     break
-            except BackendError:
-                pass
+                why = "no Editor field in the accessibility tree"
+            except BackendError as e:
+                why = str(e)
             if time.monotonic() > end:
-                pytest.skip("Chrome did not show the page in 25 s")
+                pytest.skip(f"Chrome did not show the page in 25 s: exit code {p.poll()}, page script "
+                            f"{'ran' if page.last else 'did not run'}, {why}")
             time.sleep(0.3)
         yield page
     finally:
