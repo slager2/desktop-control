@@ -19,7 +19,7 @@ Each row says only what has actually been checked.
 |---|---|---|
 | Linux X11 | XTest and Xlib in-process (xdotool, wmctrl/xprop as fallback), xclip, AT-SPI | **live**: 30 live tests in a nested X server (clicks, typing, accessibility actions, GTK 3/4 coordinates, password fields, OCR), plus CI under Xvfb |
 | Linux Wayland, KDE Plasma 6 | dotool (mouse), kdotool (cursor, windows), ydotool (keys), spectacle, AT-SPI | **unit tests only** for the dotool/kdotool mouse path. A field test on KDE showed the old ydotool path always landed at (0, 0), and a manual dotool click hit the target exactly. Acceptance on real KDE is pending |
-| Linux Wayland, sway | wtype, grim, swaymsg, AT-SPI | unit tests. A headless sway job exists in CI but is not yet passing |
+| Linux Wayland, sway | virtual pointer (`zwlr_virtual_pointer_v1`), wtype, grim, swaymsg, AT-SPI | **live** in a nested sway 1.9: clicks, drag, scroll in 4 directions, Cyrillic typing, HTML clipboard. On a compositor without that protocol drag is refused, and so is scroll without dotool |
 | Linux Wayland, Hyprland, GNOME | hyprctl / portal, dotool or ydotool | not checked |
 | Windows 10/11 | SendInput, UI Automation | **experimental**: CI live tests on a Windows runner (mouse, click, Cyrillic typing) |
 | macOS 12+ | Quartz events, AX API | **experimental**: CI live tests pass for the mouse; window titles need Screen Recording, which CI lacks |
@@ -214,6 +214,6 @@ your working desktop.
 CI runs:
 - unit tests on Linux, Windows and macOS;
 - live tests under Xvfb on Linux and on the Windows runner;
-- an experimental headless sway job.
+- live tests under a nested sway (Wayland).
 
 MIT

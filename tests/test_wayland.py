@@ -31,6 +31,10 @@ def no_real_processes(monkeypatch):
     for k in COMPOSITOR_ENV:
         monkeypatch.delenv(k, raising=False)
 
+    def no_compositor():
+        raise wl.PointerError("no compositor in unit tests")
+    monkeypatch.setattr(wl, "VirtualPointer", no_compositor)
+
 
 def make(monkeypatch, compositor: str) -> wl.WaylandBackend:
     env = {"hyprland": {"HYPRLAND_INSTANCE_SIGNATURE": "abc"}, "sway": {"SWAYSOCK": "/run/sway.sock"},

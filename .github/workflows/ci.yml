@@ -104,13 +104,11 @@ jobs:
 
   live-sway:
     # Wayland smoke tests (tests/test_wayland_live.py) under sway: grim screenshot, a click on a
-    # GTK3 button, Cyrillic typing into a GTK entry, and scroll.
+    # GTK3 button, Cyrillic typing into a GTK entry, scroll in 4 directions, drag, the clipboard.
     # sway runs nested in Xvfb: the X11 backend gives its seat a pointer. With the headless backend
     # and no input devices the seat has none, and no app ever sees a click.
-    # continue-on-error for now. Make it blocking once it has been green for a while.
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    continue-on-error: true
     env:
       DESKTOP_LIVE: "1"
       XDG_SESSION_TYPE: wayland
