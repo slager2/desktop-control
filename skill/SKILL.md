@@ -39,7 +39,9 @@ with a human, so be precise and brief, and stop when they take over.
    you must look yourself.
    `new window: "Save changes?" (active)` means the next key or text goes there: deal with it first.
 4. **Chain** steps you are sure of with `batch([...])`. Element numbers inside a batch refer to
-   the list you had *before* the batch, and the batch stops at the first error.
+   the list you had *before* the batch, and the batch stops at the first error. To fill a form in one
+   call, name the fields: `{"tool": "wait_for", "text": "Subject"}`, then
+   `{"tool": "ui_set_text", "query": "Subject", "text": "..."}` (exactly one field must match).
 
 Outside a batch, element numbers from `ui_find`, `find_text` and marks expire after any action.
 Get fresh ones before the next `ui_click`.

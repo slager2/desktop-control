@@ -61,6 +61,7 @@ MAX_BATCH = 50  # actions in one batch
 MAX_REPEAT = 50  # key(repeat=...)
 MAX_WAIT = 30.0  # wait(seconds=...)
 MAX_BATCH_WAIT = 10.0  # a wait step inside batch
+MAX_BATCH_WAITS = 60.0  # all wait and wait_for steps of one batch together
 NO_GUARD_NOTE = " (note: on this system the pause on human takeover does not work)"
 
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -769,6 +770,78 @@ def tree_item(index: int) -> tuple[dict, dict]:
     return t["items"][index - 1], t["win"]
 
 
+FIELD_ROLES = {"entry", "text", "password text", "spin button", "combo box"}
+MAX_LISTED = 10  # elements named in an error
+
+
+def check_target(index: int | None, query: str, role: str, window: str = "", ocr: bool = False) -> None:
+    """An element is given either by its number or by query/role, never both or neither."""
+    if index is not None and (query or role or window or ocr):
+        raise BackendError("give index, or query/role/window, not both")
+    if index is None and not (query or role):
+        raise BackendError("give index or query/role")
+    if ocr and (role or not query):
+        raise BackendError("ocr=true finds text only: give query without role")
+
+
+def is_field(it: dict) -> bool:
+    return it.get("kind") == "editor" or it["role"] in FIELD_ROLES or "editable" in it.get("states", [])
+
+
+def the_target(index: int | None, query: str, role: str, window: str, ocr: bool = False, field: bool = False) -> tuple[dict, dict]:
+    """The element an action works on, and its window: number `index` of the last list, or the only one
+    that matches query (in the name, or the label of a field without one: exactly, else a part of it) and
+    role right now. field: only fields count. ocr: the screen text may be read if the tree has no match."""
+    if index is not None:
+        return tree_item(index)
+    w = find_window(window)
+    what = " ".join(x for x in ("field" if field else "element", role, f'"{query}"' if query else "") if x)
+
+    def only(items: list[dict], total: int, plain=str.casefold) -> dict | None:
+        q = plain(query)
+        found = [i for i in items if q in plain(name_of(i)) and (not field or is_field(i))]
+        found = [i for i in found if plain(name_of(i)) == q] or found
+        cut = total > len(items)  # more matches than the backend lists: the rest was not looked at
+        if len(found) == 1 and not cut:
+            return found[0]
+        if found or cut:
+            raise BackendError(f"{total if cut else len(found)} matches for {what}, exactly one is needed: "
+                               f"{listed(found or items)}. Make query or role more precise, or use ui_find and index")
+        return None
+    error = ""
+    try:
+        r = backend().a11y_tree(w, query, role)
+        it = only(r["items"], r["total"])
+    except BackendError as e:
+        if not ocr or "matches for" in str(e):
+            raise
+        it, error = None, f" ({e})"
+    if it is None and ocr:
+        if not OCR.available():
+            raise BackendError(f"no {what} in the accessibility tree{error}, and OCR is not installed (see doctor)")
+        if not ensure_active(w):  # the text of whatever covers the window would be read
+            raise BackendError(f'could not confirm that window "{w["title"]}" is active: its text was not read')
+        w = next((x for x in backend().windows() if x["id"] == w["id"]), w)
+        it = only(*ocr_items(query, (w["x"], w["y"], w["w"], w["h"])), OCR.fold)
+    check_cancel()  # the search may have taken a while
+    guard()
+    if it is None:
+        note = ""
+        if field:
+            there = [i for i in backend().a11y_tree(w)["items"] if is_field(i)]
+            named = [i for i in there if name_of(i)]
+            note = f". Fields there: {listed(named)}" if named else ""
+            if len(named) < len(there):
+                note += f". {len(there) - len(named)} fields without a name: use ui_find and index for them"
+        raise BackendError(f'no {what} in window "{w["title"]}"{error}{note}')
+    return it, w
+
+
+def listed(items: list[dict]) -> str:
+    rows = [f'{it.get("kind") or it["role"]} "{name_of(it)}"' for it in items[:MAX_LISTED]]
+    return ", ".join(rows) + (f" and {len(items) - MAX_LISTED} more" if len(items) > MAX_LISTED else "")
+
+
 def load_marks(v: dict, win: dict | None = None) -> tuple[dict | None, str, dict | None]:
     """The numbered element list of screenshot(marks=True) for view v: the active window's (or win's)
     accessibility tree, OCR text boxes when there is no tree, plus OCR of the page of a
@@ -1433,17 +1506,21 @@ def ui_find(query: str = "", role: str = "", window: str = "") -> str:
 
 
 @tool(ACT)
-def ui_click(index: int, button: str = "left", clicks: int = 1, look: bool = False, marks: bool = False):
+def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, look: bool = False, marks: bool = False,
+             query: str = "", role: str = "", window: str = "", ocr: bool = False):
     """Activate element number `index` from the last ui_find / find_text / screenshot(marks=True):
     the element's own accessible action, or a mouse click at its center (always for OCR text).
     button: left|right|middle, clicks: 1-3. Anything but a single left click (e.g. a context menu
     with button="right", or clicks=2 to open) is done with the mouse at the element's center.
-    look=True returns a screenshot after; marks=True numbers it for the next ui_click."""
+    look=True returns a screenshot after; marks=True numbers it for the next ui_click.
+    Instead of index: query (the name, or a part of it), role, window, as in ui_find; exactly one element
+    must match. ocr=True also looks for query in the text on the screen."""
     if button not in BUTTONS:
         raise BackendError("button: left, right or middle")
+    check_target(index, query, role, window, ocr)
     clicks = max(1, min(clicks, 3))
     before("ui_click")
-    it, w = tree_item(index)
+    it, w = the_target(index, query, role, window, ocr)
     if it["role"] == "password text":
         raise BackendError("password field: the human must fill it")
     how = "" if (button, clicks) == ("left", 1) else f" {button}×{clicks}"
@@ -1501,7 +1578,8 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
 
 
 @tool(ACT)
-def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False, html: str = ""):
+def ui_set_text(index: int | None = None, text: str | None = None, enter: bool = False, look: bool = False, html: str = "",
+                query: str = "", role: str = "", window: str = ""):
     """Replace the text of field number `index` (from ui_find) through the accessibility API and
     read it back. Works with any language. Refuses password fields. A browser field that cannot be
     written that way is focused, selected and typed into instead ("typed via keyboard" in the reply).
@@ -1509,11 +1587,22 @@ def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False, 
     the field confirmed it has keyboard focus; otherwise the reply says Enter was NOT pressed.
     html: replace the content of a rich-text field with this HTML (the way to fill in tables); `text` is
     then its plain-text form (empty = made from the HTML). This one focuses the field and pastes through
-    the clipboard, which is restored; the reply says what was verified and what was not. Linux only, up to 1 MB."""
-    check_html(html)
+    the clipboard, which is restored; the reply says what was verified and what was not. Linux only, up to 1 MB.
+    Instead of index: query (the field's name or label, or a part of it), role, window, as in ui_find;
+    exactly one field must match. text is required ("" clears the field)."""
+    check_target(index, query, role, window)
+    text = check_text(text, html)
     before()
-    it, w = tree_item(index)
+    it, w = the_target(index, query, role, window, field=True)
     return after(look, set_field(w, it, text, html, enter))
+
+
+def check_text(text: str | None, html: str) -> str:
+    """A forgotten text must not empty the field."""
+    if text is None and not html:
+        raise BackendError('ui_set_text: missing text ("" clears the field)')
+    check_html(html)
+    return text or ""
 
 
 def set_field(w: dict, it: dict, text: str, html: str = "", enter: bool = False) -> str:
@@ -1620,6 +1709,7 @@ def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
 
 BATCHABLE = {"click": click, "move_mouse": move_mouse, "drag": drag, "scroll": scroll, "type_text": type_text,
              "key": key, "focus_window": focus_window, "ui_click": ui_click, "ui_set_text": ui_set_text}
+BATCH_WAITS = ("wait", "wait_for")
 
 
 def type_ok(v, hint) -> bool:
@@ -1650,6 +1740,7 @@ def check_batch(actions) -> None:
         raise BackendError("actions: a list of steps")
     if len(actions) > MAX_BATCH:
         raise BackendError(f"batch takes at most {MAX_BATCH} actions, got {len(actions)}: nothing was done")
+    waits = 0.0
     for n, a in enumerate(actions, 1):
         where = f"batch, step {n}"
         if not isinstance(a, dict) or not isinstance(a.get("tool"), str):
@@ -1661,10 +1752,13 @@ def check_batch(actions) -> None:
             if extra:
                 raise BackendError(f"{where} (wait): unexpected parameters {sorted(extra)}: nothing was done")
             check_wait(args.get("seconds", 1), MAX_BATCH_WAIT, f"{where}: ")
+            waits += args.get("seconds", 1)
+            if waits > MAX_BATCH_WAITS:
+                raise BackendError(f"{where}: a batch may wait {MAX_BATCH_WAITS:g} s in all: nothing was done")
             continue
-        fn = BATCHABLE.get(name)
+        fn = wait_for if name == "wait_for" else BATCHABLE.get(name)
         if fn is None:
-            raise BackendError(f"{where}: not allowed in batch: {name} (allowed: {', '.join(sorted(BATCHABLE))}, wait): "
+            raise BackendError(f"{where}: not allowed in batch: {name} (allowed: {', '.join(sorted((*BATCHABLE, *BATCH_WAITS)))}): "
                                "nothing was done")
         params = inspect.signature(fn).parameters
         hints = typing.get_type_hints(fn)
@@ -1681,6 +1775,17 @@ def check_batch(actions) -> None:
             raise BackendError(f"{where} ({name}): missing {', '.join(missing)}: nothing was done")
         if name == "key" and not 1 <= args.get("repeat", 1) <= MAX_REPEAT:
             raise BackendError(f"{where} (key): repeat must be 1 to {MAX_REPEAT}: nothing was done")
+        try:
+            if name in ("ui_click", "ui_set_text"):
+                check_target(args.get("index"), *(args.get(k, "") for k in ("query", "role", "window")), args.get("ocr", False))
+            if name == "ui_set_text":
+                check_text(args.get("text"), args.get("html", ""))
+            elif name == "type_text":
+                check_html(args.get("html", ""))
+            elif name == "wait_for":
+                check_wait_for(args.get("text", ""), args.get("role", ""), args.get("timeout", 5.0))
+        except BackendError as e:
+            raise BackendError(f"{where} ({name}): {e}: nothing was done")
 
 
 @tool(ACT)
@@ -1688,13 +1793,17 @@ def batch(actions: list[dict], look: bool = True):
     """Run several actions in one call, stopping at the first error or human takeover.
     actions: [{"tool": "click", "x": 10, "y": 20}, {"tool": "wait", "seconds": 0.5},
     {"tool": "type_text", "text": "привет", "enter": true}]. Allowed tools: click, move_mouse, drag,
-    scroll, type_text, key, focus_window, ui_click, ui_set_text, wait.
+    scroll, type_text, key, focus_window, ui_click, ui_set_text, wait, wait_for.
+    To fill a form in one call, name the elements instead of numbering them; the search happens when the
+    step runs and must find exactly one: [{"tool": "wait_for", "text": "Subject", "timeout": 10},
+    {"tool": "ui_set_text", "query": "Subject", "text": "Algebra"}, {"tool": "ui_click", "query": "Save"}].
+    wait_for stops the batch if it does not get what it waits for; all waits together: 60 s at most.
     Element indexes in ui_click/ui_set_text steps refer to the list from BEFORE the batch (the last
     ui_find / find_text / screenshot(marks=True)), even after earlier steps; the list expires when
     the batch ends. Use only for steps whose outcome you are sure of; returns one screenshot at the
     end when look=True."""
     check_batch(actions)
-    log = []
+    log, waited = [], 0.0
     late_window_news()
     _state["batch"], _state["batch_tree"] = True, _state["tree"]
     try:
@@ -1705,9 +1814,24 @@ def batch(actions: list[dict], look: bool = True):
                 log.append(f"{n}. cancelled by the client, the remaining steps were not run")
                 break
             try:
-                if name == "wait":
-                    nap(float(a.get("seconds", 1)))
-                    log.append(f"{n}. wait {a.get('seconds', 1)} s")
+                if name in BATCH_WAITS:
+                    left, t0 = MAX_BATCH_WAITS - waited, _wait_clock()
+                    want = float(a.get("seconds", 1) if name == "wait" else a.get("timeout", 5.0))
+                    spent = f"the {MAX_BATCH_WAITS:g} s a batch may wait are used up"
+                    if left <= 0 or (name == "wait" and want > left):
+                        raise BackendError(spent)
+                    if name == "wait":
+                        nap(want)
+                        waited += want
+                        log.append(f"{n}. wait {a.get('seconds', 1)} s")
+                        continue
+                    a.pop("look", None)
+                    ok, text = wait_look(**{**a, "timeout": min(want, left)})
+                    _state["tree"] = None  # its numbers are not for this batch and expire with it
+                    waited += max(0.0, _wait_clock() - t0)
+                    if not ok:
+                        raise BackendError(text.splitlines()[0] + (f"; {spent}" if want > left else ""))
+                    log.append(f"{n}. wait_for: {text.splitlines()[0]}")
                     continue
                 fn = BATCHABLE.get(name)
                 if fn is None:
@@ -1718,7 +1842,7 @@ def batch(actions: list[dict], look: bool = True):
                 log.append(f"{n}. ERROR in {name}: {e}. The remaining steps were skipped.")
                 break
     finally:
-        # every action step already cleared _state["tree"], so the numbers expire here
+        # every action and wait_for step already cleared _state["tree"], so the numbers expire here
         _state["batch"], _state["batch_tree"] = False, None
     def finish() -> str:
         news = (take_late_news() + "; " + window_news()).strip("; ")  # opened during a wait at the end
@@ -1755,10 +1879,21 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
     matches, ready for ui_click, or "not found". gone=True waits until it disappears instead (a
     spinner, a "Saving..." label); "was not present" means it was never seen. Stops if the human
     takes over."""
+    return wait_look(text, role, window, timeout, x0, y0, x1, y1, gone)[1]
+
+
+def check_wait_for(text: str, role: str, timeout: float) -> None:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_WAIT:
         raise BackendError(f"wait_for: timeout must be 0 to {MAX_WAIT:g} s, not {timeout!r}")
     if not text and not role:
         raise BackendError("wait_for: give text or role (or both)")
+
+
+def wait_look(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
+              x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
+              gone: bool = False) -> tuple[bool, str]:
+    """wait_for as (whether it got what it waited for, the reply)."""
+    check_wait_for(text, role, timeout)
     region = None
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
@@ -1777,13 +1912,13 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
             if items:
                 if region is not None:
                     t["items"], t["total"] = items, len(items)
-                return f"found after {elapsed:.1f} s\n" + format_tree(t)
+                return True, f"found after {elapsed:.1f} s\n" + format_tree(t)
         except BackendError as e:
             tree_error = str(e)
         if use_ocr:
             t = load_ocr(text, region)
             if t["items"]:
-                return f"found after {elapsed:.1f} s\n" + format_tree(t)
+                return True, f"found after {elapsed:.1f} s\n" + format_tree(t)
         _state["tree"] = None
         elapsed = max(_wait_clock() - t0, napped)
         if elapsed >= timeout:
@@ -1794,13 +1929,13 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
     what = " ".join(x for x in (f'"{text}"' if text else "", role) if x)
     note = f" (accessibility tree: {tree_error})" if tree_error else ""
     how = "accessibility tree or OCR" if use_ocr else "accessibility tree"
-    return f"{what} not found within {timeout:g} s ({how}){note}: take a screenshot to see what is there"
+    return False, f"{what} not found within {timeout:g} s ({how}){note}: take a screenshot to see what is there"
 
 
 GONE_LOOKS = 2  # looks in a row without the element before it counts as gone
 
 
-def wait_gone(text: str, role: str, window: str, timeout: float, region: tuple[int, int, int, int] | None) -> str:
+def wait_gone(text: str, role: str, window: str, timeout: float, region: tuple[int, int, int, int] | None) -> tuple[bool, str]:
     """wait_for(gone=True). The window is fixed at the start, by id. The first look that sees the element
     decides how it is followed: in the tree, or with OCR when only that saw it. A failed read says nothing;
     a closed window means gone, since it was there at the start."""
@@ -1852,22 +1987,22 @@ def wait_gone(text: str, role: str, window: str, timeout: float, region: tuple[i
         if missing >= GONE_LOOKS:
             if not by:
                 note = f" (accessibility tree: {tree_error})" if tree_error else ""
-                return (f"{what} was not present: not seen even once ({'accessibility tree or OCR' if use_ocr else 'accessibility tree'})"
-                        f"{note}. Check the text, role and window, or it was gone before the first look")
+                return False, (f"{what} was not present: not seen even once ({'accessibility tree or OCR' if use_ocr else 'accessibility tree'})"
+                               f"{note}. Check the text, role and window, or it was gone before the first look")
             if closed:
-                return f'{what} is gone after {elapsed:.1f} s: window "{win["title"]}" was closed'
-            return f"{what} is gone after {elapsed:.1f} s" + (" (no longer read on the screen, OCR)" if by == "OCR" else "")
+                return True, f'{what} is gone after {elapsed:.1f} s: window "{win["title"]}" was closed'
+            return True, f"{what} is gone after {elapsed:.1f} s" + (" (no longer read on the screen, OCR)" if by == "OCR" else "")
         if elapsed >= timeout and not 0 < missing < GONE_LOOKS:  # a first miss gets its second look
             break
         step = min(WAIT_FOR_POLL, timeout - elapsed) if elapsed < timeout else WAIT_FOR_POLL
         nap(step)
         napped += step
     if error:
-        return f"{what}: NOT confirmed within {timeout:g} s, the last look failed ({error})"
+        return False, f"{what}: NOT confirmed within {timeout:g} s, the last look failed ({error})"
     ocr = by == "OCR"
     shown = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0} if ocr else win
     _state["tree"] = {"win": shown, "items": items, "total": len(items), "window": shown["title"]}
-    return f"{what} is still there after {timeout:g} s\n" + format_tree(_state["tree"])
+    return False, f"{what} is still there after {timeout:g} s\n" + format_tree(_state["tree"])
 
 
 @tool(READ)

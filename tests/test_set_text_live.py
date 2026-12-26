@@ -31,11 +31,12 @@ $('phone').oninput = () => { const d = $('phone').value.replace(/\\D/g, ''); $('
 function state() {
   const s = {ed: $('ed').innerText, keys, submits, focus: document.activeElement.id}
   for (const i of ids) s[i] = $(i).value
+  s.done = done
   return s
 }
 setInterval(() => fetch('/state', {method: 'POST', body: JSON.stringify(state())}), 100)
 let done = 0
-setInterval(async () => { const c = await (await fetch('/cmd')).json(); if (c.n > done) { done = c.n; eval(c.js) } }, 80)
+setInterval(async () => { const c = await (await fetch('/cmd')).json(); if (c.n > done) { eval(c.js); done = c.n } }, 80)
 </script>"""
 
 

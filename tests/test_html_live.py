@@ -78,7 +78,7 @@ class Page:
     def state(self) -> dict:
         """The page as it is now: a report sent after the page answered this very call, however slow it is."""
         self.js("")
-        return self.last
+        return {k: v for k, v in self.last.items() if k != "done"}
 
     def js(self, code: str) -> None:
         self.cmd = {"n": self.cmd["n"] + 1, "js": code}
@@ -86,6 +86,8 @@ class Page:
         while self.last.get("done", 0) < self.cmd["n"]:
             assert time.monotonic() < end, "the page does not answer"
             time.sleep(0.02)
+        if code:
+            time.sleep(0.3)  # the accessibility tree follows the page a moment later
 
 
 SEEN = """
