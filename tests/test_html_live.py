@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import pytest
 
 import desktop_control.server as server
 from desktop_control.backends.base import BackendError
+from desktop_control.backends.x11 import A11Y_ENV
 
 CHROME = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
 pytestmark = [pytest.mark.live,
@@ -115,7 +117,9 @@ def chrome(tmp_path_factory):
                           # no "Chrome is outdated" bubble: it takes the keyboard focus a second after the start
                           "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT",
                           "--window-size=1000,800", f"--app={page.url}"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         # what launch(accessibility=True) sets: without it, and with accessibility off in the
+                         # session (a CI runner), Chrome never joins the accessibility bus
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, **A11Y_ENV})
     try:
         server.set_backend(None)
         end, why = time.monotonic() + 25, ""
