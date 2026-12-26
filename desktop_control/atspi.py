@@ -197,13 +197,19 @@ def _labels(node):
         for i in range(idx - 1, max(-1, idx - 8), -1):
             try:
                 sib = parent.getChildAtIndex(i)
-                if sib is not None and sib.getRoleName() == "label":
+                if sib is not None and role_of(sib) == "label":
                     out.append(sib.name or "")
                     return out
             except Exception:
                 continue
         cur = parent
     return out
+
+
+def role_of(node) -> str:
+    """The role name. at-spi2-core 2.60 renamed "push button" to "button": the tools keep the old name."""
+    role = node.getRoleName()
+    return "push button" if role == "button" else role
 
 
 def secret_role(node, role, st):
@@ -228,7 +234,7 @@ def walk(node, path, out, count, match=None):
     count[1] -= 1
     try:
         st = node.getState()
-        role = node.getRoleName()
+        role = role_of(node)
         if path and not st.contains(pyatspi.STATE_SHOWING):
             return
     except Exception:
@@ -288,7 +294,7 @@ def text(node, out, seen, budget):
             return
         parts = []
         st = node.getState()
-        role = secret_role(node, node.getRoleName(), st)
+        role = secret_role(node, role_of(node), st)
         if role != "password text":  # never read a password over D-Bus
             parts.append(node.name or "")
             if not _hide_text(role, st):
@@ -346,7 +352,7 @@ def target(w, req):
     try:
         if node is None or sanitize(node.name, 80) != req.get("name", ""):
             return None
-        if secret_role(node, node.getRoleName(), node.getState()) != req.get("role", ""):
+        if secret_role(node, role_of(node), node.getState()) != req.get("role", ""):
             return None
     except Exception:
         return None
@@ -560,13 +566,13 @@ def _field_rows(node, rows, left):
         child = node.getChildAtIndex(i)
         if child is None:
             continue
-        if child.getRoleName() != "table row":
+        if role_of(child) != "table row":
             _field_rows(child, rows, left)
             continue
         cells = []
         for j in range(child.childCount):
             cell = child.getChildAtIndex(j)
-            if cell is not None and ("cell" in cell.getRoleName() or "header" in cell.getRoleName()):
+            if cell is not None and ("cell" in role_of(cell) or "header" in role_of(cell)):
                 out = []
                 _field_text(cell, out, left)
                 cells.append(" ".join(out))
@@ -579,7 +585,7 @@ def _focused(node, path, left):
     if left[0] < 0:
         return None
     try:
-        st, role = node.getState(), node.getRoleName()
+        st, role = node.getState(), role_of(node)
         if path and not st.contains(pyatspi.STATE_SHOWING):
             return None
         if st.contains(pyatspi.STATE_FOCUSED) and (
@@ -611,7 +617,7 @@ def field(w, a):
             return {"error": "no focused field"}
         node, path = hit[0], ".".join(map(str, hit[1]))
     st = node.getState()
-    role = secret_role(node, node.getRoleName(), st)
+    role = secret_role(node, role_of(node), st)
     # wider than secret_role: on every toolkit a single-line field labelled "token", "PIN"... counts
     secret = role == "password text" or (
         _single_line_field(role, st) and any(SECRET.search(t) for t in _labels(node) if t))

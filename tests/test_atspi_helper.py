@@ -313,3 +313,17 @@ def test_focus_stale_ref_does_not_grab(atspi, monkeypatch, capsys):
     r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[e]),
                 {"path": "0", "role": "entry", "name": "Поле", "ref": "/a/1"}, mode="focus")
     assert r == {"error": "stale"} and e.grabbed == 0
+
+
+# ---------------- role names of at-spi2-core 2.60 ----------------
+
+def test_new_at_spi_button_is_a_push_button(atspi, monkeypatch, capsys):
+    """at-spi2-core 2.60 (Ubuntu 26.04) calls the role "button": it must still be listed and pressed."""
+    b = Node("OK", role="button", actions=("click",))
+    b.path = "/a/1"
+    out = []
+    atspi.walk(Node("Win", children=[b]), [], out, [0, 100])
+    assert [(i["role"], i["name"]) for i in out] == [("push button", "OK")]
+    r = act_req(atspi, monkeypatch, capsys, Node("Win", children=[b]),
+                {"path": "0", "role": "push button", "name": "OK", "ref": "/a/1"})
+    assert r["ok"] is True and b.done == ["click"]
