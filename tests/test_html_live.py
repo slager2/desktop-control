@@ -32,17 +32,16 @@ PAGE = """<!doctype html><meta charset=utf-8><title>dc-html-test</title>
 <div class=e id=raw contenteditable aria-label=Raw>start </div>
 <script>
 const $ = i => document.getElementById(i)
-let keys = 0
+let keys = 0, done = 0
 addEventListener('keydown', e => { if (!['Control', 'Shift'].includes(e.key)) keys++ }, true)
 $('thief').onfocus = () => $('nb').focus()
 function state() {
-  return {ed: $('ed').innerHTML, ta: $('ta').value, nb: $('nb').value, raw: $('raw').innerHTML, keys, focus: document.activeElement.id,
+  return {ed: $('ed').innerHTML, ta: $('ta').value, nb: $('nb').value, raw: $('raw').innerHTML, keys, done, focus: document.activeElement.id,
     rows: [...$('ed').querySelectorAll('tr')].map(r => [...r.cells].map(c => c.innerText.trim())),
     spans: [...$('ed').querySelectorAll('td,th')].map(c => [c.colSpan, c.rowSpan])}
 }
 setInterval(() => fetch('/state', {method: 'POST', body: JSON.stringify(state())}), 100)
-let done = 0
-setInterval(async () => { const c = await (await fetch('/cmd')).json(); if (c.n > done) { done = c.n; eval(c.js) } }, 80)
+setInterval(async () => { const c = await (await fetch('/cmd')).json(); if (c.n > done) { eval(c.js); done = c.n } }, 80)
 </script>"""
 TABLE = "<table><tr><td>Имя</td><td>Год</td></tr><tr><td>Анна</td><td>1990</td></tr></table>"
 OTHER = "<table><tr><th>Город</th><th>Код</th></tr><tr><td>Уфа</td><td>347</td></tr></table>"
@@ -77,12 +76,16 @@ class Page:
         self.url = f"http://127.0.0.1:{self.srv.server_port}/"
 
     def state(self) -> dict:
-        time.sleep(0.35)
+        """The page as it is now: a report sent after the page answered this very call, however slow it is."""
+        self.js("")
         return self.last
 
     def js(self, code: str) -> None:
         self.cmd = {"n": self.cmd["n"] + 1, "js": code}
-        time.sleep(0.4)
+        end = time.monotonic() + 10
+        while self.last.get("done", 0) < self.cmd["n"]:
+            assert time.monotonic() < end, "the page does not answer"
+            time.sleep(0.02)
 
 
 SEEN = """
@@ -176,7 +179,7 @@ def test_table_into_editor_and_again_over_it(chrome):
     assert clip() == "old clipboard"
     out = fill("Editor", OTHER)
     s = chrome.state()
-    assert s["rows"] == [["Город", "Код"], ["Уфа", "347"]], s["ed"]
+    assert s["rows"] == [["Город", "Код"], ["Уфа", "347"]], (out, s["ed"])
     assert "text verified, table rows and cells verified" in out
     assert "Анна" not in s["ed"] and s["nb"] == "keep"
 
