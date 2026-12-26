@@ -107,6 +107,11 @@ class Backend(ABC):
     def windows(self) -> list[dict]:
         """Normal application windows only (no docks/desktop), front-to-back order not required."""
 
+    def covering(self, window: dict) -> list[str] | None:
+        """Titles of the windows that lie over any part of `window`; None when the window order is
+        not known. Raises BackendError if the window is not on the screen at all (another desktop)."""
+        return None
+
     @abstractmethod
     def focus(self, window: dict) -> None:
         """Raise, un-minimize and focus."""

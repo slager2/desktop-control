@@ -29,7 +29,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
-from PIL import ImageDraw, ImageFont
+from PIL import ImageChops, ImageDraw, ImageFont
 
 from . import html_text as H
 from . import keys as K
@@ -81,7 +81,7 @@ _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
 _FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "last_pos": None,
-          "kind": None, "before": None, "noise": None, "frame": None,
+          "kind": None, "before": None, "noise": None, "frame": None, "shot": None,
           "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None,
           "released": False}
 _state: dict = dict(_FRESH)
@@ -685,8 +685,8 @@ def tree_item(index: int) -> tuple[dict, dict]:
     return t["items"][index - 1], t["win"]
 
 
-def load_marks(v: dict) -> tuple[dict | None, str, dict | None]:
-    """The numbered element list of screenshot(marks=True) for view v: the active window's
+def load_marks(v: dict, win: dict | None = None) -> tuple[dict | None, str, dict | None]:
+    """The numbered element list of screenshot(marks=True) for view v: the active window's (or win's)
     accessibility tree, OCR text boxes when there is no tree, plus OCR of the page of a
     Chromium/Electron window without page accessibility. Sets _state["tree"] (valid for
     ui_click). Returns (list or None, text to add to the reply, the active window if it was
@@ -694,12 +694,12 @@ def load_marks(v: dict) -> tuple[dict | None, str, dict | None]:
     info = ""
     t = active = None
     try:
-        t = load_tree("")
-        active = t["win"]
+        t = load_tree(win["id"] if win else "")
+        active = None if win else t["win"]
     except BackendError as e:
         info += f"\naccessibility tree: {e}"
     if (t is None or not t["items"]) and OCR.available():
-        t = load_ocr()
+        t = load_ocr(region=(win["x"], win["y"], win["w"], win["h"]) if win else None)
         info += "\nno accessibility tree, marks come from recognized text (OCR)"
     elif t is not None and OCR.available():
         region = chromium_content_region(t)
@@ -725,11 +725,27 @@ def load_marks(v: dict) -> tuple[dict | None, str, dict | None]:
     return t, info, active
 
 
+def window_on_screen(window: str) -> tuple[dict, str]:
+    """The window to show in screenshot(window=...) and what is uncertain about it. Only looks: the
+    window is not brought forward. Raises when there is nothing of it to see."""
+    w = find_window("" if window.casefold() == "active" else window)
+    if w["hidden"]:
+        raise BackendError(f'window "{w["title"]}" is minimized or on another desktop: focus_window brings it back')
+    notes = "" if w["hidden"] is False else "; it is not known whether it is minimized: check that the picture shows it"
+    over = backend().covering(w)
+    if over is None:
+        notes += "; the window order is not known here: other windows may cover it"
+    elif over:
+        notes += "; partly or fully covered by " + ", ".join(f'"{t}"' for t in over[:3]) + " (the picture shows what is on top)"
+    return w, notes
+
+
 # ================= tools: looking =================
 
 @tool(READ)
 def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = None,
-               x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None):
+               x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
+               window: str = "", skip_if_unchanged: bool = False):
     """Capture the screen. The red circle is the mouse cursor; every other tool takes pixels of
     this image. grid=True overlays a labeled 100px grid. marks=True numbers the clickable elements
     of the active window (accessibility tree; falls back to OCR text boxes, drawn green, when the
@@ -737,34 +753,66 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     default = the screen of the window last brought forward by focus_window, else the screen with
     the cursor. x0,y0,x1,y1 (coordinates of the full screenshot) return
     only that part, to save tokens when watching one area; coordinates stay those of the full
-    screenshot (use zoom to read small text)."""
+    screenshot (use zoom to read small text). window ("active", an id or part of the title) returns
+    only that window in the same way, as it is on the screen: it is not brought forward.
+    skip_if_unchanged=True answers with a line of text instead of the picture when it would be
+    exactly the previous screenshot; use it only while you still have that one."""
+    win = None
+    if window:
+        if any(c is not None for c in (x0, y0, x1, y1)):
+            raise BackendError("give window or x0,y0,x1,y1, not both")
+        win, covered = window_on_screen(window)
     if monitor is None:
-        monitor = _state["next_monitor"]
-    _state["next_monitor"] = None
-    _state["view"] = pick_view(monitor)
-    v = view()
+        monitor = _state["next_monitor"] if win is None else window_monitor(win)
+    v, crop = pick_view(monitor), None
     full = shot_size(v)
+    if win:
+        try:
+            crop = crop_box(*to_shot(v, win["x"], win["y"]), *to_shot(v, win["x"] + win["w"], win["y"] + win["h"]), full)
+        except BackendError:
+            raise BackendError(f'window "{win["title"]}" is not on monitor {v["monitor"]}')
+    _state["next_monitor"], _state["view"] = None, v
     info = (f'{backend().name}, monitor {v["monitor"]} of {len(backend().monitors()) - 1}, {v["w"]}x{v["h"]}, '
             f'screenshot {full[0]}x{full[1]}')
     if not getattr(backend(), "cursor_is_real", True):
         info += ", cursor position unknown (not marked on the screenshot)"
-    crop = None
     if None not in (x0, y0, x1, y1):
         crop = crop_box(x0, y0, x1, y1, full)
-        info += f"\ncrop ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), coordinates as on the full screenshot"
+    if crop:
+        what = f'window "{win["title"]}"' if win else "crop"
+        info += f"\n{what} ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), coordinates as on the full screenshot"
+        info += covered if win else ""
     img = grab_view()
     items = active = None
+    listed = ""
     if marks:
-        t, note, active = load_marks(v)
-        info += note
+        t, listed, active = load_marks(v, win)
+        info += listed
         if t:
             items = t["items"]
+    last, args = _state["shot"], (v, grid, marks, crop, win and win["id"], listed)
+    _state["shot"] = (img, args)
+    if skip_if_unchanged and last and last[1] == args and same_frame(last[0], img):
+        at = f"; the cursor is now at {cursor_position()}" if getattr(backend(), "cursor_is_real", True) else ""
+        return ("the screen has not changed since the previous screenshot: no picture sent, its coordinates"
+                + (" and numbers" if items else "") + " are still valid" + at)
     try:
         active = active or find_window("")  # marks already looked it up: no second window list
         info += f"\nactive window: \"{active['title']}\""
     except BackendError:
         pass
     return [info, render(grid, items, img, crop)]
+
+
+def window_monitor(w: dict) -> int | None:
+    """The monitor holding the center of window w; None if there is only one or none holds it."""
+    ms = backend().monitors()
+    return monitor_at(ms, w["x"] + w["w"] / 2, w["y"] + w["h"] / 2) if len(ms) > 2 else None
+
+
+def same_frame(a: PILImage.Image, b: PILImage.Image) -> bool:
+    """Every pixel equal (as good as a hash of both, and only paid for when asked)."""
+    return a.size == b.size and a.mode == b.mode and (a is b or ImageChops.difference(a, b).getbbox() is None)
 
 
 @tool(READ)

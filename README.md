@@ -31,7 +31,7 @@ are welcome.
 
 | Tool | What it does |
 |---|---|
-| `screenshot(grid, marks, monitor, x0, y0, x1, y1)` | Screenshot, 1366 px wide by default, with the cursor marked; if the backend can't read the real pointer, no crosshair is drawn and the reply says so. `marks=True` numbers the buttons and fields of the active window, from the accessibility tree or, if the app has none, from OCR (green marks, 120 at most). `grid=True` adds an aiming grid. `x0..y1` return only that crop to save tokens; coordinates stay those of the full screenshot |
+| `screenshot(grid, marks, monitor, x0, y0, x1, y1, window, skip_if_unchanged)` | Screenshot, 1366 px wide by default, with the cursor marked; if the backend can't read the real pointer, no crosshair is drawn and the reply says so. `marks=True` numbers the buttons and fields of the active window, from the accessibility tree or, if the app has none, from OCR (green marks, 120 at most). `grid=True` adds an aiming grid. `x0..y1` return only that crop to save tokens; coordinates stay those of the full screenshot. `window=` crops to one window without bringing it forward and says when it is covered (on X11; elsewhere that the order is unknown). `skip_if_unchanged=True` returns one line of text if the picture would be exactly the previous one |
 | `find_text(query, region)` | OCR: finds text anywhere (browser pages, Electron, games, images) so `ui_click` can press it. Reads Russian and Latin, ignores Latin/Cyrillic lookalike letters, and joins phrases split into adjacent boxes |
 | `zoom` | Shows a region at full resolution |
 | `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. Points outside the latest screenshot are an error |

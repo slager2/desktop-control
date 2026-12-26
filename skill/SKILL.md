@@ -16,6 +16,8 @@ with a human, so be precise and brief, and stop when they take over.
    - `grid=True` adds a 100 px grid for aiming by pixels. `zoom(x0, y0, x1, y1)` reads small text.
    - `screenshot(x0=.., y0=.., x1=.., y1=..)` returns only that part of the screen (cheaper in
      tokens when you only need to check one area). Coordinates stay those of the full screenshot.
+   - `screenshot(window="active")` returns only one window, `skip_if_unchanged=True` no picture at all
+     when nothing changed since the previous screenshot (only while you still have that one).
 2. **Act** with the most robust tool that fits:
    | Goal | Tool |
    |---|---|
