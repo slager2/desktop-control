@@ -3,6 +3,7 @@
 #   python3 -I atspi.py text  PID TITLE [PATH]
 #   python3 -I atspi.py act   PID TITLE PATH ROLE NAME [REF]
 #   python3 -I atspi.py focus PID TITLE PATH ROLE NAME [REF]   (ok only when focus is confirmed)
+#   python3 -I atspi.py field PID TITLE [PATH ROLE NAME [REF]]  (read a field whole; no item: the focused one)
 #   python3 -I atspi.py set   PID TITLE PATH ROLE NAME [REF]   < {"text": "..."}
 # "ref" (from tree items) is the element's D-Bus object path: a mismatch gives {"error": "stale"}.
 # set reads its text ONLY from stdin JSON, so typed text never shows in `ps`; a TEXT in argv (the
@@ -446,6 +447,8 @@ def _handle(argv, stdin, env, find):
         else:
             walk(w, [], out, count)
         return {"window": sanitize(w.name), "items": out, "total": count[0], **tag}
+    if mode == "field":
+        return field(w, list(argv[3:]))
     a = list(argv[3:])
     req = request(mode, a, stdin) if mode != "text" else ({"path": a[0]} if a else request(mode, a, stdin))
     if req.get("error"):
@@ -495,6 +498,138 @@ def _handle(argv, stdin, env, find):
         out.update(x=x, y=y, w=ww, h=hh)
     except Exception:
         pass
+    return out
+
+
+# ---------------- field: one editable element read whole ----------------
+
+FIELD_NODES = 30000    # nodes read below one field (a 200-row table has ~1500)
+FIELD_CHARS = 400000
+OBJ = "\ufffc"          # stands for a child element in the text of its parent
+
+
+def _field_text(node, out, left):
+    """Text of a field in reading order, parts scrolled out of view too (they lack STATE_SHOWING).
+    left = [nodes, characters] still allowed; negative = truncated."""
+    left[0] -= 1
+    if left[0] < 0 or left[1] < 0:
+        return
+    try:
+        t = node.queryText()
+        own = t.getText(0, t.characterCount)
+    except Exception:
+        own = None
+    try:
+        n = node.childCount
+    except Exception:
+        n = 0
+    if own and OBJ not in own or not n:
+        s = own if own is not None else (node.name or "")
+        s = s.replace(OBJ, "")
+        if s:
+            out.append(s)
+            left[1] -= len(s)
+        return
+    # Firefox: text with one mark per child. Chromium: the text runs are children themselves.
+    own = own or ""
+    runs = own.split(OBJ) if own.count(OBJ) == n else [""] * (n + 1)
+    for i in range(n):
+        if runs[i].strip():
+            out.append(runs[i])
+        try:
+            child = node.getChildAtIndex(i)
+        except Exception:
+            child = None
+        if child is None:
+            left[1] = -1  # changed while being read: not the whole text
+        else:
+            _field_text(child, out, left)
+    if runs[n].strip():
+        out.append(runs[n])
+
+
+def _field_rows(node, rows, left):
+    """[[cell text]] of every table row below node."""
+    left[0] -= 1
+    if left[0] < 0:
+        return
+    for i in range(node.childCount):
+        child = node.getChildAtIndex(i)
+        if child is None:
+            continue
+        if child.getRoleName() != "table row":
+            _field_rows(child, rows, left)
+            continue
+        cells = []
+        for j in range(child.childCount):
+            cell = child.getChildAtIndex(j)
+            if cell is not None and ("cell" in cell.getRoleName() or "header" in cell.getRoleName()):
+                out = []
+                _field_text(cell, out, left)
+                cells.append(" ".join(out))
+        rows.append(cells)
+
+
+def _focused(node, path, left):
+    """(node, path) of the element with keyboard focus that takes text (or is a terminal)."""
+    left[0] -= 1
+    if left[0] < 0:
+        return None
+    try:
+        st, role = node.getState(), node.getRoleName()
+        if path and not st.contains(pyatspi.STATE_SHOWING):
+            return None
+        if st.contains(pyatspi.STATE_FOCUSED) and (
+                st.contains(pyatspi.STATE_EDITABLE) or role in ("password text", "terminal")):
+            return node, path
+        n = min(node.childCount, 500)
+    except Exception:
+        return None
+    for i in range(n):
+        try:
+            child = node.getChildAtIndex(i)
+        except Exception:
+            continue
+        hit = _focused(child, path + [i], left) if child is not None else None
+        if hit:
+            return hit
+    return None
+
+
+def field(w, a):
+    if a:
+        a = a + ["", "", "", ""]
+        node, path = target(w, {"path": a[0], "role": a[1], "name": a[2], "ref": a[3]}), a[0]
+        if node is None:
+            return {"error": "stale"}
+    else:
+        hit = _focused(w, [], [SEARCH_BUDGET])
+        if hit is None:
+            return {"error": "no focused field"}
+        node, path = hit[0], ".".join(map(str, hit[1]))
+    st = node.getState()
+    role = secret_role(node, node.getRoleName(), st)
+    # wider than secret_role: on every toolkit a single-line field labelled "token", "PIN"... counts
+    secret = role == "password text" or (
+        _single_line_field(role, st) and any(SECRET.search(t) for t in _labels(node) if t))
+    states = [n for n, s in STATES if st.contains(s)]
+    if not st.contains(pyatspi.STATE_SENSITIVE):
+        states.append("disabled")
+    out = {"role": role, "name": sanitize(node.name, 80), "path": path, "ref": ref_of(node), "states": states,
+           "secret": secret, "value": "", "rows": [], "truncated": False}
+    if secret or role == "terminal":
+        return out
+    if _hide_text(role, st):
+        return {**out, "truncated": True}  # GTK 4: cannot be told from a password, never read
+    parts, left = [], [FIELD_NODES, FIELD_CHARS]
+    _field_text(node, parts, left)
+    if node.childCount:
+        try:
+            _field_rows(node, out["rows"], left)
+        except Exception:
+            out["rows"] = []  # changed while being read: the structure counts as not verified
+    out["value"] = "\n".join(parts)
+    out["truncated"] = min(left) < 0
     return out
 
 

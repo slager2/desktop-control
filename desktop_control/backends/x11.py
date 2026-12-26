@@ -30,6 +30,9 @@ from .. import desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
+from ..atspi_client import sys_py
+from ..clip_owner import INSTALL as CLIP_OWNER_INSTALL
+from ..clip_owner import ClipOwner, ClipOwnerError
 from ..keys import NAMED, PUNCT_NAMES, split
 from . import xlib
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line
@@ -538,9 +541,39 @@ class X11Backend(Backend):
             # The server's paste_settle hook ends the wait early once the screen reacted (cap 0.6 s).
             self.wait_after_paste(0.6)
         finally:
-            self._clip_restore(saved, sel, lambda: subprocess.run(
-                ["xclip", "-selection", sel, "-o"], capture_output=True, stdin=subprocess.DEVNULL,
-                timeout=2).stdout == data)
+            self._clip_restore(saved, sel, lambda: self._clip_holds(data, sel))
+
+    @staticmethod
+    def _clip_holds(data: bytes, selection: str) -> bool:
+        return subprocess.run(["xclip", "-selection", selection, "-o"], capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=2).stdout == data
+
+    def paste_html(self, html: str, text: str, confirm=None) -> str:
+        cls = self._active_class()
+        if not cls:
+            raise BackendError("could not tell which window is active: nothing pasted")
+        if any(t in cls for t in TERMINALS + LEGACY_TERMINALS):
+            raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+        saved = self._clip_get()
+        try:
+            owner = ClipOwner({"text/html": html, "text/plain;charset=utf-8": text, "UTF8_STRING": text,
+                               SECRET_HINT: "secret"}, sys_py())
+        except ClipOwnerError as e:
+            raise BackendError(f"nothing pasted: HTML needs GTK 3 for the system python ({CLIP_OWNER_INSTALL}): {e}")
+        try:
+            if confirm:
+                confirm()
+            self._combo("ctrl+v")
+            self.wait_after_paste(0.6)
+        finally:
+            # the content too: the helper needs a moment to notice that someone else took over
+            self._clip_restore(saved, "clipboard",
+                               lambda: owner.owns() and self._clip_holds(text.encode(), "clipboard"))
+            owner.release()
+        return ""
+
+    def is_terminal(self, window: dict) -> bool:
+        return any(t in str(window.get("app", "")).lower() for t in TERMINALS + LEGACY_TERMINALS)
 
     def _clip_restore(self, saved: tuple[str, bytes] | None, sel: str, ours) -> None:
         """Put the saved content back if the selection is still ours (ours() is True). A secret was
@@ -816,6 +849,9 @@ class X11Backend(Backend):
         if item.get("role") == "password text":
             return {"error": "password"}
         return self._atspi(window, "focus", *self._item_args(item))
+
+    def a11y_field(self, window, item=None):
+        return self._atspi(window, "field", *(self._item_args(item) if item else ()))
 
     def a11y_text(self, window):
         r = self._atspi(window, "text")

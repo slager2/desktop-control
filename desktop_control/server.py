@@ -31,6 +31,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont
 
+from . import html_text as H
 from . import keys as K
 from . import ocr as OCR
 from . import settle as S
@@ -869,20 +870,176 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
 # ================= tools: keyboard =================
 
 @tool(ACT)
-def type_text(text: str, enter: bool = False, look: bool = False, window: str = "", marks: bool = False):
+def type_text(text: str, enter: bool = False, look: bool = False, window: str = "", marks: bool = False,
+              html: str = ""):
     """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
     clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
     enter=True presses Enter after. window: id or part of title/app name; when given, that window
     is brought forward first and nothing is typed if it does not become active (empty = type into
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
-    it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click."""
+    it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click.
+    html: paste this HTML (a table, formatted text) into the focused rich editor as one action; `text`
+    is then its plain-text form (empty = made from the HTML). The reply says what was verified; Enter
+    is pressed only if the text was. To replace a field's content use ui_set_text(html=...). Linux only."""
     before("type_text", window)
+    if html:
+        note, ok = paste_html_here(html, text)
+        if enter:
+            note += press_enter_if(ok)
+        return after(look, f"pasted HTML, {note}", marks)
     with clip_notes() as notes:
         backend().type_text(text)
     if enter:
         time.sleep(0.15)
         backend().keys(["Return"])
     return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else "") + "".join(notes), marks)
+
+
+def acted() -> None:
+    """Our own input just now, in the middle of a tool: the takeover guard must not take it for the
+    human's."""
+    _state["t_act"] = time.monotonic()
+    try:
+        _state["last_pos"] = backend().cursor()
+    except Exception:
+        _state["last_pos"] = None
+
+
+def press_enter_if(ok: bool) -> str:
+    if not ok:
+        return "; Enter was NOT pressed because the result is not verified"
+    time.sleep(0.15)
+    backend().keys(["Return"])
+    return " + Enter"
+
+
+def read_field(w: dict, it: dict | None = None) -> dict:
+    """Backend.a11y_field with failures as {"error": text}. it=None: the focused field."""
+    try:
+        return backend().a11y_field(w, it)
+    except BackendError as e:
+        return {"error": str(e)}
+
+
+def refuse_field(f: dict) -> None:
+    """Raise unless HTML may go into field f (from a11y_field)."""
+    if f.get("secret") or f.get("role") == "password text":
+        raise BackendError("password or other secret field: the human must fill it, nothing pasted")
+    if f.get("role") == "terminal":
+        raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+    states = f.get("states") or []
+    if "editable" not in states or "disabled" in states:
+        raise BackendError("the field is not editable or is disabled: nothing pasted")
+
+
+HTML_READBACK = 1.0  # s: how long a pasted field may take to show its content
+
+
+def verify_html(w: dict, it: dict, html: str, text: str, was: str | None) -> tuple[bool, str, dict]:
+    """Read field `it` back for up to HTML_READBACK s: (verified, note, the last reading). The table
+    may show up in the tree a moment after its text, so an unconfirmed structure is read again too."""
+    end = time.monotonic() + HTML_READBACK
+    for _ in range(20):
+        f = read_field(w, it)
+        if f.get("error"):
+            ok, note = False, f"result NOT verified: the field cannot be read ({f['error']})"
+        elif f.get("truncated"):
+            ok, note = False, "result NOT verified: the field cannot be read whole"
+        else:
+            ok, note = H.compare(html, text, f.get("value", ""), f.get("rows") or [], was)
+        if (ok and "not verified" not in note) or time.monotonic() >= end:
+            break
+        time.sleep(0.1)
+    return ok, note, f
+
+
+def paste_html_here(html: str, text: str) -> tuple[str, bool]:
+    """type_text(html=...): paste into whatever has focus. (note, whether the text was verified)."""
+    w = find_window("")
+    if backend().is_terminal(w):
+        raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+    f = read_field(w)
+    known = not f.get("error")
+    if known:
+        refuse_field(f)
+
+    def confirm():
+        check_cancel()
+        guard()
+        if not is_active(w):
+            raise BackendError(f'window "{w["title"]}" is no longer active: nothing pasted')
+        if known:
+            now = read_field(w, f)
+            if now.get("error") or "focused" not in now.get("states", []):
+                raise BackendError("the focus moved to another element: nothing pasted")
+    with clip_notes() as notes:
+        warn = backend().paste_html(html, text or H.Parsed(html).plain, confirm)
+    if known and not f.get("truncated"):
+        ok, note, _ = verify_html(w, f, html, text, f.get("value", ""))
+    else:
+        ok, note = False, "result NOT verified: no focused field that can be read (look to check)"
+    return note + (f"; {warn}" if warn else "") + "".join(notes), ok
+
+
+def set_field_html(w: dict, it: dict, html: str, text: str, enter: bool) -> str:
+    """ui_set_text(html=...): replace the content of field `it` by a paste. The order matters: no key
+    is pressed before the field itself confirmed focus, otherwise ctrl+a and the paste would erase
+    whatever else has it."""
+    be = backend()
+    f = read_field(w, it)  # found again by ref, with the same role and name
+    if f.get("error") == "stale":
+        raise BackendError("stale: the UI changed, call ui_find again")
+    if f.get("error"):
+        raise BackendError(f"{f['error']}; nothing pasted")
+    refuse_field(f)
+    if f.get("truncated") and not f.get("value"):
+        raise BackendError("the field cannot be read back: nothing pasted")
+    if be.is_terminal(w):
+        raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+    if not ensure_active(w):
+        raise BackendError(f'could not confirm that window "{w["title"]}" is active: nothing pasted')
+    try:
+        focused = be.a11y_focus(w, it).get("ok") is True
+    except BackendError:
+        focused = False
+    if not focused:
+        box = mouse_box(w, it)
+        x, y = box["x"] + box["w"] // 2, box["y"] + box["h"] // 2
+        now = next((v for v in be.windows() if v["id"] == w["id"]), w)
+        if not (now["x"] <= x < now["x"] + now["w"] and now["y"] <= y < now["y"] + now["h"]):
+            raise BackendError("the field is scrolled out of the window and did not take focus: nothing pasted")
+        guard()
+        check_cancel()
+        be.click(x, y)
+        acted()
+        time.sleep(0.1)
+
+    def confirm():
+        now = read_field(w, it)
+        if now.get("error") or "focused" not in now.get("states", []):
+            raise BackendError(f'field "{it["name"]}" did not confirm keyboard focus: nothing pasted')
+        if not is_active(w):
+            raise BackendError(f'window "{w["title"]}" is not active: nothing pasted')
+        guard()
+        check_cancel()
+    confirm()
+    be.keys(["ctrl+a"])
+    acted()
+    with clip_notes() as notes:  # confirm runs again right before the paste key: focus may move meanwhile
+        warn = be.paste_html(html, text or H.Parsed(html).plain, confirm)
+    acted()
+    ok, note, f = verify_html(w, it, html, text, None)
+    if not ok and not f.get("error"):
+        note += f'; the field contains "{" ".join(str(f.get("value", "")).split())[:300]}"'
+    note += (f"; {warn}" if warn else "") + "".join(notes)
+    if enter and ok:
+        try:
+            confirm()
+        except Cancelled:
+            raise
+        except BackendError as e:
+            return f"{note}; Enter was NOT pressed: {str(e).replace(': nothing pasted', '')}"
+    return note + (press_enter_if(ok) if enter else "")
 
 
 @contextlib.contextmanager
@@ -1116,17 +1273,22 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
 
 
 @tool(ACT)
-def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False):
+def ui_set_text(index: int, text: str, enter: bool = False, look: bool = False, html: str = ""):
     """Replace the text of field number `index` (from ui_find) through the accessibility API and
     read it back. Works with any language and never touches the clipboard. Refuses password fields.
     enter=True presses Enter afterwards (submit a search, send a form) only if the value was set and
-    the field confirmed it has keyboard focus; otherwise the reply says Enter was NOT pressed."""
+    the field confirmed it has keyboard focus; otherwise the reply says Enter was NOT pressed.
+    html: replace the content of a rich-text field with this HTML (the way to fill in tables); `text` is
+    then its plain-text form (empty = made from the HTML). This one focuses the field and pastes through
+    the clipboard, which is restored; the reply says what was verified and what was not. Linux only."""
     before()
     it, w = tree_item(index)
     if it.get("ocr"):
         raise BackendError("this is OCR text, not a field: click the field and use type_text")
     if it["role"] == "password text":
         raise BackendError("password field: the human must fill it")
+    if html:
+        return after(look, f'field "{it["name"]}": pasted HTML, {set_field_html(w, it, html, text, enter)}')
     r = backend().a11y_set_text(w, it, text)
     if r.get("error") == "stale":
         raise BackendError("stale: the UI changed, call ui_find again")
