@@ -1503,12 +1503,21 @@ def shutdown_release() -> None:
     release_input()
 
 
+def exit_soon(code: int, grace: float = 1.0) -> None:
+    """End the process after `grace` seconds even if a normal exit hangs: the MCP stdin reader
+    thread blocks until the client closes the pipe. Input is already released by then."""
+    t = threading.Timer(grace, os._exit, (code,))
+    t.daemon = True
+    t.start()
+
+
 def install_shutdown_handlers() -> None:
     """SIGTERM/SIGINT/atexit release held input (a drag or ctrl held when the client kills us)."""
     def on_signal(signum, frame):
         shutdown_release()
         if signum == signal.SIGINT:
             signal.default_int_handler(signum, frame)  # KeyboardInterrupt, as without the handler
+        exit_soon(128 + signum)
         raise SystemExit(128 + signum)
 
     atexit.register(shutdown_release)

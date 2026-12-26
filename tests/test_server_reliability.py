@@ -2,6 +2,8 @@
 Fake backend only, no display."""
 from __future__ import annotations
 
+import os
+
 import pytest
 from test_server_fake import calls, text_of  # noqa: F401
 
@@ -505,7 +507,32 @@ def hooks(monkeypatch):
     monkeypatch.setattr(signal, "signal", lambda sig, h: got["signals"].__setitem__(sig, h))
     monkeypatch.setattr(atexit, "register", lambda f, *a, **k: got["atexit"].append(f))
     monkeypatch.setattr(server.mcp, "run", lambda *a, **k: None)
+    monkeypatch.setattr(server, "exit_soon", lambda code: got.__setitem__("exit_soon", code), raising=False)
     return got
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGTERM handler runs on Windows")
+def test_sigterm_ends_the_server_while_stdin_stays_open():
+    """The stdin reader thread blocks a normal interpreter exit: the server used to hang on."""
+    import select
+    import signal
+    import subprocess
+    import sys
+    p = subprocess.Popen([sys.executable, "-c", "import desktop_control.server as s; s.main()"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         env={**os.environ, "DESKTOP_BACKEND": "x11", "DISPLAY": ":987"})
+    try:
+        p.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26",'
+                      b'"capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n')
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 30)[0], "the server did not start"
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=5) == 128 + signal.SIGTERM
+    finally:
+        p.kill()
+        p.wait()
+        p.stdin.close()
+        p.stdout.close()
 
 
 def test_import_installs_no_signal_handlers():
