@@ -1,0 +1,264 @@
+"""wl_capture and WaylandBackend against a fake Wayland compositor on a private socket, and the
+cosmic-randr parsers. No real display: the compositor here is a thread of the test."""
+from __future__ import annotations
+
+import os
+import random
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import traceback
+
+import pytest
+
+from desktop_control import wl_capture as cap
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="the fake compositor needs memfd and SCM_RIGHTS")
+
+GLOBALS = {"wl_shm": (1, 1), "wl_seat": (2, 9), cap.XDG_OUTPUT_MGR: (3, 3), cap.SRC_MANAGER: (4, 1), cap.CAP_MANAGER: (5, 1)}
+
+
+def _st(s: str) -> bytes:
+    b = s.encode() + b"\0"
+    return struct.pack("=I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+def surface_to_buffer(t: int, sx: int, sy: int, w: int, h: int) -> tuple[int, int]:
+    """Upright pixel (sx, sy) of a w x h picture -> buffer pixel, written from the wl_output.transform
+    definitions (as in weston), not from the code under test."""
+    return [(sx, sy), (sy, w - 1 - sx), (w - 1 - sx, h - 1 - sy), (h - 1 - sy, sx),
+            (w - 1 - sx, sy), (sy, sx), (sx, h - 1 - sy), (h - 1 - sy, w - 1 - sx)][t]
+
+
+def output(left, top, uw, uh, transform=0, *, logical=None, scale=1, color=None, mode_size=None) -> dict:
+    """One output: an upright picture of uw x uh pixels at a logical position."""
+    bw, bh = (uh, uw) if transform & 1 else (uw, uh)
+    lw, lh = logical or (uw, uh)
+    pix = bytes(color * (uw * uh)) if color else random.Random(uw * 31 + transform).randbytes(uw * uh * 3)
+    return {"left": left, "top": top, "lw": lw, "lh": lh, "bw": bw, "bh": bh, "transform": transform,
+            "scale": scale, "pix": pix, "mode_size": mode_size}
+
+
+class FakeCompositor:
+    """fault: fail / fail-second (frame.failed), no-ready, no-constraints, stopped.
+    cursor: (output, (x, y)) in buffer pixels. missing: globals that are not advertised."""
+
+    def __init__(self, path):
+        self.outs, self.fault, self.cursor, self.missing = [], None, None, set()
+        self.errors: list[str] = []
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.bind(path)
+        self.sock.listen(8)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+    def _serve(self, conn):
+        objs, buf, fds = {1: ("display", None)}, b"", []
+        try:
+            while True:
+                data, got, _, _ = socket.recv_fds(conn, 65536, 16)
+                if not data:
+                    return
+                fds += got
+                buf += data
+                while len(buf) >= 8:
+                    obj, word = struct.unpack_from("=II", buf)
+                    if len(buf) < word >> 16:
+                        break
+                    args, buf = buf[8:word >> 16], buf[word >> 16:]
+                    self._request(conn, objs, fds, obj, word & 0xFFFF, args)
+        except OSError:
+            pass
+        except Exception:
+            self.errors.append(traceback.format_exc())
+        finally:
+            for fd in fds + [d[0] for kind, d in objs.values() if kind == "pool"]:
+                os.close(fd)
+            conn.close()
+
+    def _request(self, conn, objs, fds, obj, op, args):
+        def ev(o, code, payload=b""):
+            conn.sendall(struct.pack("=II", o, (8 + len(payload)) << 16 | code) + payload)
+
+        def ints(fmt):
+            return struct.unpack("=" + fmt, args)
+
+        kind, d = objs[obj]
+        req = (kind, op)
+        if req == ("display", 0):
+            ev(ints("I")[0], 0, struct.pack("=I", 0))
+        elif req == ("display", 1):
+            reg, = ints("I")
+            objs[reg] = ("registry", None)
+            for name, (gid, ver) in GLOBALS.items():
+                if name not in self.missing:
+                    ev(reg, 0, struct.pack("=I", gid) + _st(name) + struct.pack("=I", ver))
+            for i in range(len(self.outs)):
+                ev(reg, 0, struct.pack("=I", 10 + i) + _st("wl_output") + struct.pack("=I", 4))
+        elif req == ("registry", 0):
+            gid, n = struct.unpack_from("=II", args)
+            new = struct.unpack("=I", args[-4:])[0]
+            if gid < 10:
+                objs[new] = (args[8:8 + n - 1].decode(), None)
+                return
+            x = self.outs[gid - 10]
+            objs[new] = ("wl_output", x)
+            ev(new, 0, struct.pack("=iiiii", x["left"], x["top"], 300, 200, 0) + _st("Mk") + _st("Model X")
+               + struct.pack("=i", x["transform"]))
+            ev(new, 1, struct.pack("=Iiii", 2, 7, 5, 60000))  # a preferred mode that is not the current one
+            ev(new, 1, struct.pack("=Iiii", 1, *(x["mode_size"] or (x["bw"], x["bh"])), 60000))
+            ev(new, 3, struct.pack("=i", x["scale"]))
+            ev(new, 2)
+        elif req == (cap.XDG_OUTPUT_MGR, 1):
+            new, out = ints("II")
+            x = objs[out][1]
+            objs[new] = ("xdg_output", x)
+            ev(new, 0, struct.pack("=ii", x["left"], x["top"]))
+            ev(new, 1, struct.pack("=ii", x["lw"], x["lh"]))
+        elif req == (cap.SRC_MANAGER, 0):
+            new, out = ints("II")
+            objs[new] = ("source", objs[out][1])
+        elif req == (cap.CAP_MANAGER, 0):
+            new, src, options = ints("III")
+            assert objs[src][0] == "source" and options == 0
+            x = objs[src][1]
+            objs[new] = ("session", x)
+            if self.fault == "stopped":
+                ev(new, 5)
+            elif self.fault != "no-constraints":
+                ev(new, 1, struct.pack("=I", cap.WL_SHM_XRGB8888))
+                ev(new, 0, struct.pack("=II", x["bw"], x["bh"]))
+                ev(new, 4)
+        elif req == (cap.CAP_MANAGER, 1):
+            new, src, ptr = ints("III")
+            assert objs[src][0] == "source" and objs[ptr][0] == "pointer"
+            objs[new] = ("cursor_session", None)
+            if self.cursor and self.cursor[0] is objs[src][1]:
+                ev(new, 0)
+                ev(new, 2, struct.pack("=ii", *self.cursor[1]))
+        elif req == ("wl_seat", 0):
+            objs[ints("I")[0]] = ("pointer", None)
+        elif req == ("wl_shm", 0):
+            new, size = ints("Ii")
+            objs[new] = ("pool", (fds.pop(0), size))
+        elif req == ("pool", 0):
+            new, off, w, h, stride, fmt = ints("IiiiiI")
+            assert off == 0 and stride == w * 4 and stride * h <= d[1] and fmt == cap.WL_SHM_XRGB8888
+            objs[new] = ("buffer", (d[0], w, h))
+        elif req == ("pool", 1):
+            os.close(d[0])
+            del objs[obj]
+        elif req == ("session", 0):
+            objs[ints("I")[0]] = ("frame", {"out": d})
+        elif req == ("frame", 1):
+            d["buffer"] = objs[ints("I")[0]][1]
+        elif req == ("frame", 2):
+            assert ints("iiii") == (0, 0, d["out"]["bw"], d["out"]["bh"])
+        elif req == ("frame", 3):
+            x = d["out"]
+            if self.fault == "fail" or (self.fault == "fail-second" and x is self.outs[1]):
+                ev(obj, 4, struct.pack("=I", 1))
+                return
+            fd, bw, bh = d["buffer"]
+            assert (bw, bh) == (x["bw"], x["bh"])
+            uw, uh = (bh, bw) if x["transform"] & 1 else (bw, bh)
+            raw = bytearray(bw * bh * 4)
+            for sy in range(uh):
+                for sx in range(uw):
+                    bx, by = surface_to_buffer(x["transform"], sx, sy, uw, uh)
+                    r, g, b = x["pix"][(sy * uw + sx) * 3:(sy * uw + sx) * 3 + 3]
+                    raw[(by * bw + bx) * 4:(by * bw + bx) * 4 + 4] = bytes((b, g, r, 7))
+            os.pwrite(fd, raw, 0)
+            ev(obj, 0, struct.pack("=I", x["transform"]))
+            if self.fault != "no-ready":
+                ev(obj, 3)
+        elif req in (("frame", 0), ("buffer", 0), ("session", 1), ("source", 0)):
+            del objs[obj]
+        else:
+            raise AssertionError(f"unexpected request {req}")
+
+
+@pytest.fixture
+def wayland_socket(monkeypatch):
+    """A private socket path (short: sun_path holds 108 bytes); nothing listens there yet."""
+    d = tempfile.mkdtemp(prefix="dc-wl-")
+    path = os.path.join(d, "s")
+    monkeypatch.setenv("WAYLAND_DISPLAY", path)
+    monkeypatch.setattr(cap, "_buf_sizes", {})
+    yield path
+    shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.fixture
+def comp(wayland_socket):
+    c = FakeCompositor(wayland_socket)
+    yield c
+    c.close()
+    assert c.errors == []
+
+
+# ---------------- frames ----------------
+
+@linux_only
+@pytest.mark.parametrize("transform", range(8))
+def test_capture_undoes_every_transform(comp, transform):
+    comp.outs = [output(-5, 3, 13, 7, transform)]
+    img = cap.capture_screen()
+    assert img.size == (13, 7) and img.tobytes() == comp.outs[0]["pix"]
+
+
+@linux_only
+def test_monitors_are_pasted_at_their_own_offsets(comp):
+    a, b = output(0, 0, 20, 10), output(-9, -4, 9, 14, 3)
+    comp.outs = [a, b]
+    img = cap.capture_screen()
+    assert img.size == (29, 14)
+    assert img.crop((9, 4, 29, 14)).tobytes() == a["pix"]
+    assert img.crop((0, 0, 9, 14)).tobytes() == b["pix"]
+    assert cap.capture_region(-3, 1, 8, 5).tobytes() == img.crop((6, 5, 14, 10)).tobytes()
+
+
+@linux_only
+@pytest.mark.parametrize("fault,message", [
+    ("fail", "frame capture failed"), ("fail-second", "frame capture failed"),
+    ("no-ready", "timed out"),
+    ("no-constraints", "timed out"), ("stopped", "stopped"),
+])
+def test_a_frame_that_never_arrived_is_an_error(comp, fault, message):
+    comp.outs, comp.fault = [output(0, 0, 8, 8), output(8, 0, 8, 8)], fault
+    with pytest.raises(cap.CaptureError, match=message):
+        cap.capture_region(None, None, None, None, timeout=0.4)
+
+
+# ---------------- cursor ----------------
+
+@linux_only
+@pytest.mark.parametrize("transform", range(8))
+def test_cursor_maps_back_through_every_transform(comp, transform):
+    comp.outs = [output(-50, 0, 10, 10), output(100, 50, 13, 7, transform)]
+    for sx, sy in ((0, 0), (12, 0), (0, 6), (12, 6), (4, 2)):
+        comp.cursor = (comp.outs[1], surface_to_buffer(transform, sx, sy, 13, 7))
+        assert cap.cursor_position() == (100 + sx, 50 + sy)
+
+
+@linux_only
+def test_cursor_outside_every_output_is_none(comp):
+    comp.outs = [output(0, 0, 10, 10)]
+    assert cap.cursor_position() is None
