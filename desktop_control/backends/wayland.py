@@ -89,6 +89,7 @@ from ..wl_clip_owner import (
 )
 from ..wl_idle import IdleUnsupported, WaylandIdle
 from ..wl_pointer import MANAGER, PointerError, Unsupported, VirtualPointer
+from ..xkb_layout import layout_moving, layouts
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
@@ -1432,7 +1433,27 @@ class WaylandBackend(Backend):
             return self._has("wtype")
         return self.wlroots and self._has("wtype")
 
+    def _check_layout(self, *combos: str) -> None:
+        """COSMIC, when keys go out as raw codes (anything but wtype): refuse a character that the user's
+        layout has on another key than US, before anything is pressed. Named keys are the same everywhere."""
+        if self.compositor != "cosmic" or self._use_wtype():
+            return
+        try:
+            names = layouts(self._cosmic_xkb_path().read_text(errors="replace"))
+        except OSError:
+            names = ["us"]  # the default of cosmic-comp
+        for combo in combos:
+            key = _split(combo)[1]
+            char = PUNCT_CHAR.get(key, key)
+            if char in EVDEV or char == " " or char not in CHARS:
+                continue
+            if bad := layout_moving(names, char):
+                raise BackendError(f'"{combo}" not sent: key codes assume a US keyboard, and the layout "{bad}" may have '
+                                   f'"{char}" on another key; nothing was pressed. wtype follows the layout: '
+                                   f"{INSTALL['wtype']}, with DESKTOP_COSMIC_KEYS unset or set to wtype")
+
     def keys(self, combos: list[str]) -> None:
+        self._check_layout(*combos)
         wtype = self._use_wtype()
         dotool_k = not wtype and self._use_dotool_keys()
         uinput_k = not wtype and not dotool_k and self._use_uinput_keys()
@@ -1475,6 +1496,7 @@ class WaylandBackend(Backend):
                     self._wtype_release(p)
                 self._wtype_holder = None
             return
+        self._check_layout(combo)
         if self._use_dotool_keys():
             codes = keycodes(combo)
             self._down = tuple(codes)
@@ -1539,6 +1561,8 @@ class WaylandBackend(Backend):
                 tail = [] if "--" in args else WTYPE_FLUSH  # a call that ends with a key press
                 self._run("wtype", *args, *tail, timeout=max(10, len(text) / 20))
             return
+        if any(kind == "text" for kind, _ in plan):
+            self._check_layout(combo)  # before the clipboard is touched
         self._paste_plan(plan, combo)
 
     def _paste_plan(self, plan: list[tuple[str, str]], combo: str) -> None:
@@ -1600,6 +1624,7 @@ class WaylandBackend(Backend):
             raise BackendError("could not tell which window is active: nothing pasted")
         if self._paste_combo_for(app):
             raise BackendError("a terminal does not take HTML: nothing pasted, use type_text without html")
+        self._check_layout("ctrl+v")
         saved = self._clip_get([])
         try:
             owner = WlClipOwner({"text/html": html, "text/plain;charset=utf-8": text, "UTF8_STRING": text,

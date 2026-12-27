@@ -555,3 +555,70 @@ def test_release_all_of_the_backend(kernel, cosmic):
     b.button("left", True)
     b.release_all()
     assert kernel.wrote[-1] == (KEY, LEFT, 0) and not b._buttons_down
+
+
+# ---------------- item 6: layouts ----------------
+
+@pytest.mark.parametrize("config,combo", [
+    (xkb("fr"), "ctrl+a"), (xkb("fr"), "ctrl+z"), (xkb("be"), "a"), (xkb("de"), "ctrl+z"), (xkb("de"), "ctrl+minus"),
+    (xkb("us", "dvorak"), "ctrl+c"), (xkb("us", "colemak"), "ctrl+s"), (xkb("fr", "bepo"), "ctrl+c"),
+    (xkb("us,fr"), "ctrl+a"), (xkb("us,us", ",dvorak"), "ctrl+c"), (xkb("ru"), "ctrl+c"), (xkb("xx"), "ctrl+c"),
+    (xkb("cz"), "ctrl+1"), (xkb("gb"), "ctrl+at"), (xkb("tr"), "ctrl+i")], ids=short)
+@pytest.mark.parametrize("mode", ["uinput", "dotool", "ydotool"])
+def test_a_moved_character_is_refused(kernel, cosmic, monkeypatch, config, combo, mode):
+    b, desk = cosmic(tools=(mode,), config=config)
+    monkeypatch.setenv("DESKTOP_COSMIC_KEYS", mode)
+    monkeypatch.setattr(b, "_dotool", lambda *a: pytest.fail("pressed"))
+    monkeypatch.setattr(b, "_ydo_checked", lambda *a: pytest.fail("pressed"))
+    monkeypatch.setattr(b, "_ydo_is_legacy", lambda: False)
+    with pytest.raises(BackendError, match="wtype"):
+        b.keys(["Return", combo])  # refused before the first one
+    with pytest.raises(BackendError, match="wtype"):
+        b.hold(combo, 10, lambda: pytest.fail("held"))
+    assert not kernel.wrote
+
+
+@pytest.mark.parametrize("config,combo,codes", [
+    (None, "ctrl+a", [29, 30]), ("", "ctrl+a", [29, 30]), ("()", "ctrl+a", [29, 30]), (xkb(""), "ctrl+a", [29, 30]),
+    (xkb("us,ru"), "ctrl+a", [29, 30]), (xkb("us,ru", ",phonetic"), "ctrl+comma", [29, 51]), (xkb("gb,ua"), "ctrl+z", [29, 44]),
+    (xkb("ru,us"), "ctrl+v", [29, 47]), (xkb("us", "intl"), "ctrl+a", [29, 30]), (xkb("de"), "ctrl+a", [29, 30]),
+    (xkb("de", "nodeadkeys"), "ctrl+c", [29, 46]), (xkb("fr"), "ctrl+c", [29, 46]),
+    (xkb("fr"), "ctrl+Return", [29, 28]), (xkb("ru"), "alt+F4", [56, 62]), (xkb("fr"), "Down", [108]),
+    (xkb("fr"), "space", [57]), (xkb("xx"), "ctrl+shift", [29, 42])], ids=short)
+def test_what_stays_in_place_is_pressed(kernel, cosmic, config, combo, codes):
+    b, desk = cosmic(config=config)
+    b.keys([combo])
+    assert kernel.wrote == [(KEY, c, 1) for c in codes] + [(KEY, c, 0) for c in reversed(codes)]
+
+
+def test_a_layout_does_not_matter_to_wtype(kernel, cosmic, monkeypatch):
+    b, desk = cosmic(tools=("wtype",), config=xkb("fr"))
+    ran = []
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: ran.append(cmd))
+    b.keys(["ctrl+a"])
+    assert ran and ran[0][:5] == ("wtype", "-M", "ctrl", "-k", "a")
+
+
+def test_paste_shortcuts_are_checked_before_the_clipboard_is_touched(kernel, cosmic, monkeypatch):
+    b, desk = cosmic(tools=("wl-copy", "wl-paste"), config=xkb("us", "dvorak"))
+    for name in ("_clip_get", "_clip_set", "_clip_restore"):
+        monkeypatch.setattr(b, name, lambda *a, **k: pytest.fail("clipboard touched"))
+    monkeypatch.setattr(wl, "WlClipOwner", lambda *a: pytest.fail("clipboard touched"))
+    for app in ("editor", "com.system76.CosmicTerm"):
+        monkeypatch.setattr(b, "_active_app", lambda app=app: app)
+        with pytest.raises(BackendError, match="wtype"):
+            b.type_text("hello")
+    monkeypatch.setattr(b, "_active_app", lambda: "editor")
+    with pytest.raises(BackendError, match="wtype"):
+        b.paste_html("<b>x</b>", "x")
+    assert not kernel.wrote
+
+
+def test_other_compositors_have_no_layout_check(kernel, monkeypatch, cosmic):
+    b, desk = cosmic(tools=("ydotool",), config=xkb("fr"))
+    b.compositor = "gnome"
+    sent = []
+    monkeypatch.setattr(b, "_ydo_checked", lambda *a: sent.append(a))
+    monkeypatch.setattr(b, "_ydo_is_legacy", lambda: False)
+    b.keys(["ctrl+a"])
+    assert sent == [("key", "29:1", "30:1", "30:0", "29:0")]
