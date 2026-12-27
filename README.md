@@ -243,7 +243,18 @@ paths, since a hotkey does not know your shell's `PATH`:
 | `/home/you/desktop-control/.venv/bin/desktop-control stop` | `Meta+Esc` |
 | `/home/you/desktop-control/.venv/bin/desktop-control unlock` | `Meta+Shift+U` |
 
-**Hotkeys in Pop!_OS COSMIC:** Settings → Keyboard → View and customize shortcuts → Custom → Add the same two full-path commands (`Super+Escape` / `Super+Shift+U`). Note: on COSMIC, layer-shell overlays (e.g. `cosmic-launcher`) may leave the previous window flagged `activated` (`cosmic-comp#3207`), arbitrary window `move`/`resize` is not exposed by the compositor protocol, and `libcosmic` apps may need OCR fallback when AT-SPI trees are empty.
+**Hotkeys in Pop!_OS COSMIC:** Settings → Keyboard → View and customize shortcuts → Custom. Add the same two commands
+with their full paths:
+
+| Command | For example |
+|---|---|
+| `/home/you/desktop-control/.venv/bin/desktop-control stop` | `Super+Backspace` |
+| `/home/you/desktop-control/.venv/bin/desktop-control unlock` | `Super+Shift+U` |
+
+COSMIC does not use these two by default. Don't take `Super+Escape`: it locks the screen, and with Shift it logs you out.
+
+Known limits on COSMIC: while an overlay such as `cosmic-launcher` is open, the previous window may still be reported as
+active (`cosmic-comp#3207`), and `libcosmic` apps may have an empty accessibility tree, so use OCR there.
 
 If `desktop-control stop` is unknown after an update, run the installer again. Try the stop once
 before you rely on it: `doctor` must then show `✗ stop`.

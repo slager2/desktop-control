@@ -53,7 +53,7 @@ if [ "$OS" = Linux ]; then
       echo "  Note: Ubuntu/Pop!_OS 24.04 grim (1.4) and wl-clipboard (2.2) lack ext-capture/ext-data-control; built-in Wayland clients cover both."
       echo "  Note: apt ydotool on 24.04 is legacy 0.1.8 (no ydotoold); direct /dev/uinput or dotool is used instead."
       echo "  Stop/unlock hotkeys: COSMIC Settings -> Keyboard -> Custom Shortcuts ->"
-      echo "    $DIR/.venv/bin/desktop-control stop   (e.g. Super+Escape)"
+      echo "    $DIR/.venv/bin/desktop-control stop   (e.g. Super+Backspace; Super+Esc locks the screen)"
       echo "    $DIR/.venv/bin/desktop-control unlock (e.g. Super+Shift+U)"
     elif [ "$session" = wayland ]; then
       echo "  Debian/Ubuntu/Mint: sudo apt install grim wtype wl-clipboard ydotool python3-pyatspi at-spi2-core libgtk-3-bin python3-venv   # KDE: also kdotool"

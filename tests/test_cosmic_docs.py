@@ -71,6 +71,17 @@ def test_readme_and_installer_print_the_same_commands():
     assert "usermod" not in INSTALL_SH
 
 
+# ---------------- README ----------------
+
+
+def test_hotkeys_do_not_take_a_default_of_cosmic():
+    # cosmic-comp data/keybindings.ron: Super+Escape locks the screen, with Shift it logs out
+    cosmic = README.split("**Hotkeys in Pop!_OS COSMIC:**")[1].split("\n### ")[0]
+    assert "desktop-control stop` | `Super+Backspace`" in cosmic
+    assert "desktop-control unlock` | `Super+Shift+U`" in cosmic
+    assert "Super+Backspace" in INSTALL_SH and "Super+Escape" not in INSTALL_SH
+
+
 # ---------------- install.sh with stub commands ----------------
 
 def run_installer(tmp_path, tools=(), uinput=False, desktop="COSMIC"):
