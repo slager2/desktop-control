@@ -124,8 +124,8 @@ class FakeCompositor:
             objs[new] = ("wl_output", x)
             ev(new, 0, struct.pack("=iiiii", x["left"], x["top"], 300, 200, 0) + _st("Mk") + _st("Model X")
                + struct.pack("=i", x["transform"]))
-            ev(new, 1, struct.pack("=Iiii", 2, 7, 5, 60000))  # a preferred mode that is not the current one
             ev(new, 1, struct.pack("=Iiii", 1, *(x["mode_size"] or (x["bw"], x["bh"])), 60000))
+            ev(new, 1, struct.pack("=Iiii", 2, 7, 5, 60000))  # a preferred mode that is not the current one
             ev(new, 3, struct.pack("=i", x["scale"]))
             ev(new, 2)
         elif req == (cap.XDG_OUTPUT_MGR, 1):
