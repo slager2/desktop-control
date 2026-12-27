@@ -435,6 +435,7 @@ def test_shared_terminal_detection():
 
 
 def test_app_rules_cosmic_normalization_and_exec_block(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_rules.sys, "platform", "linux")  # .desktop files are only looked at there
     monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
     (tmp_path / "com.system76.CosmicFiles.desktop").write_text(
         "[Desktop Entry]\nName=COSMIC Files\nExec=cosmic-files %U\n"
