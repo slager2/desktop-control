@@ -163,15 +163,18 @@ def test_launch_uses_the_own_profile_and_does_not_ask_to_restart_the_humans_chro
     assert any(a.startswith("--user-data-dir=") for a in ran[1]) and "--force-renderer-accessibility" not in ran[1]
 
 
-def test_a_link_opens_in_the_own_browser_or_not_at_all(own, monkeypatch):
+def test_a_link_opens_in_the_own_browser_or_not_at_all(own, monkeypatch, tmp_path):
     be, ran = own
     monkeypatch.setattr(x11.desktop_entry, "exec_for", lambda i: ["firefox"] if i == "firefox" else ["odd-browser"])
     monkeypatch.setattr(B, "default_app", lambda t: "firefox")
     be.launch("https://example.org")
     assert ran[-1][0] == "firefox" and ran[-1][-1] == "https://example.org" and "--profile" in ran[-1]
     n = len(ran)
-    be.launch("file:///tmp/a%20b.html")
-    assert ran[-1][-1] == "/tmp/a b.html" and "--profile" in ran[-1]
+    (tmp_path / "a b.html").write_text("x")
+    be.launch(f"file://{tmp_path}/a%20b.html")
+    with pytest.raises(BackendError, match="no such file"):
+        be.launch("/no/such.txt")
+    assert ran[-1][-1] == f"{tmp_path}/a b.html" and "--profile" in ran[-1]
     n = len(ran)
     for handler in ("odd", None):
         monkeypatch.setattr(B, "default_app", lambda t, h=handler: h)

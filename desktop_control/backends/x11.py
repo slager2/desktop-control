@@ -175,11 +175,11 @@ def xprop_strings(val: str) -> list[str]:
 A11Y_ENV = {"ACCESSIBILITY_ENABLED": "1", "GNOME_ACCESSIBILITY": "1"}
 
 
-def spawn(*cmd: str) -> None:
+def spawn(*cmd: str) -> subprocess.Popen:
     """Start a GUI program fully detached (inherited pipes would make our calls hang), without a
     shell, with accessibility switched on in its environment (gtk-launch passes it through)."""
-    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True, env={**os.environ, **A11Y_ENV})
+    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, env={**os.environ, **A11Y_ENV})
 
 
 RESTART_NOTE = (". The browser was already running: the new window opened in the old process, and the web page"
@@ -995,12 +995,14 @@ class X11Backend(Backend):
         own = bg_screen.isolate(argv, bg_screen.profiles_dir(), Path.home(), did, accessibility)
         if own is None:
             return None
-        spawn(*own, *targets)
+        bg_screen.browsers.append(spawn(*own, *targets))
         return f"launched {argv[0]} with a profile of its own: the human's logins and tabs are not there"
 
     def _open_own(self, target: str) -> str:
         if target.lower().startswith("file://"):
             target = urllib.parse.unquote(urllib.parse.urlsplit(target).path)
+        if "://" not in target and not os.path.exists(target):
+            raise BackendError(f"no such file: {target}")
         did = bg_screen.default_app(target)
         argv = desktop_entry.exec_for(did) if did else None
         msg = self._launch_own(argv, True, target, did=did) if argv else None

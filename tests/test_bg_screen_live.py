@@ -23,6 +23,11 @@ DRIVER = textwrap.dedent("""
     s.backend()
     out["display"], out["pids"], out["dir"] = os.environ["DISPLAY"], [p.pid for p in s.SCREEN.procs], s.SCREEN.dir
     out["empty"] = s.list_windows()
+    import subprocess
+    t = time.time()
+    subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/", "--method", "a.b"],
+                   capture_output=True)
+    out["keyring"] = time.time() - t
     if sys.argv[1] == "hold":
         print(json.dumps(out), flush=True)
         time.sleep(60)
@@ -109,6 +114,7 @@ def test_program_field_and_button_work_there_and_not_on_the_outer_screen(drive, 
     assert out["display"] != out["outer"]
     assert "Own screen" in out["windows"], out
     assert "Own screen" not in out["empty"]
+    assert out["keyring"] < 5  # an answer, if only "no": GTK programs wait for it before their first window
     assert "own screen" in out["doctor"] and "✓ own screen" in out["doctor"]
     p.wait(10)
     assert (tmp_path / "typed").read_text() == "привет 42\n"

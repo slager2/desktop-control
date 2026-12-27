@@ -37,6 +37,24 @@ A11Y_LAUNCHERS = ("/usr/libexec/at-spi-bus-launcher", "/usr/lib/at-spi2-core/at-
                   "/usr/lib/at-spi-bus-launcher")
 FIREFOX_LIKE = re.compile(r"^(firefox|librewolf|waterfox|zen|floorp|thunderbird)(-(esr|bin|browser|beta|nightly|developer-edition))?$")
 START_TIMEOUT = 10.0
+QUIT_TIME = 1.5  # seconds the programs get to end by themselves: Chrome writes its profile then
+BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <keep_umask/>
+  <listen>unix:dir={dir}</listen>
+  <servicedir>{dir}/services</servicedir>
+  <standard_session_servicedirs/>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+# The human's keyring does not open here. Started all the same, it keeps the first GTK program waiting for 25 s.
+MASKED_SERVICES = ("org.freedesktop.secrets", "org.gnome.keyring")
 # Leftovers of the human's session. With any of them a program could talk to that session instead of ours.
 FOREIGN = ("AT_SPI_BUS_ADDRESS", "SESSION_MANAGER", "WAYLAND_SOCKET", "NO_AT_BRIDGE", "GTK_IM_MODULE", "QT_IM_MODULE",
            "XMODIFIERS", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE")
@@ -136,11 +154,13 @@ def isolate(argv: list[str], profiles: Path, home: Path, did: str = "", accessib
     if firefox:
         flags = ["--profile", str(folder)]
     else:
-        flags = [f"--user-data-dir={folder}", "--password-store=basic", "--no-first-run", "--no-default-browser-check"]
+        flags = [f"--user-data-dir={folder}", "--password-store=basic", "--no-first-run", "--no-default-browser-check",
+                 "--hide-crash-restore-bubble"]
         flags += ["--force-renderer-accessibility"] if accessibility else []
     return whole[:at + 1] + flags + whole[at + 1:]  # right after the program: the rest may hold a "--"
 
 
+browsers: list[subprocess.Popen] = []  # started with a profile of ours; Chrome hides its environment from /proc
 _claimed: dict[Path, tuple[Path, int]] = {}  # wanted folder -> (the one we got, its lock held until we end)
 
 
@@ -242,7 +262,7 @@ class Screen:
         number = self._spawn_and_read([program, "-displayfd", "{fd}", *args, "-auth", auth, "-nolisten", "tcp", "-noreset"],
                                       outer, f"{program} did not start")
         inner = inner_env(self.env, f":{number}", auth, "")
-        bus = self._spawn_and_read(["dbus-daemon", "--session", "--nofork", "--nopidfile", "--print-address={fd}"],
+        bus = self._spawn_and_read(["dbus-daemon", f"--config-file={self._bus_config()}", "--nofork", "--nopidfile", "--print-address={fd}"],
                                    {k: v for k, v in inner.items() if k != "DBUS_SESSION_BUS_ADDRESS"},
                                    "the D-Bus session did not start")
         inner["DBUS_SESSION_BUS_ADDRESS"] = bus
@@ -254,6 +274,43 @@ class Screen:
         for k in set(self.env) - set(inner):
             del self.env[k]
         self.env.update(inner)
+
+    def _bus_config(self) -> str:
+        services = Path(self.dir, "services")
+        services.mkdir()
+        for name in MASKED_SERVICES:
+            (services / f"{name}.service").write_text(f"[D-BUS Service]\nName={name}\nExec=/bin/false\n")
+        conf = Path(self.dir, "bus.conf")
+        conf.write_text(BUS_CONFIG.format(dir=self.dir))
+        return str(conf)
+
+    def _quit_programs(self) -> None:
+        """Let the programs of this screen end by themselves. Browsers first and by closing their windows, as a
+        human would: they save their profile then. The rest gets SIGTERM, told by the cookie file, ours alone."""
+        live = {str(p.pid) for p in browsers if p.poll() is None}
+        browsers.clear()
+        if live and shutil.which("wmctrl"):
+            env = dict(self.env)
+            try:
+                rows = subprocess.run(["wmctrl", "-lp"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=1).stdout
+                for row in rows.decode(errors="replace").splitlines():
+                    w = row.split(None, 3)
+                    if len(w) > 2 and w[2] in live:
+                        subprocess.run(["wmctrl", "-ic", w[0]], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            _wait_end(live)
+        mark, ours = f"XAUTHORITY={self.dir}/auth".encode(), {os.getpid(), *(p.pid for p in self.procs)}
+        found = set()
+        for d in os.listdir("/proc"):
+            try:
+                if d.isdigit() and int(d) not in ours and (
+                        d in live or mark in Path("/proc", d, "environ").read_bytes().split(b"\0")):
+                    os.kill(int(d), signal.SIGTERM)
+                    found.add(d)
+            except OSError:
+                pass
+        _wait_end(found)
 
     def _spawn(self, cmd: list[str], env: dict[str, str], fds: tuple[int, ...] = ()) -> subprocess.Popen:
         p = subprocess.Popen(cmd, env=env, pass_fds=fds, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -306,6 +363,8 @@ class Screen:
 
     def close(self) -> None:
         """End the screen with all that runs on it."""
+        if self.alive and self.dir:
+            self._quit_programs()
         with self._lock:
             procs, self.procs = self.procs, []
             folder, self.dir = self.dir, None
@@ -334,6 +393,19 @@ try:
     _prctl = ctypes.CDLL(None).prctl if sys.platform.startswith("linux") else None
 except (OSError, AttributeError):
     _prctl = None
+
+
+def _wait_end(pids: set[str]) -> None:
+    end = time.monotonic() + QUIT_TIME
+    while time.monotonic() < end and any(_running(d) for d in pids):
+        time.sleep(0.05)
+
+
+def _running(pid: str) -> bool:
+    try:
+        return Path("/proc", pid, "stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
 
 
 def _sweep() -> None:
