@@ -657,7 +657,10 @@ class WaylandBackend(Backend):
         if self.compositor != "cosmic":
             return False
         if self._cosmic_win_ok is None:
-            self._cosmic_win_ok = wl_cosmic.supported()
+            try:
+                self._cosmic_win_ok = wl_cosmic.supported()
+            except wl_cosmic.CosmicError:
+                return True  # not known: windows() then says what is wrong, the AT-SPI list would hide it
         return self._cosmic_win_ok
 
     def _has_data_control(self) -> bool:
