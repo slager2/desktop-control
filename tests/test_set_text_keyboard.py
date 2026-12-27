@@ -2,6 +2,8 @@
 typed into. No display: a fake field that behaves like a web input."""
 from __future__ import annotations
 
+import types
+
 import pytest
 from conftest import FakeBackend
 from test_atspi_helper import RefNode, act_req, atspi  # noqa: F401  (fixture)
@@ -242,6 +244,26 @@ def test_atspi_helper_says_unsupported_as_a_code(atspi, monkeypatch, capsys):  #
     for cls, code in ((ReadOnlyApi, "unsupported"), (Broken, None)):
         r = act_req(atspi, monkeypatch, capsys, atspi_window(cls), item, mode="set")
         assert r["error"] and r.get("code") == code
+
+
+@pytest.mark.parametrize("toolkit,want", [("Gecko", {"code": "unsupported"}), ("gtk", {"value": "old", "match": False})])
+def test_firefox_that_agrees_and_writes_nothing_is_typed_into(atspi, monkeypatch, capsys, toolkit, want):  # noqa: F811
+    """Firefox 146 returns True from setTextContents and leaves the field as it was."""
+    class Deaf(RefNode):
+        _text = "old"
+
+        def queryEditableText(self):
+            return types.SimpleNamespace(setTextContents=lambda t: True)
+
+        def getApplication(self):
+            return types.SimpleNamespace(get_toolkit_name=lambda: toolkit, get_toolkit_version=lambda: "1")
+    win = atspi_window(Deaf)
+    win.children[0]._text = "old"
+    item = {"path": "0", "role": "entry", "name": "Имя", "ref": "/a/1", "text": "x"}
+    r = act_req(atspi, monkeypatch, capsys, win, item, mode="set")
+    assert {k: r.get(k) for k in want} == want
+    r = act_req(atspi, monkeypatch, capsys, win, {**item, "text": "old"}, mode="set")
+    assert r["match"] is True  # it already holds the text: nothing to type
 
 
 def atspi_window(cls):

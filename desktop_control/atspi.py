@@ -238,6 +238,14 @@ def frame(pid, title):
     return None
 
 
+def _toolkit(node):
+    try:
+        app = node.getApplication() if hasattr(node, "getApplication") else node.get_application()
+        return (app.get_toolkit_name() or "").lower()
+    except Exception:
+        return ""
+
+
 def toolkit_is_gtk4(w):
     """GTK 4 says toolkit "GTK" (GTK 3 says "gtk"); the version settles it when available."""
     try:
@@ -688,9 +696,15 @@ def _handle(argv, stdin, env, find):
         except Exception as e:
             return {"error": f"the field does not accept input through AT-SPI: {e}"}
         try:
+            was = None
+            if _toolkit(node) == "gecko":
+                t = node.queryText()
+                was = t.getText(0, t.characterCount)
             ok = writer.setTextContents(want)
             t = node.queryText()
             got = t.getText(0, t.characterCount)
+            if was is not None and got == was != want:  # Firefox says yes and writes nothing
+                return {"error": "the field did not take the text through AT-SPI", "code": "unsupported"}
             return {"ok": bool(ok), "value": got, "match": got == want}
         except Exception as e:
             return {"error": f"the field does not accept input through AT-SPI: {e}"}
