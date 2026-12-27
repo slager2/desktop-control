@@ -265,7 +265,8 @@ def window_action(wid: str, action: str, timeout: float = 2.0) -> None:
 
 
 def parse_cosmic_randr(text: str) -> list[dict]:
-    """Parse `cosmic-randr list` output into logical monitor dicts."""
+    """Parse `cosmic-randr list` output (coloured or not) into logical monitor dicts."""
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
     mons: list[dict] = []
     cur: dict | None = None
     in_modes = False
@@ -324,40 +325,37 @@ def parse_cosmic_randr(text: str) -> list[dict]:
     return mons
 
 
-def _kdl_tokens(line: str) -> list[str]:
-    """Tokenize one KDL line respecting double-quoted strings with backslash escapes."""
+def _kdl_tokens(line: str) -> tuple[list[str], int, int]:
+    """One KDL line -> (words, opening braces, closing braces). Quoted strings, alone or as the value
+    of a property, may hold spaces, braces, // and backslash escapes."""
     tokens: list[str] = []
+    opens = closes = 0
     i, n = 0, len(line)
     while i < n:
         ch = line[i]
         if ch.isspace():
             i += 1
             continue
-        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+        if line.startswith("//", i):
             break
         if ch in "{}":
-            tokens.append(ch)
+            opens += ch == "{"
+            closes += ch == "}"
             i += 1
             continue
-        if ch == '"':
-            buf = []
-            i += 1
-            while i < n and line[i] != '"':
-                if line[i] == "\\" and i + 1 < n:
-                    i += 1
-                    esc = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}.get(line[i], line[i])
-                    buf.append(esc)
-                else:
-                    buf.append(line[i])
+        buf: list[str] = []
+        quoted = False
+        while i < n and (quoted or not (line[i].isspace() or line[i] in "{}")):
+            if line[i] == '"':
+                quoted = not quoted
+            elif quoted and line[i] == "\\" and i + 1 < n:
                 i += 1
+                buf.append({"n": "\n", "r": "\r", "t": "\t"}.get(line[i], line[i]))
+            else:
+                buf.append(line[i])
             i += 1
-            tokens.append("".join(buf))
-            continue
-        start = i
-        while i < n and not line[i].isspace() and line[i] not in "{}":
-            i += 1
-        tokens.append(line[start:i])
-    return tokens
+        tokens.append("".join(buf))
+    return tokens, opens, closes
 
 
 def parse_cosmic_randr_kdl(text: str) -> list[dict]:
@@ -382,14 +380,10 @@ def parse_cosmic_randr_kdl(text: str) -> list[dict]:
         })
 
     for raw in text.splitlines():
-        toks = _kdl_tokens(raw)
-        if not toks:
-            continue
-        opens = toks.count("{")
-        closes = toks.count("}")
-        head = toks[0]
+        toks, opens, closes = _kdl_tokens(raw)
+        head = toks[0] if toks else ""
         if depth == 0 and head == "output":
-            enabled = "enabled=#false" not in toks
+            enabled = "enabled=#false" not in toks and "enabled=false" not in toks  # KDL v2, v1
             cur = {"enabled": enabled, "x": 0, "y": 0, "scale": 1.0, "transform": "normal", "mode": None}
             in_modes = False
         elif cur is not None and depth == 1:
@@ -408,7 +402,7 @@ def parse_cosmic_randr_kdl(text: str) -> list[dict]:
             elif head == "transform" and len(toks) >= 2:
                 cur["transform"] = toks[1].lower()
         elif cur is not None and in_modes and head == "mode" and len(toks) >= 3:
-            if "current=#true" in toks:
+            if "current=#true" in toks or "current=true" in toks:
                 try:
                     cur["mode"] = (int(toks[1]), int(toks[2]))
                 except ValueError:

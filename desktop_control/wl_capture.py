@@ -94,19 +94,25 @@ def shm_to_image(buf: bytes | bytearray | memoryview | mmap.mmap, width: int, he
     return apply_transform(img, transform)
 
 
+def _logical_buffer(out: dict, transform: int) -> tuple[int, int]:
+    """Buffer size of an output at scale 1, for when the real one is unknown."""
+    return (out["height"], out["width"]) if transform & 1 else (out["width"], out["height"])
+
+
+def _scale_down(v: int, logical: int, physical: int) -> int:
+    """Physical pixel -> the logical pixel it lies in. One pixel past an edge is rounding and is put on
+    the edge; farther out stays out, so that a move check does not take it for the edge."""
+    v = v * logical // physical
+    return min(max(v, 0), logical - 1) if -1 <= v <= logical else v
+
+
 def cursor_to_logical(px: int, py: int, out: dict, buf_size: tuple[int, int] | None = None,
                       transform: int = 0) -> tuple[int, int]:
     """Map a cursor_session position on `out` (in transformed buffer pixels) into global logical coordinates."""
     lw, lh = out["width"], out["height"]
-    if buf_size and buf_size[0] > 0 and buf_size[1] > 0:
-        bw, bh = buf_size
-        px, py, uw, uh = untransform_point(px, py, bw, bh, transform)
-        if uw != lw or uh != lh:
-            px = round(px * lw / uw)
-            py = round(py * lh / uh)
-    elif transform & 7:
-        px, py, _, _ = untransform_point(px, py, lw, lh, transform)
-    return out["left"] + px, out["top"] + py
+    bw, bh = buf_size if buf_size and buf_size[0] > 0 and buf_size[1] > 0 else _logical_buffer(out, transform)
+    px, py, uw, uh = untransform_point(px, py, bw, bh, transform)
+    return out["left"] + _scale_down(px, lw, uw), out["top"] + _scale_down(py, lh, uh)
 
 
 class _Client(Connection):
@@ -135,7 +141,8 @@ def _query_outputs(c: _Client) -> list[dict]:
     for gname, _ in out_globals:
         oid, _ = c.bind_version("wl_output", 4, name=gname)
         info = {"oid": oid, "global_name": gname, "left": 0, "top": 0, "width": 0, "height": 0,
-                "name": "", "transform": 0, "phys_w": 0, "phys_h": 0, "has_xdg_pos": False, "has_xdg_size": False}
+                "name": "", "transform": 0, "phys_w": 0, "phys_h": 0, "scale": 1,
+                "has_xdg_pos": False, "has_xdg_size": False}
         by_oid[oid] = info
         if xdg_mgr is not None:
             xid = c.new_id()
@@ -158,6 +165,8 @@ def _query_outputs(c: _Client) -> list[dict]:
                 flags, w, h = struct.unpack_from("=Iii", args, 0)
                 if flags & 1:  # WL_OUTPUT_MODE_CURRENT
                     info["phys_w"], info["phys_h"] = w, h
+            elif op == 3 and len(args) >= 4:  # wl_output.scale
+                info["scale"] = max(1, struct.unpack_from("=i", args, 0)[0])
             elif op == 4 and len(args) >= 4:  # wl_output.name
                 info["name"], _ = c.unpack_string(args, 0)
         elif obj in by_xid:
@@ -179,7 +188,7 @@ def _query_outputs(c: _Client) -> list[dict]:
             w, h = info["phys_w"], info["phys_h"]
             if info["transform"] & 1:
                 w, h = h, w
-            info["width"], info["height"] = w, h
+            info["width"], info["height"] = w // info["scale"], h // info["scale"]
         if info["width"] > 0 and info["height"] > 0:
             res.append(info)
     if not res:
@@ -290,15 +299,29 @@ def _capture_output(c: _Client, cap_mgr: int, src_mgr: int, shm_id: int, out_inf
             pass
 
 
-_buf_sizes: dict[int, tuple[int, int]] = {}  # wl_output global_name -> last captured (bw, bh)
+# wl_output global_name -> (mode and transform at the last capture, its (bw, bh))
+_buf_sizes: dict[int, tuple[tuple[int, int, int], tuple[int, int]]] = {}
 
 
-def supported(timeout: float = 1.5) -> bool:
-    """True when the compositor exposes ext-image-copy-capture-v1 + wl_shm + wl_output."""
+def _mode_key(o: dict) -> tuple[int, int, int]:
+    return o["phys_w"], o["phys_h"], o["transform"]
+
+
+def _buffer_size(o: dict) -> tuple[int, int] | None:
+    """Buffer size of `o`: as last captured if the mode is still the same, else the current mode."""
+    key, size = _buf_sizes.get(o["global_name"], (None, None))
+    if size is not None and key == _mode_key(o):
+        return size
+    return (o["phys_w"], o["phys_h"]) if o["phys_w"] > 0 and o["phys_h"] > 0 else None
+
+
+def supported(timeout: float = 1.5) -> bool | None:
+    """True when the compositor exposes ext-image-copy-capture-v1 + wl_shm + wl_output, False when it
+    answered without them, None when it could not be asked (no connection, no answer in time)."""
     try:
         c = _Client(timeout)
     except (Refused, OSError):
-        return False
+        return None
     try:
         return all(n in c.globals for n in (CAP_MANAGER, SRC_MANAGER, "wl_shm", "wl_output"))
     finally:
@@ -327,7 +350,7 @@ def capture_screen(timeout: float = 5.0) -> Image.Image:
 def capture_region(left: int | None, top: int | None, width: int | None, height: int | None,
                    timeout: float = 5.0) -> Image.Image:
     """Capture only the outputs intersecting (left, top, width, height) and return the cropped
-    logical-pixel RGB image. Pass None for full virtual desktop."""
+    logical-pixel RGB image; the parts no output shows are black. Pass None for full virtual desktop."""
     deadline = time.monotonic() + timeout
     try:
         c = _Client(timeout)
@@ -347,19 +370,21 @@ def capture_region(left: int | None, top: int | None, width: int | None, height:
             rl, rt, rw, rh = int(left), int(top), int(width), int(height)
             rr, rb = rl + rw, rt + rh
             target_outs = [o for o in outs if o["left"] < rr and o["left"] + o["width"] > rl
-                           and o["top"] < rb and o["top"] + o["height"] > rt] or outs
+                           and o["top"] < rb and o["top"] + o["height"] > rt]
+            if not target_outs:
+                raise CaptureError(f"the area {rw}x{rh} at ({rl}, {rt}) is outside every monitor")
         if len(target_outs) == 1 and (rl, rt, rw, rh) == (target_outs[0]["left"], target_outs[0]["top"],
                                                           target_outs[0]["width"], target_outs[0]["height"]):
             o = target_outs[0]
             img, bsz = _capture_output(c, cap_mgr, src_mgr, shm_id, o, deadline)
-            _buf_sizes[o["global_name"]] = bsz
+            _buf_sizes[o["global_name"]] = (_mode_key(o), bsz)
             if img.size != (rw, rh):
                 img = img.resize((rw, rh), Image.LANCZOS)
             return img
         canvas = Image.new("RGB", (rw, rh), (0, 0, 0))
         for o in target_outs:
             img, bsz = _capture_output(c, cap_mgr, src_mgr, shm_id, o, deadline)
-            _buf_sizes[o["global_name"]] = bsz
+            _buf_sizes[o["global_name"]] = (_mode_key(o), bsz)
             if img.size != (o["width"], o["height"]):
                 img = img.resize((o["width"], o["height"]), Image.LANCZOS)
             canvas.paste(img, (o["left"] - rl, o["top"] - rt))
@@ -410,11 +435,9 @@ def cursor_position(timeout: float = 1.5) -> tuple[int, int] | None:
             for csess, st in state.items():
                 if st["entered"] and st["pos"] is not None:
                     o = sessions[csess]
-                    bsz = _buf_sizes.get(o["global_name"])
-                    if bsz is None and o["phys_w"] > 0 and o["phys_h"] > 0:
-                        bsz = (o["phys_w"], o["phys_h"])
+                    bsz = _buffer_size(o)
                     px, py = st["pos"]
-                    bw, bh = bsz if bsz else (o["width"], o["height"])
+                    bw, bh = bsz or _logical_buffer(o, o["transform"])
                     pt = cursor_to_logical(px, py, o, bsz, transform=o["transform"])
                     if 0 <= px < bw and 0 <= py < bh:
                         return pt
