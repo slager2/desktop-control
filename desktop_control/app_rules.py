@@ -77,6 +77,10 @@ def opener(target: str) -> str | None:
         return None
 
 
+# Run many apps: an entry that starts through one of them does not speak for it.
+INTERPRETER = re.compile(r"(python|pypy|perl|ruby|node|java|gjs|bash|sh|dash|zsh|wine|electron)[\d.]*")
+
+
 class AppRules:
     def __init__(self, env=None):
         env = os.environ if env is None else env
@@ -198,7 +202,8 @@ class AppRules:
             names = {i} if i else said - ({app} if re.search(r"\s.*[./\\]", app) else set())  # not from the arguments
             # Exec-based matches tighten DENY checks (e.g. launch("cosmic-files") vs com.system76.CosmicFiles)
             # without ever expanding ALLOW (preventing launch("python3") via an allowed Python .desktop entry).
-            deny_extra = set(desktop_entry.find_ids_by_exec(os.path.basename(argv[0]))) if (linux and argv) else set()
+            prog = os.path.basename(argv[0])
+            deny_extra = set(desktop_entry.find_ids_by_exec(prog)) if linux and not INTERPRETER.fullmatch(prog) else set()
         if i and linux:
             names.add(os.path.basename(desktop_entry.desktop_program(desktop_entry.exec_for(i) or [])))
         names.discard("")

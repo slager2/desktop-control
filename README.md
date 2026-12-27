@@ -80,6 +80,7 @@ Protected:
   mouse or keyboard pauses it, also during `wait`. `resume` refuses if the human was active in
   the last 3 seconds.
   - Keyboard and mouse on X11, Windows and macOS.
+  - Keyboard and mouse on Pop!_OS COSMIC, through its idle notifier (tested by the contributor).
   - Mouse only on KDE (via kdotool) and Hyprland.
   - Not detected on sway and GNOME; `doctor` says so.
 - **No input into the wrong place.** `focus_window`, `type_text(window=)`, `key(window=)`, clicks on
@@ -257,6 +258,8 @@ COSMIC does not use these two by default. Don't take `Super+Escape`: it locks th
 
 Known limits on COSMIC: while an overlay such as `cosmic-launcher` is open, the previous window may still be reported as
 active (`cosmic-comp#3207`), and `libcosmic` apps may have an empty accessibility tree, so use OCR there.
+Windows on another workspace count as being on the screen: an app closed with `DESKTOP_DENY_APPS` can block clicks and
+black out its area from there. Minimize it.
 
 If `desktop-control stop` is unknown after an update, run the installer again. Try the stop once
 before you rely on it: `doctor` must then show `✗ stop`.
@@ -265,6 +268,7 @@ before you rely on it: `doctor` must then show `✗ stop`.
 
 `DESKTOP_DENY_APPS` and `DESKTOP_ALLOW_APPS` take app names as `list_windows` shows them, separated by commas, in any
 case: the whole name or a part between dots (`kate` means `org.kde.kate`, but not `skate`). A deny beats an allow.
+A deny also ignores `-`, `_` and spaces: `cosmic-files` closes `com.system76.CosmicFiles`. An allow does not: write `CosmicFiles`.
 Window titles never count, because a web page picks its own title. For an app that is closed to the agent:
 
 - **Mouse:** refused where its window is on top; for `drag` the whole way counts. **Keyboard:** refused while it is

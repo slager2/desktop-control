@@ -6,7 +6,7 @@ import sys
 import pytest
 from PIL import Image
 
-from desktop_control import wl_clip_owner, wl_idle, wl_wire
+from desktop_control import app_rules, wl_clip_owner, wl_idle, wl_wire
 from desktop_control.backends import wayland
 from desktop_control.backends.base import BackendError
 
@@ -126,3 +126,32 @@ def test_idle_since_connecting_does_not_date_the_last_input():
     now[0] = 11.0
     st.on_idled()
     assert st.idle_ms() == 200
+
+
+def test_clipboard_comes_back_when_wl_copy_fails_after_setting_it(monkeypatch):
+    b = wayland.WaylandBackend.__new__(wayland.WaylandBackend)
+    board = [b"USER DATA"]
+
+    def copy(data, *a, **k):
+        board[0] = data
+        if data == b"agent text":
+            raise BackendError("wl-copy timed out")
+    for name, value in {"_clip_get": lambda sel: ("text/plain", b"USER DATA"), "_has_data_control": lambda: False,
+                        "_clip_set": copy, "_sensitive": lambda: [], "_has": lambda t: True,
+                        "_run": lambda *a, **k: board[0]}.items():
+        monkeypatch.setattr(b, name, value, raising=False)
+    with pytest.raises(BackendError, match="timed out"):
+        b._paste_plan([("text", "agent text")], "ctrl+v")
+    assert board == [b"USER DATA"]
+
+
+def test_a_denied_script_does_not_close_its_interpreter(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_rules.sys, "platform", "linux")
+    monkeypatch.setattr(app_rules.desktop_entry, "APP_DIRS", [str(tmp_path)])
+    (tmp_path / "printers.desktop").write_text("[Desktop Entry]\nName=Printers\nExec=python3 /opt/p.py\n")
+    (tmp_path / "org.x.Vault.desktop").write_text("[Desktop Entry]\nName=Vault\nExec=x-vault\n")
+    rules = app_rules.AppRules({"DESKTOP_DENY_APPS": "printers,org.x.Vault"})
+    rules.check_launch("python3 my.py")
+    for closed in ("printers", "x-vault"):
+        with pytest.raises(BackendError):
+            rules.check_launch(closed)

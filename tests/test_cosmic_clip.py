@@ -135,7 +135,8 @@ class Compositor:
         self.listener = socket.socket(socket.AF_UNIX)
         self.listener.bind(path)
         self.listener.listen(20)
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.acceptor = threading.Thread(target=self.accept, daemon=True)
+        self.acceptor.start()
 
     def accept(self):
         while True:
@@ -165,6 +166,8 @@ class Compositor:
         return r
 
     def close(self):
+        self.listener.shutdown(socket.SHUT_RDWR)  # wakes accept(), which would else serve the next test's socket
+        self.acceptor.join(5)
         self.listener.close()
         with self.lock:
             for p in self.peers:

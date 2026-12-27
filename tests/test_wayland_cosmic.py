@@ -559,11 +559,14 @@ def test_cosmic_tracker_push_state_and_capabilities():
             self.sent = []
             self._nid = 100
             self.global_list = []
+            self.callbacks, self.synced = set(), 0
         def new_id(self):
             self._nid += 1
             return self._nid
         def send(self, obj, op, args=b""):
             self.sent.append((obj, op, args))
+            if (obj, op) == (1, 0):  # wl_display.sync: answered at once, nothing else was on the way
+                tr._handled = struct.unpack("=I", args)[0]
         unpack_string = staticmethod(wl_wire.Connection.unpack_string)
     c = FakeC()
     tr._flist, tr._cinfo, tr._mgr, tr._seat = 10, 11, 12, 13
@@ -698,6 +701,7 @@ def test_cosmic_tracker_closed_sends_destroy_and_prunes():
             self.sent = []
             self._nid = 100
             self.global_list = []
+            self.callbacks, self.synced = set(), 0
 
         def new_id(self):
             self._nid += 1

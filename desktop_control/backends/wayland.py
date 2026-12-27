@@ -1653,9 +1653,8 @@ class WaylandBackend(Backend):
                         self.keys([combo])
                         self.wait_after_paste(0.6)
                     else:
-                        encoded = chunk.encode()
-                        self._clip_set(encoded, sel + self._sensitive())
-                        data = encoded
+                        data = chunk.encode()  # first: wl-copy may fail after it has set the clipboard
+                        self._clip_set(data, sel + self._sensitive())
                         if last_owner is not None:  # only now: had the copy failed, the restore needs it
                             last_owner.release()
                             last_owner = None
@@ -2533,7 +2532,7 @@ class WaylandBackend(Backend):
             if native_dc and has_wl:
                 rows.append(("text input", True, "native ext-data-control-v1 (no focus flash, marks SECRET_HINT) + /dev/uinput paste"))
             elif native_dc:
-                rows.append(("text input", None, "native ext-data-control-v1 pastes text, but wl-copy is needed to restore a previous clipboard"))
+                rows.append(("text input", True, "native ext-data-control-v1 + /dev/uinput paste, the clipboard is restored"))
             else:
                 rows.append(("text input", has_wl, "wl-copy + paste keys through /dev/uinput, the clipboard is restored"
                              if has_wl else f"no wl-clipboard: {INSTALL['wl-clipboard']}"))
