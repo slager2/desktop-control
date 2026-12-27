@@ -14,6 +14,7 @@
 # Env ATSPI_GEOM="x,y,w,h" (window geometry) breaks ties between windows of one process;
 # ATSPI_CONTENT="x,y,w,h" is that geometry minus the CSD shadow (_GTK_FRAME_EXTENTS): the origin
 # added to WINDOW_COORDS for toolkits whose desktop coordinates are wrong (GTK 4).
+# ATSPI_APP_ID (the window's app id) finds the window when PID is 0, see _frame_by_app().
 # Prints one JSON object on stdout.
 #
 #   python3 -I atspi.py serve      (long-lived worker, see serve())
@@ -130,7 +131,7 @@ def extents(node):
 
 
 class AmbiguousWindow(Exception):
-    """Multiple AT-SPI windows matched the same title when pid was unknown."""
+    """Several AT-SPI windows fit a window whose pid is unknown."""
 
 
 _GENERIC_APP_TOKENS = frozenset({
@@ -140,31 +141,70 @@ _GENERIC_APP_TOKENS = frozenset({
 
 
 def _norm_app_parts(name):
+    """Short names an app may go by, without case and separators. A reverse-DNS id gives its last part and the
+    last parts together (org.telegram.desktop: "telegramdesktop"); a last part that any app may have (desktop,
+    client) gives way to the one before it. Any other name ("cosmic-files", "draw.io") is only itself."""
     raw = (name or "").strip().casefold()
-    if not raw:
-        return set()
-    out = {raw, re.sub(r"[-_\s]+", "", raw)}
-    if "." in raw:
-        last = raw.rsplit(".", 1)[-1]
-        for cand in (last, re.sub(r"[-_\s]+", "", last)):
-            if cand and cand not in _GENERIC_APP_TOKENS:
-                out.add(cand)
-    return {x for x in out if x and x not in _GENERIC_APP_TOKENS}
+    parts = [re.sub(r"[-_\s]+", "", p) for p in raw.split(".")]
+    if len(parts) < 3 or " " in raw:
+        out = {"".join(parts)}
+    else:
+        out = {"".join(parts[i:]) for i in range(1, len(parts))}
+        while parts and parts[-1] in ("desktop", "client", "app", "application", "browser", "main", "gui"):
+            out.discard(parts.pop())
+            out.update(parts[-1:])
+    return out - _GENERIC_APP_TOKENS - {""}
+
+
+def _app_match(app_id, name):
+    """How well an AT-SPI app name fits a window's app id: 2 the same, 1 a short name of it, 0 another app."""
+    a, b = (app_id or "").strip().casefold(), (name or "").strip().casefold()
+    if a == b:
+        return 2 if a else 0
+    if all(s.count(".") > 1 and " " not in s for s in (a, b)):  # two whole ids: org.good.Files is not org.bad.Files
+        return int(re.sub(r"[-_]+", "", a) == re.sub(r"[-_]+", "", b))
+    return int(bool(_norm_app_parts(a) & _norm_app_parts(b)))
+
+
+def _frame_by_app(app_id, title):
+    """The window of an app known only by its id (COSMIC gives no pid). Another app's window must never stand in
+    for it: only the exact title counts, only in an app whose name fits the id, and only when one window is left.
+    None when there is none (also when the app itself goes by a name that has nothing in common with its id)."""
+    found = {2: [], 1: []}
+    full = False
+    for app in pyatspi.Registry.getDesktop(0):
+        try:
+            rank = _app_match(app_id, app.name)
+            full = full or rank == 2
+            wins = list(app) if rank else []
+        except Exception:
+            continue
+        for w in wins:
+            try:
+                if w is not None and (w.name or "") == title:
+                    found[rank].append(w)
+            except Exception:
+                pass
+    hits = found[2 if full else 1]  # the app is there under its whole id: a namesake is another app
+    if not title and not full:
+        return None
+    if len(hits) > 1 and full:
+        fits = [w for w in hits if _geom_score(w) < 80]  # decorations differ a little between WM and toolkit
+        hits = fits if len(fits) == 1 else hits
+    if len(hits) > 1:
+        raise AmbiguousWindow(f'ambiguous window "{sanitize(title, 80)}" in AT-SPI ({len(hits)} matches)')
+    return hits[0] if hits else None
 
 
 def frame(pid, title):
     app_id = REQ_ENV["env"].get("ATSPI_APP_ID", "")
-    want_app = _norm_app_parts(app_id) if (pid == 0 and app_id) else set()
+    if not pid and app_id:
+        return _frame_by_app(app_id, title)
     mine, others = [], []
     for app in pyatspi.Registry.getDesktop(0):
         try:
             wins = [w for w in app if w is not None]
-            if pid and app.get_process_id() == pid:
-                mine.extend(wins)
-            elif want_app and (_norm_app_parts(getattr(app, "name", "") or "") & want_app):
-                mine.extend(wins)
-            else:
-                others.extend(wins)
+            (mine if app.get_process_id() == pid else others).extend(wins)
         except Exception:
             continue
     if REQ_ENV["env"].get("ATSPI_GEOM") and len(mine) > 1:
@@ -174,26 +214,18 @@ def frame(pid, title):
     tests = [lambda w: w.name == title]
     if title:  # "" is a substring of every name: no fuzzy title match then
         tests.append(lambda w: bool(w.name) and (w.name in title or title in w.name))
-    for test in tests + [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True]:
-        for w in mine:
-            try:
-                if test(w):
-                    return w
-            except Exception:
-                pass
+    pools = [(mine, tests + [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True])]
     if title:  # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last;
         # in a foreign process only the exact title counts (a partial one could be any app's window)
-        hits = []
-        for w in others:
-            try:
-                if w.name == title:
-                    hits.append(w)
-            except Exception:
-                pass
-        if pid == 0 and len(hits) > 1:
-            raise AmbiguousWindow(f'ambiguous window "{title}" in AT-SPI ({len(hits)} matches)')
-        if hits:
-            return hits[0]
+        pools.append((others, tests[:1]))
+    for pool, pool_tests in pools:
+        for test in pool_tests:
+            for w in pool:
+                try:
+                    if test(w):
+                        return w
+                except Exception:
+                    pass
     return None
 
 
@@ -920,6 +952,8 @@ class FrameCache:
 
     def find(self, env):
         def find(pid, title):
+            if not pid and env.get("ATSPI_APP_ID"):  # known by its title only: a second such window must be noticed
+                return _lookup(pid, title)
             k = self.key(pid, title, env)
             hit = self.entries.get(k)
             if hit is not None:
