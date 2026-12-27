@@ -22,10 +22,10 @@ Each row says only what has actually been checked.
 
 | Platform | Backend | Checked |
 |---|---|---|
-| Linux X11 | XTest and Xlib in-process (xdotool, wmctrl/xprop as fallback), xclip, AT-SPI | **live**: 30 live tests in a nested X server (clicks, typing, accessibility actions, GTK 3/4 coordinates, password fields, OCR), plus CI under Xvfb |
+| Linux X11 | XTest and Xlib in-process (xdotool, wmctrl/xprop as fallback), xclip, AT-SPI | **live**: 140 live tests in a nested X server (clicks, typing, accessibility actions, GTK 3/4 coordinates, password fields, OCR), plus CI under Xvfb |
 | Linux Wayland, KDE Plasma 6 | dotool (mouse), kdotool (cursor, windows), ydotool (keys), spectacle, AT-SPI | **unit tests only** for the dotool/kdotool mouse path. A field test on KDE showed the old ydotool path always landed at (0, 0), and a manual dotool click hit the target exactly. Acceptance on real KDE is pending |
 | Linux Wayland, sway | virtual pointer (`zwlr_virtual_pointer_v1`), wtype, grim, swaymsg, AT-SPI | **live** in a nested sway 1.9: clicks, drag, scroll in 4 directions, Cyrillic typing, HTML clipboard. On a compositor without that protocol drag is refused, and so is scroll without dotool |
-| Linux Wayland, Pop!_OS COSMIC | native `ext-image-copy-capture-v1` (screen + cursor), `zcosmic-toplevel-info/manager`, `ext-data-control-v1` clipboard, `ext-idle-notifier-v1` v2, direct `/dev/uinput` (or `dotool`/`wtype`), `cosmic-randr --kdl`, AT-SPI | **live** on Pop!_OS 24.04 COSMIC: screenshots (~20 ms), exact cursor position, push window list/focus/max/min/restore/close, direct `/dev/uinput` mouse/keys, `cosmic-term` typing, idle detection (mouse & keyboard, ignores video inhibitors). Arbitrary `move`/`resize` and stacking order are not exposed by COSMIC protocols; `DESKTOP_COSMIC_KEYS=auto|wtype|uinput|dotool|ydotool` overrides key transport |
+| Linux Wayland, Pop!_OS COSMIC | native `ext-image-copy-capture-v1` (screen + cursor), `zcosmic-toplevel-info/manager`, `ext-data-control-v1` clipboard, `ext-idle-notifier-v1` v2, direct `/dev/uinput` (or `dotool`/`wtype`), `cosmic-randr --kdl`, AT-SPI | **tested by the contributor** on Pop!_OS 24.04, not by the maintainers; CI has only unit tests. Reported working: screenshots, cursor position, window list, focus, maximize, minimize, restore and close, mouse and keys through `/dev/uinput`, typing in `cosmic-term`, noticing the human's mouse and keyboard. With several monitors the mouse refuses when its position cannot be verified. On a non-US layout letter shortcuts need `wtype`. COSMIC gives no way to move or resize a window or to read the stacking order |
 | Linux Wayland, Hyprland, GNOME | hyprctl / portal, dotool or ydotool | not checked |
 | Windows 10/11 | SendInput, UI Automation | **experimental**: CI live tests on a Windows runner (mouse, click, Cyrillic typing) |
 | macOS 12+ | Quartz events, AX API | **experimental**: CI live tests pass for the mouse; window titles need Screen Recording, which CI lacks |
@@ -200,6 +200,8 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_SYSTEM_PYTHON` | `/usr/bin/python3` | Python that has `pyatspi` (the distro one) |
 | `DESKTOP_DOCTOR_PROBE` | off | `1`: `doctor` moves the pointer 10 px and back to check the mouse really works |
 | `DESKTOP_DOTOOL_DELAY` | 0.5 | Wayland: wait after starting dotool before the first command (without dotoold) |
+| `DESKTOP_UINPUT_DELAY` | 0.5 | COSMIC: wait after creating our own `/dev/uinput` device before the first event. Unset: the value of `DESKTOP_DOTOOL_DELAY` |
+| `DESKTOP_COSMIC_KEYS` | auto | COSMIC: what presses the keys: `auto`, `wtype`, `uinput`, `dotool` or `ydotool`. `auto` takes `wtype` if it is installed, then `/dev/uinput` |
 | `DESKTOP_READ_ONLY` | off | `1`: only the tools that look. Off: empty, `0`, `false`, `no`, `off`; anything else counts as on |
 | `DESKTOP_DENY_BUTTONS` | empty | Buttons the agent must not press, see [below](#buttons-the-agent-must-not-press) |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |

@@ -73,6 +73,21 @@ def test_readme_and_installer_print_the_same_commands():
 
 # ---------------- README ----------------
 
+def test_every_readme_table_row_has_as_many_cells_as_its_header():
+    header = None
+    for n, line in enumerate(README.splitlines(), 1):
+        if not line.startswith("|"):
+            header = None
+            continue
+        cells = len(re.findall(r"(?<!\\)\|", line))  # GitHub splits at | inside `code` too
+        header = header or cells
+        assert cells == header, f"README line {n}: {cells - 1} cells, the header has {header - 1}"
+
+
+def test_readme_settings_name_the_cosmic_variables():
+    settings = README.split("### Settings")[1].split("### Stopping")[0]
+    assert "| `DESKTOP_COSMIC_KEYS` |" in settings and "| `DESKTOP_UINPUT_DELAY` |" in settings
+
 
 def test_hotkeys_do_not_take_a_default_of_cosmic():
     # cosmic-comp data/keybindings.ron: Super+Escape locks the screen, with Shift it logs out
