@@ -161,6 +161,28 @@ print(n)
 '''
 
 
+RAW_TREE = """
+import sys, pyatspi
+def show(n, depth):
+    st = n.getState()
+    e = n.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
+    print("  " * depth, n.getRoleName(), repr(n.name), (e.x, e.y, e.width, e.height),
+          [str(s.value_nick) for s in st.getStates()])
+    for c in n:
+        show(c, depth + 1) if c is not None else print("  " * depth, "  (no child)")
+for app in pyatspi.Registry.getDesktop(0):
+    if app is not None and app.get_process_id() == int(sys.argv[1]):
+        for w in app:
+            show(w, 0)
+"""
+
+
+def _raw_tree(pid: int) -> str:
+    """Everything AT-SPI says about the windows of pid, also what the helper leaves out."""
+    p = subprocess.run([SYS_PY, "-c", RAW_TREE, str(pid)], capture_output=True, text=True, timeout=30)
+    return p.stdout + p.stderr
+
+
 def _type_secrets(pid: int, prefix: str) -> int:
     """Put a secret into every single-line field via AT-SPI (no keyboard)."""
     p = subprocess.run([SYS_PY, "-c", TYPE_SECRETS, str(pid), prefix], capture_output=True, text=True, timeout=30)
@@ -216,13 +238,8 @@ def test_testwin_hidden_fields_never_in_output(win, gtk):
     nameless = [i for i in items if i["name"] == "" and i["role"] == "password text"]
     assert nameless and all(w.helper(m, req=req(nameless[0], text="x")) == {"error": "password"}
                             for m in ("set", "act", "focus", "text"))
-    for _ in range(20):  # multi-line text still readable; a slow CI machine may give it a moment later
-        if any("многострочный" in i.get("value", "") for i in items):
-            break
-        time.sleep(0.25)
-        items = w.tree()
-    else:
-        raise AssertionError(items)
+    # multi-line text still readable
+    assert any("многострочный" in i.get("value", "") for i in items), _raw_tree(w.p.pid)
 
 
 # ---------------- through X11Backend (argv item + stdin text) ----------------

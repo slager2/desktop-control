@@ -107,6 +107,7 @@ def build(win):
         add(box, entry("", name="Город"))
         view = Gtk.TextView()
         view.get_buffer().set_text("многострочный текст")
+        view.set_size_request(-1, 40)  # else GTK 4 now and then leaves it 0 px high, and what is not there is not listed
         add(box, view)
     if GTK == "4":
         win.set_child(box)
