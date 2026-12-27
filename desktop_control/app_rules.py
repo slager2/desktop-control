@@ -121,56 +121,32 @@ class AppRules:
         apps = {w["id"]: w["app"] for w in rows}
         return [(box, apps[i]) for i, box in boxes], known
 
-    @staticmethod
-    def _clip_segment(a: tuple[int, int], b: tuple[int, int],
-                      box: tuple[int, int, int, int]) -> tuple[float, float] | None:
-        """Liang-Barsky clip of segment a->b against continuous box [x0, x1] x [y0, y1]
-        (adjacent tiles [0, 960) and [960, 1920) meet seamlessly without a 1 px phantom gap)."""
-        x0, y0, x1, y1 = box
-        if x1 <= x0 or y1 <= y0:
-            return None
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        t0, t1 = 0.0, 1.0
-        for p, q in ((-dx, a[0] - x0), (dx, x1 - a[0]), (-dy, a[1] - y0), (dy, y1 - a[1])):
-            if p == 0:
-                if q < 0:
-                    return None
-            else:
-                r = q / p
-                if p < 0:
-                    if r > t1:
-                        return None
-                    if r > t0:
-                        t0 = r
-                else:
-                    if r < t0:
-                        return None
-                    if r < t1:
-                        t1 = r
-        return (t0, t1)
-
     def check_path(self, a: tuple[int, int], b: tuple[int, int]) -> None:
-        """Refuse unless the pointer may go straight from a to b (analytic O(W log W) Liang-Barsky)."""
+        """Refuse unless the pointer may go straight from a to b: every point of the way counts, also a touched corner.
+
+        Only crossings with window edges and the stretches between them are looked at. All in whole numbers, since
+        rounding could step over a corner: positions along the way are counted in steps of 1/n, and with
+        n = 2|dx||dy| every crossing and every middle between two crossings is a whole step."""
         if not self.on:
             return
         wins, known = self.scene()
-        cuts: set[float] = {0.0, 1.0}
-        for box, _app in wins:
-            seg = self._clip_segment(a, b, box)
-            if seg is not None:
-                cuts.add(seg[0])
-                cuts.add(seg[1])
-        pts = sorted(cuts)
-        samples: list[float] = list(pts)
-        for p0, p1 in zip(pts, pts[1:]):
-            if p1 - p0 > 1e-12:
-                samples.append((p0 + p1) * 0.5)
         dx, dy = b[0] - a[0], b[1] - a[1]
-        for t in samples:
-            px, py = a[0] + dx * t, a[1] + dy * t
-            here = [app for (x0, y0, x1, y1), app in wins if x0 <= px < x1 and y0 <= py < y1]
+        n = 2 * (abs(dx) or 1) * (abs(dy) or 1)
+        near, cuts = [], {0, n}
+        for (x0, y0, x1, y1), app in wins:
+            if x0 > max(a[0], b[0]) or x1 <= min(a[0], b[0]) or y0 > max(a[1], b[1]) or y1 <= min(a[1], b[1]):
+                continue
+            near.append((x0 * n, y0 * n, x1 * n, y1 * n, app))
+            cuts.update((x - a[0]) * (n // dx) for x in (x0, x1) if dx)
+            cuts.update((y - a[1]) * (n // dy) for y in (y0, y1) if dy)
+        steps = sorted(c for c in cuts if 0 <= c <= n)
+        steps += [(p + q) // 2 for p, q in zip(steps, steps[1:])]
+        ok = {app: self.allowed(app) for *_, app in near}
+        for i in steps if a != b else (0,):
+            x, y = a[0] * n + dx * i, a[1] * n + dy * i
+            here = [app for x0, y0, x1, y1, app in near if x0 <= x < x1 and y0 <= y < y1]
             for app in here[-1:] if known else here:
-                if not self.allowed(app):
+                if not ok[app]:
                     raise self.refusal(app)
             if self.allow and not here:
                 raise BackendError(f"no window of an app from {ALLOW} is known at this point: nothing was done")

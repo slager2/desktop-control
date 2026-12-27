@@ -1,10 +1,15 @@
 """COSMIC review fixes: AT-SPI window choice without a pid, the exact drag path check, looser app names only in DENY."""
+import random
 import sys
+import time
 
 import pytest
 import test_atspi_helper as helper
 from test_atspi_helper import Node
 from test_atspi_serve import serve
+
+from desktop_control import app_rules
+from desktop_control.backends.base import BackendError
 
 atspi = helper.atspi  # the fake-pyatspi fixture
 SHOWN, ACTIVE = "STATE_SHOWING", "STATE_ACTIVE"
@@ -99,3 +104,75 @@ def test_worker_notices_a_second_window_with_the_title(atspi, monkeypatch):
     assert "error" not in serve(atspi, {"id": 1, **req})[0]
     app.append(Node("Home"))
     assert "ambiguous" in serve(atspi, {"id": 2, **req})[0]["error"]
+
+
+# ---- the way of a drag ----
+
+def verdict(wins, known, a, b, env):
+    r = app_rules.AppRules(env)
+    r.scene = lambda: (wins, known)
+    try:
+        r.check_path(a, b)
+        return True
+    except BackendError:
+        return False
+
+
+def brute(wins, known, a, b, allow):
+    """Every crossing lies on a multiple of 1/(|dx||dy|): look at all of them and between them, in integers."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n = 2 * max(1, abs(dx)) * max(1, abs(dy))
+    for k in range(n + 1):
+        x, y = a[0] * n + dx * k, a[1] * n + dy * k
+        here = [app for (x0, y0, x1, y1), app in wins if x0 * n <= x < x1 * n and y0 * n <= y < y1 * n]
+        if any(app == "bad" for app in (here[-1:] if known else here)) or (allow and not here):
+            return False
+    return True
+
+
+def test_corner_pixel_is_not_lost_to_rounding():
+    wins = [((0, 0, 4000, 4000), "ok"), ((483, 1511, 783, 1811), "bad")]
+    for known in (True, False):
+        assert not verdict(wins, known, (99, 1703), (851, 1327), {"DESKTOP_DENY_APPS": "bad"})
+
+
+def test_random_corner_touches_are_refused():
+    rnd = random.Random(1)
+    for _ in range(1500):
+        n = rnd.randrange(2, 60)
+        k, ux, uy = rnd.randrange(1, n), rnd.randrange(1, 20), -rnd.randrange(1, 20)
+        a = (rnd.randrange(0, 1500), rnd.randrange(1200, 2300))
+        x, y = a[0] + ux * k, a[1] + uy * k
+        wins = [((0, 0, 4000, 4000), "ok"), ((x, y, x + 300, y + 300), "bad")]
+        assert not verdict(wins, True, a, (a[0] + ux * n, a[1] + uy * n), {"DESKTOP_DENY_APPS": "bad"})
+
+
+def test_path_agrees_with_brute_force():
+    rnd = random.Random(20261227)
+    seen = set()
+    for _ in range(3000):
+        def point():
+            return rnd.randrange(-9, 10), rnd.randrange(-9, 10)
+        wins = [((x, y, x + rnd.randrange(0, 14), y + rnd.randrange(0, 14)), rnd.choice(("ok", "ok", "bad")))
+                for x, y in (point() for _ in range(rnd.randrange(0, 6)))]
+        if rnd.random() < 0.7:
+            wins.insert(0, ((-10, -10, 10, 10), "ok"))
+        a, b, known, allow = point(), point(), rnd.random() < 0.5, rnd.random() < 0.5
+        want = brute(wins, known, a, b, allow)
+        assert verdict(wins, known, a, b, {"DESKTOP_ALLOW_APPS": "ok"} if allow else {"DESKTOP_DENY_APPS": "bad"}) is want, \
+            (wins, known, a, b, allow)
+        seen.add((want, allow, known))
+    assert len(seen) == 8
+
+
+def test_long_drag_stays_fast():
+    rnd = random.Random(3)
+    wins = [((0, 0, 4000, 4000), "ok")] + [((x, y, x + 900, y + 700), "ok") for x, y in
+                                            ((rnd.randrange(3000), rnd.randrange(3000)) for _ in range(30))]
+    pts = [(rnd.randrange(4000), rnd.randrange(4000)) for _ in range(500)]
+    r = app_rules.AppRules({"DESKTOP_DENY_APPS": "bad"})
+    r.scene = lambda: (wins, True)
+    t = time.process_time()
+    for p, q in zip(pts, pts[1:]):
+        r.check_path(p, q)
+    assert time.process_time() - t < 5  # well under a second here; slow CI machines
