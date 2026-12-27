@@ -49,8 +49,21 @@ def test_only_cosmic_windows_are_looked_up_by_app_id(monkeypatch, compositor, se
     monkeypatch.setattr(b, "compositor", compositor, raising=False)
     seen = {}
     monkeypatch.setattr(wayland, "atspi_call", lambda argv, stdin, env, timeout: seen.update(env) or {})
+    monkeypatch.setattr(b, "windows", lambda: [
+        {"id": "1", "title": "t", "app": "org.good.Files"}, {"id": "2", "title": "t", "app": "org.bad.Files"},
+        {"id": "3", "title": "other", "app": "org.kde.kate"}], raising=False)
     b._atspi({"x": 0, "y": 0, "w": 9, "h": 9, "pid": 0, "title": "t", "app": "org.good.Files"}, "tree")
     assert ("ATSPI_APP_ID" in seen) is sent
+    assert seen.get("ATSPI_NAMESAKES") == ("org.bad.Files" if sent else None)
+
+
+@pytest.mark.parametrize("error, hint", [("window not found in AT-SPI", True), ('ambiguous window "t" in AT-SPI (2 matches)', False)])
+def test_no_atspi_hint_only_when_the_window_is_missing(monkeypatch, error, hint):
+    b = wayland.WaylandBackend.__new__(wayland.WaylandBackend)
+    monkeypatch.setattr(b, "_atspi", lambda *a, **k: {"error": error}, raising=False)
+    with pytest.raises(BackendError) as e:
+        b.a11y_tree({})
+    assert ("has no AT-SPI" in str(e.value)) is hint
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="passes file descriptors as Wayland does")

@@ -2208,6 +2208,9 @@ class WaylandBackend(Backend):
         env = {"ATSPI_GEOM": f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}'}
         if w.get("app") and self.compositor == "cosmic":  # its windows come without a pid
             env["ATSPI_APP_ID"] = str(w["app"])
+            others = {o["app"] for o in self.windows() if o["title"] == w.get("title") and o["app"] != w["app"]}
+            if others:
+                env["ATSPI_NAMESAKES"] = "\n".join(sorted(others))
         if self.compositor == "sway" and "cx" in w:
             # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
             # A helper that honours it answers with "coords": "window"; an older one ignores it.
@@ -2219,7 +2222,8 @@ class WaylandBackend(Backend):
     def a11y_tree(self, window: dict, query: str = "", role: str = "") -> dict:
         r = self._atspi(window, "tree", query, role)
         if r.get("error"):
-            raise BackendError(r["error"] + " (the app has no AT-SPI: work from screenshots)")
+            hint = "" if "ambiguous" in r["error"] else " (the app has no AT-SPI: work from screenshots)"
+            raise BackendError(r["error"] + hint)
         return {"window": r.get("window", ""), "items": _fix_items(r.get("items", []), window, r.get("coords", "")),
                 "total": r.get("total", 0)}
 

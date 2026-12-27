@@ -209,3 +209,22 @@ def test_doctor_shows_the_list_as_written():
     r.scene = lambda: ([], True)
     r.be = types.SimpleNamespace()
     assert "DESKTOP_DENY_APPS: cosmic-files;" in r.doctor()[0][2]
+
+
+def test_a_namesake_that_fits_two_open_windows_is_refused(find, atspi, monkeypatch):
+    """"Files" may be org.good.Files or org.bad.Files: with both windows open under one title, nobody can tell."""
+    home = Node("Home")
+    assert find("org.good.Files", "Home", App("Files", home)) is home
+    env = {"ATSPI_APP_ID": "org.good.Files", "ATSPI_NAMESAKES": "org.kde.kate\norg.bad.Files"}
+    monkeypatch.setitem(atspi.REQ_ENV, "env", env)
+    with pytest.raises(atspi.AmbiguousWindow):
+        atspi.frame(0, "Home")
+    monkeypatch.setitem(atspi.REQ_ENV, "env", {**env, "ATSPI_NAMESAKES": "org.kde.kate"})
+    assert atspi.frame(0, "Home") is home
+
+
+@pytest.mark.parametrize("raw", ["x" * 300, "one\ttwo", "line\nbreak"])
+def test_long_and_odd_titles_are_compared_as_the_window_list_shows_them(find, raw):
+    from desktop_control.a11y import sanitize
+    w = Node(raw)
+    assert find("org.good.Files", sanitize(raw), App("Files", w)) is w

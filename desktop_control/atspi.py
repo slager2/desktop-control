@@ -172,17 +172,23 @@ def _frame_by_app(app_id, title):
     None when there is none (also when the app itself goes by a name that has nothing in common with its id)."""
     found = {2: [], 1: []}
     full = False
+    title = sanitize(title)  # the window list shows titles this way
+    # ids of other windows with this title: a short name that fits one of them too tells nothing
+    others = REQ_ENV["env"].get("ATSPI_NAMESAKES", "").split("\n")
+    shared = False
     for app in pyatspi.Registry.getDesktop(0):
         try:
             rank = _app_match(app_id, app.name)
             full = full or rank == 2
             wins = list(app) if rank else []
+            either = rank == 1 and any(_app_match(o, app.name) for o in others)
         except Exception:
             continue
         for w in wins:
             try:
-                if w is not None and (w.name or "") == title:
+                if w is not None and sanitize(w.name) == title:
                     found[rank].append(w)
+                    shared = shared or either
             except Exception:
                 pass
     hits = found[2 if full else 1]  # the app is there under its whole id: a namesake is another app
@@ -193,6 +199,8 @@ def _frame_by_app(app_id, title):
         hits = fits if len(fits) == 1 else hits
     if len(hits) > 1:
         raise AmbiguousWindow(f'ambiguous window "{sanitize(title, 80)}" in AT-SPI ({len(hits)} matches)')
+    if hits and shared and not full:
+        raise AmbiguousWindow(f'ambiguous window "{sanitize(title, 80)}" in AT-SPI (it may belong to another app)')
     return hits[0] if hits else None
 
 
@@ -935,7 +943,7 @@ def main():
 
 # ---------------- serve: one long-lived worker ----------------
 
-ENV_KEYS = ("ATSPI_GEOM", "ATSPI_CONTENT", "ATSPI_COORDS", "ATSPI_APP_ID")
+ENV_KEYS = ("ATSPI_GEOM", "ATSPI_CONTENT", "ATSPI_COORDS", "ATSPI_APP_ID", "ATSPI_NAMESAKES")
 
 
 class FrameCache:
