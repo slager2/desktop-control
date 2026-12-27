@@ -1723,9 +1723,13 @@ class WaylandBackend(Backend):
             except (wl_cosmic.CosmicError, wl_cosmic.CosmicUnsupported) as e:
                 raise BackendError(str(e))
             if any(w.get("unplaced") for w in rows):  # it may be anywhere: as large as the desktop, not 0x0
-                d = self.monitors()[0]
-                box = {"x": d["left"], "y": d["top"], "w": d["width"], "h": d["height"]}
-                rows = [{**w, **box} if w.get("unplaced") else w for w in rows]
+                try:
+                    d = self.monitors()[0]
+                    x0, y0, w, h = d["left"], d["top"], d["width"], d["height"]
+                except BackendError:
+                    x0, y0, w, h = ANYWHERE[0], ANYWHERE[1], ANYWHERE[2] * 2, ANYWHERE[3] * 2
+                box = {"x": x0, "y": y0, "w": w, "h": h}
+                rows = [{**r, **box} if r.get("unplaced") else r for r in rows]
             return rows
         if self.compositor == "kde" and self._has("kdotool"):
             return self._kde_windows()

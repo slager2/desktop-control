@@ -372,6 +372,13 @@ def test_denied_window_without_geometry_may_be_anywhere(comp, be):
     assert be.done == ["keys"]
 
 
+def test_unplaced_window_is_listed_without_monitors_too(comp, be, monkeypatch):
+    lose(comp, B)
+    monkeypatch.setattr(be, "monitors", lambda: (_ for _ in ()).throw(BackendError("cosmic-randr failed")))
+    x, y, w, h = boxes(be.windows())["B"]
+    assert x <= -100000 and y <= -100000 and x + w >= 100000 and y + h >= 100000
+
+
 def test_minimized_window_without_geometry_closes_nothing(comp, be):
     lose(comp, B, MINIMIZED)
     ruled(be, deny="org.secret")
