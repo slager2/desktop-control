@@ -723,7 +723,9 @@ class WaylandBackend(Backend):
             return False
 
     def _cosmic_keys_pref(self) -> str:
-        return os.environ.get("DESKTOP_COSMIC_KEYS", "auto").strip().lower()
+        """DESKTOP_COSMIC_KEYS; "auto" for an unknown value (doctor names it)."""
+        pref = os.environ.get("DESKTOP_COSMIC_KEYS", "").strip().lower()
+        return pref if pref in ("wtype", "uinput", "dotool", "ydotool") else "auto"
 
     def _use_uinput(self) -> bool:
         return self.compositor == "cosmic" and os.access("/dev/uinput", os.W_OK) and not self._has("dotool")
@@ -2439,7 +2441,7 @@ class WaylandBackend(Backend):
             if self.wlroots:
                 rows.append(("wtype", False, f"better for wlroots: {INSTALL['wtype']}"))
         if self.compositor == "cosmic":
-            pref = self._cosmic_keys_pref()
+            pref = os.environ.get("DESKTOP_COSMIC_KEYS", "").strip().lower() or "auto"
             if pref not in ("auto", "wtype", "uinput", "dotool", "ydotool"):
                 rows.append(("DESKTOP_COSMIC_KEYS", None, f"unknown value {pref!r}, treated as 'auto' (valid: auto, wtype, uinput, dotool, ydotool)"))
             if self._has("grim") and not self._grim_supports_ext_capture():

@@ -622,3 +622,13 @@ def test_other_compositors_have_no_layout_check(kernel, monkeypatch, cosmic):
     monkeypatch.setattr(b, "_ydo_is_legacy", lambda: False)
     b.keys(["ctrl+a"])
     assert sent == [("key", "29:1", "30:1", "30:0", "29:0")]
+
+
+# ---------------- item 7: DESKTOP_COSMIC_KEYS ----------------
+
+@pytest.mark.parametrize("value", ["auto", "", "nonsense", " AUTO "])
+@pytest.mark.parametrize("config,wtype", [(None, True), (xkb("us"), True), ("garbage", False), ("", False)])
+def test_an_unknown_value_is_auto(kernel, cosmic, monkeypatch, value, config, wtype):
+    b, desk = cosmic(tools=("wtype", "dotool"), config=config)
+    monkeypatch.setenv("DESKTOP_COSMIC_KEYS", value)
+    assert (b._use_wtype(), b._use_uinput_keys(), b._use_dotool_keys()) == (wtype, True, False)
