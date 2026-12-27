@@ -33,31 +33,21 @@ WAYS_OUT_MAC = {frozenset(c.split("+")) for c in ("super+Tab", "super+shift+Tab"
 _EXT = re.compile(r"\.(exe|app|desktop|appimage)$")
 
 
-def _norm_token(s: str) -> str:
-    return re.sub(r"[-_\s]+", "", s)
-
-
 def app_names(app: str) -> set[str]:
-    """What an app may be called in the lists: its whole name, its parts between dots, and
-    hyphen/underscore-normalized forms (so com.system76.CosmicFiles matches cosmic-files, while
-    skate still does not match kate)."""
-    raw = app.strip().casefold()
-    a = _EXT.sub("", raw)
-    parts = a.split(".")
-    out = {a, raw, *parts}
-    out.add(_norm_token(a))
-    out.update(_norm_token(p) for p in parts)
-    return out - {""}
+    """What an app may be called in the lists: its whole name and its parts between dots."""
+    a = _EXT.sub("", app.strip().casefold())
+    return {a, app.strip().casefold(), *a.split(".")} - {""}
 
 
 def read_list(value: str) -> frozenset[str]:
-    out = set()
-    for n in value.split(","):
-        s = _EXT.sub("", n.strip().casefold())
-        if s:
-            out.add(s)
-            out.add(_norm_token(s))
-    return frozenset(out - {""})
+    return frozenset(_EXT.sub("", n.strip().casefold()) for n in value.split(",")) - {""}
+
+
+def loose(names) -> set[str]:
+    """The names and the same without separators: denying cosmic-files also denies com.system76.CosmicFiles (but
+    denying kate not skate). For DENY only, where a wrong hit merely refuses: in ALLOW it could open another app,
+    and list_windows shows the exact name to put there."""
+    return {*names, *(re.sub(r"[-_\s]+", "", n) for n in names)} - {""}
 
 
 def way_out(combo: str, mac: bool) -> bool:
@@ -97,11 +87,13 @@ class AppRules:
 
     # ---- decisions ----
     def allowed(self, app: str) -> bool:
-        names = app_names(app)
-        return not names & self.deny and (not self.allow or bool(names & self.allow))
+        return not self.denied(app) and (not self.allow or bool(app_names(app) & self.allow))
+
+    def denied(self, app: str) -> bool:
+        return bool(loose(app_names(app)) & loose(self.deny))
 
     def refusal(self, app: str) -> BackendError:
-        why = f"is in {DENY}" if app_names(app) & self.deny else f"is not in {ALLOW}"
+        why = f"is in {DENY}" if self.denied(app) else f"is not in {ALLOW}"
         return BackendError(f'the app "{app or "unknown"}" {why}: the user closed it to the agent, nothing was done')
 
     def check_window(self, w: dict) -> None:
@@ -209,7 +201,7 @@ class AppRules:
             names.add(os.path.basename(desktop_entry.desktop_program(desktop_entry.exec_for(i) or [])))
         names.discard("")
         for n in names | said | (deny_extra if not is_target else set()):
-            if app_names(n) & self.deny:
+            if self.denied(n):
                 raise self.refusal(n)
         low = app.strip().casefold()
         if not linux and any(low in d or d in low for d in self.deny if low):  # the OS searches by a part of the name

@@ -2,6 +2,7 @@
 import random
 import sys
 import time
+import types
 
 import pytest
 import test_atspi_helper as helper
@@ -176,3 +177,35 @@ def test_long_drag_stays_fast():
     for p, q in zip(pts, pts[1:]):
         r.check_path(p, q)
     assert time.process_time() - t < 5  # well under a second here; slow CI machines
+
+
+# ---- names equal only without their separators ----
+
+@pytest.mark.parametrize("listed, app", [
+    ("cosmic-files", "com.system76.CosmicFiles"), ("visual studio code", "VisualStudioCode"),
+    ("com.system76.CosmicFiles", "com.system76.cosmic-files"), ("my_app", "my-app"), ("re-mote", "remote")])
+def test_separators_are_ignored_for_deny_only(listed, app):
+    assert not app_rules.AppRules({"DESKTOP_DENY_APPS": listed}).allowed(app)
+    r = app_rules.AppRules({"DESKTOP_ALLOW_APPS": listed})
+    assert not r.allowed(app)
+    assert "DESKTOP_ALLOW_APPS" in str(r.refusal(app))
+    assert app_rules.AppRules({"DESKTOP_ALLOW_APPS": app}).allowed(app)
+
+
+def test_names_list_windows_shows_work_in_allow():
+    for name in ("com.system76.CosmicFiles", "CosmicFiles", "cosmicfiles"):
+        assert app_rules.AppRules({"DESKTOP_ALLOW_APPS": name}).allowed("com.system76.CosmicFiles")
+
+
+def test_loose_deny_reaches_launch(monkeypatch):
+    monkeypatch.setattr(app_rules.sys, "platform", "linux")
+    monkeypatch.setattr(app_rules.desktop_entry, "APP_DIRS", [])
+    with pytest.raises(BackendError, match="DESKTOP_DENY_APPS"):
+        app_rules.AppRules({"DESKTOP_DENY_APPS": "cosmic-files"}).check_launch("com.system76.CosmicFiles")
+
+
+def test_doctor_shows_the_list_as_written():
+    r = app_rules.AppRules({"DESKTOP_DENY_APPS": "cosmic-files"})
+    r.scene = lambda: ([], True)
+    r.be = types.SimpleNamespace()
+    assert "DESKTOP_DENY_APPS: cosmic-files;" in r.doctor()[0][2]
