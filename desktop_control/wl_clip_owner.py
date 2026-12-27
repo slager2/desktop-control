@@ -274,7 +274,8 @@ def data_control_save(prefer: Sequence[str], secret: str, skip: Collection[str] 
         if not types:
             return {}, []
         main = next((t for t in prefer if t in types), types[0])
-        got, lost = {main: c.receive(offer, main, time.monotonic() + timeout)}, []
+        got = {main: c.receive(offer, main, time.monotonic() + timeout)}
+        lost = [] if got[main] else [main]  # nothing came: its owner may have turned us away
         deadline = time.monotonic() + timeout
         for t in types:
             if t == main or (main == "image/png" and t.startswith("image/")):

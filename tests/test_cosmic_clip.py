@@ -347,6 +347,16 @@ def test_a_type_that_cannot_be_saved_is_named_in_the_note(compositor, monkeypatc
 
 
 @linux
+def test_an_owner_that_gives_nothing_is_named_in_the_note(compositor, monkeypatch):
+    compositor((EXT, 1))
+    user = WlClipOwner({"text/plain": ""})
+    b = cosmic(monkeypatch)
+    b.type_text("hi")
+    user.release()
+    assert "restored without text/plain" in b.take_clip_note()
+
+
+@linux
 def test_a_secret_is_still_neither_read_nor_restored(compositor, monkeypatch):
     c = compositor((EXT, 1))
     user = WlClipOwner({"text/plain": "hunter2", SECRET_HINT: "secret"})
