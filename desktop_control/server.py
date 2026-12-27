@@ -1064,6 +1064,8 @@ def window_on_screen(window: str) -> tuple[dict, str]:
     if w["hidden"]:
         raise BackendError(f'window "{w["title"]}" is minimized or on another desktop: focus_window brings it back')
     notes = "" if w["hidden"] is False else "; it is not known whether it is minimized: check that the picture shows it"
+    if w.get("unplaced"):
+        notes += "; its place on the screen is not known: this is not only that window"
     over = backend().covering(w)
     if over is None:
         notes += "; the window order is not known here: other windows may cover it"
@@ -1714,7 +1716,8 @@ def list_windows() -> str:
         elif desk == -1 and be.name == "wayland":  # sway's __i3_scratch
             where = " scratchpad"
         flags = "".join([tag, " ACTIVE" if w["active"] else "", " minimized" if w["hidden"] else "", where])
-        lines.append(f'{w["id"]}  {w["app"]}  "{w["title"]}"  [{x},{y} {round(w["w"] * k)}x{round(w["h"] * k)}]{flags}')
+        box = "geometry unknown" if w.get("unplaced") else f'{x},{y} {round(w["w"] * k)}x{round(w["h"] * k)}'
+        lines.append(f'{w["id"]}  {w["app"]}  "{w["title"]}"  [{box}]{flags}')
     return "\n".join(lines)
 
 
