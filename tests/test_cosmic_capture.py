@@ -15,6 +15,7 @@ import traceback
 import pytest
 
 from desktop_control import wl_capture as cap
+from desktop_control import wl_cosmic
 from desktop_control.backends import wayland as wl
 
 linux_only = pytest.mark.skipif(sys.platform != "linux", reason="the fake compositor needs memfd and SCM_RIGHTS")
@@ -418,3 +419,53 @@ def test_without_xdg_output_the_logical_size_uses_the_scale(comp, transform, siz
 def test_xdg_output_size_wins_over_the_scale(comp):
     comp.outs = [output(0, 0, 60, 30, logical=(40, 20), scale=2)]  # 150%: wl_output can only say 2
     assert (cap.outputs()[0]["width"], cap.outputs()[0]["height"]) == (40, 20)
+
+
+# ---------------- cosmic-randr ----------------
+
+KDL = """output "DP-1" enabled=#true {
+  description make="Dell" model="U2723QE"
+  position 0 0
+  scale 1.25
+  transform "rotate90"
+  modes {
+    mode 3840 2160 60000 current=#true
+    mode 1920 1080 60000 current=#false
+  }
+}
+output "DP-2" enabled=#true {
+  position 1728 0
+  scale 1.00
+  transform "normal"
+  modes {
+    mode 1920 1080 60000 current=#true
+  }
+}
+output "DP-3" enabled=#false {
+  modes {
+    mode 800 600 60000 current=#true
+  }
+}
+"""
+KDL_MONITORS = [{"left": 0, "top": 0, "width": 1728, "height": 3072},
+                {"left": 1728, "top": 0, "width": 1920, "height": 1080}]
+
+
+@pytest.mark.parametrize("make", ['make="Dell {"', 'make="} Dell"', 'make="A // B"', r'make="27\" {"', '"{"', '"}" "{" "{"'])
+def test_kdl_braces_and_slashes_inside_strings(make):
+    assert wl_cosmic.parse_cosmic_randr_kdl(KDL.replace('make="Dell"', make)) == KDL_MONITORS
+
+
+def test_kdl_v1_booleans():
+    assert wl_cosmic.parse_cosmic_randr_kdl(KDL.replace("#", "")) == KDL_MONITORS
+
+
+def test_text_with_ansi_colours():
+    text = ("\x1b[1mDP-1\x1b[0m \x1b[32m(enabled)\x1b[0m\n"
+            "\x1b[36m  Position:\x1b[0m 1920,-10\n"
+            "  \x1b[36mScale:\x1b[0m \x1b[1;35m150%\x1b[0m\n"
+            "  \x1b[36mTransform:\x1b[0m rotate90\x1b[0m\n"
+            "\n  \x1b[36mModes:\x1b[0m\n"
+            "    \x1b[35m3840x2160\x1b[0m @ \x1b[36m 60.000 Hz\x1b[0m \x1b[1;33m(current)\x1b[0m\n"
+            "\x1b[1mDP-2\x1b[0m \x1b[31m(disabled)\x1b[0m\n")
+    assert wl_cosmic.parse_cosmic_randr(text) == [{"left": 1920, "top": -10, "width": 1440, "height": 2560}]
