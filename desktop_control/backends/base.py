@@ -45,6 +45,9 @@ SECRET_CLEARED = "clipboard held a secret and was cleared"
 SECRET_GONE = "clipboard held a secret and was not restored"
 
 
+ANYWHERE = (-(1 << 20), -(1 << 20), 1 << 20, 1 << 20)  # on_screen(): the box of a window whose place is not known
+
+
 class Backend(ABC):
     name: str = "base"
     doctor_covers_screenshot: bool = False
@@ -146,7 +149,7 @@ class Backend(ABC):
     def on_screen(self, rows: list[dict]) -> tuple[list[tuple[str, tuple[int, int, int, int]]], bool]:
         """For the app rules: ([(id, (x0, y0, x1, y1))] of those windows() rows that may be on the screen now,
         title bars included and shadows not, bottom to top; True). False instead of True: the order is not known.
-        A window that may be visible is never left out."""
+        A window that may be visible is never left out; one whose place is not known gets the box ANYWHERE."""
         return [(w["id"], (w["x"], w["y"], w["x"] + w["w"], w["y"] + w["h"])) for w in rows if w["hidden"] is not True], False
 
     @abstractmethod

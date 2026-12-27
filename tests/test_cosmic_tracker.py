@@ -351,3 +351,71 @@ def test_monitor_changes_start_afresh(comp, be, change):
         c.ev(xid, 0, struct.pack("=ii", 300, 0))
     until(lambda: comp.clients[-1] is not c and comp.clients[-1].handles)
     assert boxes(be.windows())["B"][0] == {"plugged": 2020, "unplugged": 7, "moved": 1200}[change]
+
+
+# ---------------- a window whose place is not known ----------------
+
+def lose(comp, h, state=None):
+    wid, app, _, _ = comp.wins[h]
+    comp.wins[h] = (wid, app, None, state)
+
+
+def test_denied_window_without_geometry_may_be_anywhere(comp, be):
+    lose(comp, B)
+    ruled(be, deny="org.secret")
+    row = next(w for w in be.windows() if w["id"] == "B")
+    assert row["unplaced"] and boxes([row])["B"] == (0, 0, 1920, 1080)  # not 0x0 for whoever forgets the mark
+    with pytest.raises(BackendError, match="org.secret"):
+        be.click(1000, 1000)
+    assert be.grab(0, 0, 50, 50).getextrema() == ((0, 0),) * 3
+    be.keys(["a"])  # the allowed window is the active one
+    assert be.done == ["keys"]
+
+
+def test_minimized_window_without_geometry_closes_nothing(comp, be):
+    lose(comp, B, MINIMIZED)
+    ruled(be, deny="org.secret")
+    be.click(1000, 1000)
+    assert be.done == ["click"] and be.grab(0, 0, 5, 5).getpixel((0, 0)) == (9, 9, 9)
+
+
+def test_allowed_window_without_geometry_opens_nothing(comp, be):
+    lose(comp, A, ACTIVATED)
+    ruled(be, allow="org.editor")
+    for x in (10, 1000):  # nothing known there, and the closed window
+        with pytest.raises(BackendError):
+            be.click(x, 100)
+    be.keys(["a"])
+    assert be.done == ["keys"]
+
+
+def test_placed_windows_are_ruled_as_before(comp, be):
+    ruled(be, allow="org.editor")
+    be.click(10, 10)
+    with pytest.raises(BackendError, match="org.secret"):
+        be.click(1000, 100)
+    with pytest.raises(BackendError, match="no window"):
+        be.click(1500, 900)
+    assert be.done == ["click"] and not any("unplaced" in w for w in be.windows())
+
+
+def test_window_list_says_the_geometry_is_unknown(comp, be, monkeypatch):
+    from desktop_control import server
+    lose(comp, B)
+    monkeypatch.setattr(server, "backend", lambda: be)
+    monkeypatch.setitem(server._state, "view", server.make_view(be.monitors()[1], server.SHOT_WIDTH, 1))
+    lines = {ln.split()[0]: ln for ln in server.list_windows().splitlines()}
+    assert "[geometry unknown]" in lines["B"] and "geometry unknown" not in lines["A"]
+    assert "place on the screen is not known" in server.window_on_screen("B")[1]
+
+
+def test_elements_of_an_unplaced_window_have_no_place():
+    win = {"id": "B", "x": 0, "y": 0, "w": 1920, "h": 1080, "unplaced": True}
+    assert wl._fix_items([{"name": "OK", "x": 10, "y": 5, "w": 60, "h": 24}], win) == [{"name": "OK"}]
+
+
+def test_denied_buttons_of_an_unplaced_window_are_left_to_ocr(be, monkeypatch):
+    monkeypatch.setattr(be, "_atspi", lambda *a, **k: {"items": [], "focus": [], "silent": False, "truncated": False})
+    win = {"id": "B", "x": 0, "y": 0, "w": 1920, "h": 1080}
+    assert be.deny_scan(win, ["Pay"], (5, 5))["silent"] is False
+    assert be.deny_scan({**win, "unplaced": True}, ["Pay"], (5, 5))["silent"] is True

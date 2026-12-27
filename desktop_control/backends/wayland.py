@@ -89,7 +89,7 @@ from ..wl_clip_owner import (
 )
 from ..wl_idle import IdleUnsupported, WaylandIdle
 from ..wl_pointer import MANAGER, PointerError, Unsupported, VirtualPointer
-from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
+from .base import ANYWHERE, SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
 WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
@@ -397,9 +397,10 @@ def _fix_items(items: list[dict], win: dict, coords: str = "") -> list[dict]:
     coords is what the helper says it returned: "window" (WINDOW_COORDS, asked for with env
     ATSPI_COORDS=window) is always relative, "desktop" never; "" (an older helper) falls back to the
     window_relative() heuristic. Relative boxes count from the client surface: the window's
-    content origin "cx","cy" when known (sway window_rect: past border and title bar), else x,y."""
+    content origin "cx","cy" when known (sway window_rect: past border and title bar), else x,y.
+    A window that is "unplaced" (COSMIC) has no origin: its elements have no place either."""
     for i in items:
-        if "x" in i and i.get("w", 0) <= 0 and i.get("h", 0) <= 0 and i["x"] == 0 and i["y"] == 0:
+        if win.get("unplaced") or "x" in i and i.get("w", 0) <= 0 and i.get("h", 0) <= 0 and i["x"] == 0 and i["y"] == 0:
             for k in ("x", "y", "w", "h"):
                 i.pop(k, None)
     if coords == "window" or (coords != "desktop" and window_relative(items, win)):
@@ -1711,9 +1712,14 @@ class WaylandBackend(Backend):
             return parse_hypr_clients(self._json("hyprctl", "clients", "-j"), active)
         if self.compositor == "cosmic" and self._has_cosmic_windows():
             try:
-                return self._cosmic_tracker_obj().windows()
+                rows = self._cosmic_tracker_obj().windows()
             except (wl_cosmic.CosmicError, wl_cosmic.CosmicUnsupported) as e:
                 raise BackendError(str(e))
+            if any(w.get("unplaced") for w in rows):  # it may be anywhere: as large as the desktop, not 0x0
+                d = self.monitors()[0]
+                box = {"x": d["left"], "y": d["top"], "w": d["width"], "h": d["height"]}
+                rows = [{**w, **box} if w.get("unplaced") else w for w in rows]
+            return rows
         if self.compositor == "kde" and self._has("kdotool"):
             return self._kde_windows()
         if self.compositor == "gnome":
@@ -1754,6 +1760,8 @@ class WaylandBackend(Backend):
                     out.append((r["id"], (x0, y0 - bar, x1, y0 if r["hidden"] else y1)))
             return out, False
         boxes, _ = super().on_screen(rows)
+        lost = {w["id"] for w in rows if w.get("unplaced")}  # COSMIC
+        boxes = [(i, ANYWHERE if i in lost else b) for i, b in boxes]
         if self.compositor != "kde" or not self._kwin_stack_ok:
             return boxes, False
         try:
@@ -2070,6 +2078,8 @@ class WaylandBackend(Backend):
             raise BackendError(r["error"])
         moved = [{**i, "x": i["x"] + ox, "y": i["y"] + oy} for i in r["items"] if "x" in i]
         r["items"] = moved if r.get("coords") == "window" else r["items"] + moved
+        if window.get("unplaced"):
+            r["silent"] = point is not None  # whose elements are at the point cannot be told: OCR decides
         return r
 
     def a11y_text(self, window: dict) -> str:

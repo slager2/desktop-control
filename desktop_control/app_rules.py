@@ -17,7 +17,7 @@ from PIL import Image
 
 from . import desktop_entry
 from .apps import _argv
-from .backends.base import Backend, BackendError
+from .backends.base import ANYWHERE, Backend, BackendError
 
 HIDDEN = "[hidden]"
 ALLOW, DENY = "DESKTOP_ALLOW_APPS", "DESKTOP_DENY_APPS"
@@ -172,7 +172,8 @@ class AppRules:
             for app in here[-1:] if known else here:
                 if not self.allowed(app):
                     raise self.refusal(app)
-            if self.allow and not here:
+            if self.allow and not any(x0 <= px < x1 and y0 <= py < y1 for (x0, y0, x1, y1), _ in wins
+                                      if (x0, y0, x1, y1) != ANYWHERE):  # it may be anywhere, but is not known to be here
                 raise BackendError(f"no window of an app from {ALLOW} is known at this point: nothing was done")
 
     def active_app(self) -> str | None:
