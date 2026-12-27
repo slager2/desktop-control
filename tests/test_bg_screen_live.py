@@ -67,7 +67,9 @@ DRIVER = textwrap.dedent("""
 
 
 def windows(display):
-    return subprocess.run(["wmctrl", "-l"], env={**os.environ, "DISPLAY": display}, capture_output=True, text=True).stdout
+    """All windows with their titles. Not wmctrl: that crashes on GitHub's Ubuntu over the window of Xephyr."""
+    return subprocess.run(["xwininfo", "-root", "-tree"], env={**os.environ, "DISPLAY": display}, capture_output=True, text=True,
+                          check=True).stdout
 
 
 @pytest.fixture
