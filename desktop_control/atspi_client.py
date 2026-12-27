@@ -7,7 +7,7 @@ costs. oneshot() is the old path: one helper process per request.
     call(argv, stdin, env, timeout) -> dict
       argv  ["tree", PID, TITLE, QUERY, ROLE] / ["act", PID, TITLE, PATH, ROLE, NAME, REF] / ...
       stdin the JSON object the one-shot helper reads on stdin (the text for "set": never argv)
-      env   ATSPI_GEOM / ATSPI_CONTENT / ATSPI_COORDS for this request (other keys are ignored;
+      env   ATSPI_GEOM / _CONTENT / _COORDS / _APP_ID for this request (other keys are ignored;
             ATSPI_* already in os.environ apply too, as with the one-shot run)
 
 The worker starts lazily, one request at a time (a lock), and is killed on a timeout, a broken

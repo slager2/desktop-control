@@ -33,31 +33,21 @@ WAYS_OUT_MAC = {frozenset(c.split("+")) for c in ("super+Tab", "super+shift+Tab"
 _EXT = re.compile(r"\.(exe|app|desktop|appimage)$")
 
 
-def _norm_token(s: str) -> str:
-    return re.sub(r"[-_\s]+", "", s)
-
-
 def app_names(app: str) -> set[str]:
-    """What an app may be called in the lists: its whole name, its parts between dots, and
-    hyphen/underscore-normalized forms (so com.system76.CosmicFiles matches cosmic-files, while
-    skate still does not match kate)."""
-    raw = app.strip().casefold()
-    a = _EXT.sub("", raw)
-    parts = a.split(".")
-    out = {a, raw, *parts}
-    out.add(_norm_token(a))
-    out.update(_norm_token(p) for p in parts)
-    return out - {""}
+    """What an app may be called in the lists: its whole name and its parts between dots."""
+    a = _EXT.sub("", app.strip().casefold())
+    return {a, app.strip().casefold(), *a.split(".")} - {""}
 
 
 def read_list(value: str) -> frozenset[str]:
-    out = set()
-    for n in value.split(","):
-        s = _EXT.sub("", n.strip().casefold())
-        if s:
-            out.add(s)
-            out.add(_norm_token(s))
-    return frozenset(out - {""})
+    return frozenset(_EXT.sub("", n.strip().casefold()) for n in value.split(",")) - {""}
+
+
+def loose(names) -> set[str]:
+    """The names and the same without separators: denying cosmic-files also denies com.system76.CosmicFiles (but
+    denying kate not skate). For DENY only, where a wrong hit merely refuses: in ALLOW it could open another app,
+    and list_windows shows the exact name to put there."""
+    return {*names, *(re.sub(r"[-_\s]+", "", n) for n in names)} - {""}
 
 
 def way_out(combo: str, mac: bool) -> bool:
@@ -97,11 +87,13 @@ class AppRules:
 
     # ---- decisions ----
     def allowed(self, app: str) -> bool:
-        names = app_names(app)
-        return not names & self.deny and (not self.allow or bool(names & self.allow))
+        return not self.denied(app) and (not self.allow or bool(app_names(app) & self.allow))
+
+    def denied(self, app: str) -> bool:
+        return bool(loose(app_names(app)) & loose(self.deny))
 
     def refusal(self, app: str) -> BackendError:
-        why = f"is in {DENY}" if app_names(app) & self.deny else f"is not in {ALLOW}"
+        why = f"is in {DENY}" if self.denied(app) else f"is not in {ALLOW}"
         return BackendError(f'the app "{app or "unknown"}" {why}: the user closed it to the agent, nothing was done')
 
     def check_window(self, w: dict) -> None:
@@ -121,56 +113,32 @@ class AppRules:
         apps = {w["id"]: w["app"] for w in rows}
         return [(box, apps[i]) for i, box in boxes], known
 
-    @staticmethod
-    def _clip_segment(a: tuple[int, int], b: tuple[int, int],
-                      box: tuple[int, int, int, int]) -> tuple[float, float] | None:
-        """Liang-Barsky clip of segment a->b against continuous box [x0, x1] x [y0, y1]
-        (adjacent tiles [0, 960) and [960, 1920) meet seamlessly without a 1 px phantom gap)."""
-        x0, y0, x1, y1 = box
-        if x1 <= x0 or y1 <= y0:
-            return None
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        t0, t1 = 0.0, 1.0
-        for p, q in ((-dx, a[0] - x0), (dx, x1 - a[0]), (-dy, a[1] - y0), (dy, y1 - a[1])):
-            if p == 0:
-                if q < 0:
-                    return None
-            else:
-                r = q / p
-                if p < 0:
-                    if r > t1:
-                        return None
-                    if r > t0:
-                        t0 = r
-                else:
-                    if r < t0:
-                        return None
-                    if r < t1:
-                        t1 = r
-        return (t0, t1)
-
     def check_path(self, a: tuple[int, int], b: tuple[int, int]) -> None:
-        """Refuse unless the pointer may go straight from a to b (analytic O(W log W) Liang-Barsky)."""
+        """Refuse unless the pointer may go straight from a to b: every point of the way counts, also a touched corner.
+
+        Only crossings with window edges and the stretches between them are looked at. All in whole numbers, since
+        rounding could step over a corner: positions along the way are counted in steps of 1/n, and with
+        n = 2|dx||dy| every crossing and every middle between two crossings is a whole step."""
         if not self.on:
             return
         wins, known = self.scene()
-        cuts: set[float] = {0.0, 1.0}
-        for box, _app in wins:
-            seg = self._clip_segment(a, b, box)
-            if seg is not None:
-                cuts.add(seg[0])
-                cuts.add(seg[1])
-        pts = sorted(cuts)
-        samples: list[float] = list(pts)
-        for p0, p1 in zip(pts, pts[1:]):
-            if p1 - p0 > 1e-12:
-                samples.append((p0 + p1) * 0.5)
         dx, dy = b[0] - a[0], b[1] - a[1]
-        for t in samples:
-            px, py = a[0] + dx * t, a[1] + dy * t
-            here = [app for (x0, y0, x1, y1), app in wins if x0 <= px < x1 and y0 <= py < y1]
+        n = 2 * (abs(dx) or 1) * (abs(dy) or 1)
+        near, cuts = [], {0, n}
+        for (x0, y0, x1, y1), app in wins:
+            if x0 > max(a[0], b[0]) or x1 <= min(a[0], b[0]) or y0 > max(a[1], b[1]) or y1 <= min(a[1], b[1]):
+                continue
+            near.append((x0 * n, y0 * n, x1 * n, y1 * n, app))
+            cuts.update((x - a[0]) * (n // dx) for x in (x0, x1) if dx)
+            cuts.update((y - a[1]) * (n // dy) for y in (y0, y1) if dy)
+        steps = sorted(c for c in cuts if 0 <= c <= n)
+        steps += [(p + q) // 2 for p, q in zip(steps, steps[1:])]
+        ok = {app: self.allowed(app) for *_, app in near}
+        for i in steps if a != b else (0,):
+            x, y = a[0] * n + dx * i, a[1] * n + dy * i
+            here = [app for x0, y0, x1, y1, app in near if x0 <= x < x1 and y0 <= y < y1]
             for app in here[-1:] if known else here:
-                if not self.allowed(app):
+                if not ok[app]:
                     raise self.refusal(app)
             if self.allow and not here:
                 raise BackendError(f"no window of an app from {ALLOW} is known at this point: nothing was done")
@@ -233,7 +201,7 @@ class AppRules:
             names.add(os.path.basename(desktop_entry.desktop_program(desktop_entry.exec_for(i) or [])))
         names.discard("")
         for n in names | said | (deny_extra if not is_target else set()):
-            if app_names(n) & self.deny:
+            if self.denied(n):
                 raise self.refusal(n)
         low = app.strip().casefold()
         if not linux and any(low in d or d in low for d in self.deny if low):  # the OS searches by a part of the name
