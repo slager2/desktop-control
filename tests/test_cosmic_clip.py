@@ -429,3 +429,58 @@ def test_the_clipboard_comes_back_when_the_second_chunk_cannot_be_copied(monkeyp
     with pytest.raises(BackendError, match="no helper"):
         b.type_text("one\ntwo")
     assert FakeOwner.made[-1].offers["text/plain"] == b"old" and b.take_clip_note() == ""
+
+
+# ---------------- screenshots ----------------
+
+def png(w, h) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def shots(monkeypatch, compositor, full_ok):
+    b = make(monkeypatch, compositor)
+    b._mon_cache = (float("inf"), [{"left": 0, "top": 0, "width": 800, "height": 600}] * 2)
+    calls = []
+
+    def run(*cmd, **k):
+        calls.append(cmd)
+        if cmd[0] == "grim" and "-g" not in cmd and full_ok:
+            return png(800, 600)
+        raise BackendError(f"{cmd[0]}: broken")
+    monkeypatch.setattr(b, "_has", lambda tool: tool == "grim")
+    monkeypatch.setattr(b, "_run", run)
+    monkeypatch.setattr(b, "_syspy", lambda *a, **k: calls.append(("portal",)) or {"code": 2})
+    return b, calls
+
+
+REGION, FULL = ("grim", "-t", "png", "-g", "5,6 70x80", "-"), ("grim", "-t", "png", "-")
+
+
+@pytest.mark.parametrize("compositor", ["sway", "hyprland", "river"])
+def test_a_failed_region_is_followed_by_a_full_grim_shot(monkeypatch, compositor):
+    b, calls = shots(monkeypatch, compositor, True)
+    assert b.grab(5, 6, 70, 80).size == (70, 80)
+    assert calls == [REGION, FULL] and b._shot_method == "grim"
+
+
+@pytest.mark.parametrize("compositor", ["sway", "hyprland"])
+def test_the_error_names_grim_when_everything_fails(monkeypatch, compositor):
+    b, calls = shots(monkeypatch, compositor, False)
+    with pytest.raises(BackendError, match="grim: grim: broken.*portal"):
+        b.grab(5, 6, 70, 80)
+    assert calls == [REGION, FULL, ("portal",)]
+
+
+def test_cosmic_does_not_repeat_the_failed_native_capture_but_tries_grim(monkeypatch):
+    b, calls = shots(monkeypatch, "cosmic", True)
+    b._capture_ok, b._grim_ver = True, (1, 5, 0)
+
+    def broken(*a, **k):
+        calls.append(("native",))
+        raise wl.wl_capture.CaptureError("broken")
+    monkeypatch.setattr(wl.wl_capture, "capture_region", broken)
+    monkeypatch.setattr(wl.wl_capture, "capture_screen", broken)
+    assert b.grab(5, 6, 70, 80).size == (70, 80)
+    assert calls == [("native",), FULL]

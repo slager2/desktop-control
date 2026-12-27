@@ -928,7 +928,6 @@ class WaylandBackend(Backend):
             except (BackendError, OSError):
                 if self._shot_method == "grim":
                     raise
-                skip.add("grim")
         full = self._full_shot(skip=skip)
         root = self.monitors()[0]
         if full.size != (root["width"], root["height"]):  # HiDPI: physical -> logical pixels
