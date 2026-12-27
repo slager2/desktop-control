@@ -1,0 +1,173 @@
+"""DESKTOP_SCREEN: the agent's own screen. Pure parts and mocks only; test_bg_screen_live.py starts real servers."""
+from __future__ import annotations
+
+import os
+import struct
+
+import pytest
+
+from desktop_control import bg_screen as B
+from desktop_control import server as SRV
+from desktop_control.backends import x11
+from desktop_control.backends.base import BackendError
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="an X server of our own: Linux only")
+
+
+@pytest.mark.parametrize("value", ["", "0", "off", "no", "false", None])
+def test_off_by_default(value):
+    assert B.mode({} if value is None else {"DESKTOP_SCREEN": value}) == ""
+
+
+def test_modes_and_an_unknown_value_is_refused_not_ignored():
+    assert B.mode({"DESKTOP_SCREEN": " Window "}) == "window"
+    assert B.mode({"DESKTOP_SCREEN": "hidden"}) == "hidden"
+    with pytest.raises(BackendError, match="window.*hidden"):  # silently using the human's screen would be worse
+        B.mode({"DESKTOP_SCREEN": "background"})
+
+
+def test_size():
+    assert B.size({}) == "1366x768"
+    assert B.size({"DESKTOP_SCREEN_SIZE": "1920X1080"}) == "1920x1080"
+    for bad in ("big", "0x0", "1366", "99999x10", "1366x768 -ac"):
+        with pytest.raises(BackendError, match="DESKTOP_SCREEN_SIZE"):
+            B.size({"DESKTOP_SCREEN_SIZE": bad})
+
+
+def test_apps_cannot_reach_the_human_session():
+    human = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "XDG_SESSION_TYPE": "wayland", "DESKTOP_BACKEND": "wayland",
+             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1/bus", "AT_SPI_BUS_ADDRESS": "x", "SESSION_MANAGER": "y",
+             "GTK_IM_MODULE": "ibus", "XMODIFIERS": "@im=ibus", "NO_AT_BRIDGE": "1", "HOME": "/home/me"}
+    env = B.inner_env(human, ":7", "/x/auth", "unix:abstract=priv")
+    assert env["DISPLAY"] == ":7" and env["XAUTHORITY"] == "/x/auth" and env["HOME"] == "/home/me"
+    assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:abstract=priv"
+    assert env["XDG_SESSION_TYPE"] == "x11" and env["DESKTOP_BACKEND"] == "x11"
+    assert env["GDK_BACKEND"] == "x11" and env["QT_QPA_PLATFORM"] == "xcb"
+    # without the variable libwayland tries "wayland-0", the human's compositor: it must name one that is not there
+    assert env["WAYLAND_DISPLAY"] not in ("", "wayland-0")
+    for gone in ("AT_SPI_BUS_ADDRESS", "SESSION_MANAGER", "GTK_IM_MODULE", "XMODIFIERS", "NO_AT_BRIDGE"):
+        assert gone not in env
+
+
+def test_cookie_file_fits_any_display_and_is_private(tmp_path):
+    f = tmp_path / "auth"
+    B.write_auth(f)
+    raw = f.read_bytes()
+    assert raw[:6] == struct.pack(">HHH", 0xFFFF, 0, 0)
+    assert b"MIT-MAGIC-COOKIE-1" in raw and len(raw) == 6 + 2 + 18 + 2 + 16
+    assert f.stat().st_mode & 0o777 == 0o600
+
+
+def test_missing_programs_are_named(monkeypatch):
+    monkeypatch.setattr(B.shutil, "which", lambda p: None)
+    with pytest.raises(BackendError, match="Xvfb.*apt install xvfb"):
+        B.Screen({"DESKTOP_SCREEN": "hidden"}).start()
+    with pytest.raises(BackendError, match="Xephyr.*xserver-xephyr"):
+        B.Screen({"DESKTOP_SCREEN": "window"}).start()
+
+
+def test_only_linux(monkeypatch):
+    monkeypatch.setattr(B.sys, "platform", "darwin")
+    with pytest.raises(BackendError, match="Linux"):
+        B.Screen({"DESKTOP_SCREEN": "hidden"}).start()
+
+
+# ---- a program of the human must not get the agent's windows, and the other way round ----
+
+def test_browsers_get_a_profile_of_their_own(tmp_path):
+    a = B.isolate(["/usr/bin/google-chrome-stable"], tmp_path, tmp_path)
+    assert a[0] == "/usr/bin/google-chrome-stable"
+    assert f"--user-data-dir={tmp_path}/google-chrome-stable" in a and "--password-store=basic" in a
+    f = B.isolate(["env", "A=1", "firefox"], tmp_path, tmp_path)
+    assert f == ["env", "A=1", "firefox", "--profile", f"{tmp_path}/firefox"]
+    assert (tmp_path / "firefox").is_dir()  # Firefox refuses a profile folder that does not exist
+
+
+def test_sandboxed_browsers_get_a_folder_they_can_write(tmp_path):
+    s = B.isolate(["/snap/bin/firefox"], tmp_path / "p", tmp_path)
+    assert s[-1] == f"{tmp_path}/snap/firefox/common/desktop-control"
+    f = B.isolate(["flatpak", "run", "org.mozilla.firefox"], tmp_path / "p", tmp_path)
+    assert f[-1] == f"{tmp_path}/.var/app/org.mozilla.firefox/data/desktop-control"
+    c = B.isolate(["flatpak", "run", "com.google.Chrome"], tmp_path / "p", tmp_path)
+    assert f"--user-data-dir={tmp_path}/.var/app/com.google.Chrome/data/desktop-control" in c
+
+
+def test_other_programs_are_left_alone(tmp_path):
+    assert B.isolate(["gedit", "a.txt"], tmp_path, tmp_path) is None
+
+
+@pytest.fixture
+def own(monkeypatch, tmp_path):
+    ran = []
+    monkeypatch.setattr(x11, "spawn", lambda *c: ran.append(c))
+    monkeypatch.setattr(B, "profiles_dir", lambda: tmp_path)
+    monkeypatch.setattr(x11, "_procs", lambda: [("chrome", "/opt/google/chrome/chrome")])
+    be = x11.X11Backend.__new__(x11.X11Backend)
+    be.own_screen = True
+    return be, ran
+
+
+def test_launch_uses_the_own_profile_and_does_not_ask_to_restart_the_humans_chrome(own, monkeypatch):
+    be, ran = own
+    monkeypatch.setattr(x11.desktop_entry, "find_ids", lambda q: ["google-chrome"])
+    monkeypatch.setattr(x11.desktop_entry, "exec_for", lambda i: ["/usr/bin/google-chrome-stable"])
+    msg = be.launch("google-chrome")
+    assert any(a.startswith("--user-data-dir=") for a in ran[0]) and "--force-renderer-accessibility" in ran[0]
+    assert "already running" not in msg and "profile of its own" in msg
+    be.launch("google-chrome", accessibility=False)
+    assert any(a.startswith("--user-data-dir=") for a in ran[1]) and "--force-renderer-accessibility" not in ran[1]
+
+
+def test_a_link_opens_in_the_own_browser_or_not_at_all(own, monkeypatch):
+    be, ran = own
+    monkeypatch.setattr(x11.desktop_entry, "exec_for", lambda i: ["firefox"] if i == "firefox" else ["odd-browser"])
+    monkeypatch.setattr(B, "default_app", lambda t: "firefox")
+    be.launch("https://example.org")
+    assert ran[-1][0] == "firefox" and ran[-1][-1] == "https://example.org" and "--profile" in ran[-1]
+    n = len(ran)
+    for handler in ("odd", None):
+        monkeypatch.setattr(B, "default_app", lambda t, h=handler: h)
+        with pytest.raises(BackendError, match="your own screen|human's"):
+            be.launch("https://example.org")
+    assert len(ran) == n
+
+
+def test_launch_of_other_apps_warns_about_single_instance(own, monkeypatch):
+    be, ran = own
+    monkeypatch.setattr(x11.desktop_entry, "find_ids", lambda q: ["telegram"])
+    monkeypatch.setattr(x11.desktop_entry, "exec_for", lambda i: ["Telegram"])
+    assert "human's screen" in be.launch("telegram")
+    assert ran == [("gtk-launch", "telegram")]
+
+
+# ---- the server ----
+
+class FakeScreen:
+    def __init__(self):
+        self.log, self.on, self.lost = [], True, ""
+
+    def start(self):
+        self.log.append("start")
+
+    def check(self):
+        if self.lost:
+            raise BackendError(self.lost)
+
+    def close(self):
+        self.log.append("close")
+
+
+def test_server_starts_the_screen_before_the_backend_and_only_when_needed(monkeypatch):
+    s = FakeScreen()
+    made = type("Be", (x11.X11Backend,), {"__init__": lambda self: s.log.append("backend")})
+    monkeypatch.setattr(SRV, "SCREEN", s)
+    monkeypatch.setattr(SRV, "_backend", None)
+    monkeypatch.setattr(SRV, "detect", made)
+    monkeypatch.setattr(SRV.CURSOR, "attach", lambda b: None)
+    assert s.log == []
+    assert SRV.backend().own_screen is True
+    SRV.backend()
+    assert s.log == ["start", "backend"]
+    s.lost = "the agent's own screen was closed"
+    with pytest.raises(BackendError, match="was closed"):  # never fall back to the human's screen
+        SRV.backend()

@@ -205,6 +205,8 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_COSMIC_KEYS` | auto | COSMIC: what presses the keys: `auto`, `wtype`, `uinput`, `dotool` or `ydotool`. `auto` takes `wtype` if it is installed, then `/dev/uinput` |
 | `DESKTOP_READ_ONLY` | off | `1`: only the tools that look. Off: empty, `0`, `false`, `no`, `off`; anything else counts as on |
 | `DESKTOP_DENY_BUTTONS` | empty | Buttons the agent must not press, see [below](#buttons-the-agent-must-not-press) |
+| `DESKTOP_SCREEN` | off | `window` or `hidden`: the agent works on a screen of its own, see [below](#a-screen-of-the-agents-own) (Linux) |
+| `DESKTOP_SCREEN_SIZE` | `1366x768` | Size of that screen |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
 | `DESKTOP_DENY_APPS` | empty | Apps closed to the agent, e.g. `keepassxc,bitwarden,1password,kwalletmanager` |
 | `DESKTOP_ALLOW_APPS` | empty | If set, only these apps are open to the agent, e.g. `zen,kate` |
@@ -215,6 +217,33 @@ The screenshot caps exist because Claude's vision silently shrinks bigger images
 click lands in the wrong place. Portrait and stacked monitors hit this first. Opus 4.7 and newer
 accept larger images, so there you can raise the caps for sharper screenshots, for example
 `DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000` with a larger `DESKTOP_SHOT_WIDTH`.
+
+### A screen of the agent's own
+
+With `DESKTOP_SCREEN` the agent gets a separate screen, and your mouse, keyboard, windows and clipboard stay yours (Linux):
+
+```bash
+claude mcp add desktop-own -s user -e DESKTOP_SCREEN=window -- /path/to/desktop-control/.venv/bin/python -m desktop_control.server
+```
+
+| Value | What you see | Needs |
+|---|---|---|
+| `window` | An ordinary window, "Claude's screen": watch it, minimize it, or do something in it yourself | `sudo apt install xserver-xephyr` |
+| `hidden` | Nothing. Works on a server without a screen too | `sudo apt install xvfb` |
+
+Both also need a window manager: metacity, marco, xfwm4, openbox, muffin or icewm, whichever is installed.
+
+- The screen starts with the first tool call, empty, and closes with the session. **Programs on it close too**, so files must be
+  saved before that.
+- Your mouse over the "Claude's screen" window pauses the agent, as on a shared desktop. Beside it, it does not.
+- Closing that window stops the agent: every tool answers with an error, and it never moves over to your screen.
+- **Browsers and Electron apps** get a separate profile in `~/.local/state/desktop-control/profiles`. You are not logged in there;
+  a login you make in that window stays for next time.
+- Other programs that allow one copy (Telegram, for example) may open on your screen if they already run there. The reply to
+  `launch` says so. A link clicked inside a program may do the same with your browser.
+- It is a separate screen, not a sandbox: programs run as you and can reach your files.
+- It is an X11 screen. Under Wayland `window` needs XWayland and was not tried.
+- Checked live on X11 with GTK, Chrome and Firefox. Snap and Flatpak browsers: unit tests only.
 
 ### Stopping the agent
 
@@ -412,6 +441,9 @@ python benchmarks/run.py --report results.jsonl
   already use.
 - [agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux) (Rust) is the
   closest MCP server. It is Linux-only and has stronger Wayland support.
+- [linux-use](https://github.com/StivenKN/linux-use) (Go) is a Claude Code plugin that mirrors Claude's
+  own computer use. By its README it works on GNOME and KDE under Wayland, where this project is weak or
+  untested, and has a headless desktop with VNC.
 - What this one adds:
   - OCR for apps without an accessibility tree;
   - number overlays on screenshots;

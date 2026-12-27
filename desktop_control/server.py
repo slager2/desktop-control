@@ -46,6 +46,7 @@ from .agent_cursor import AgentCursor
 from .app_rules import AppRules
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
+from .bg_screen import Screen
 from .cli import command, read_only
 from .deny_buttons import Blocked, DenyButtons
 from .journal import Journal
@@ -96,6 +97,13 @@ mcp = FastMCP(
         "before sending, posting, buying or deleting anything."
     ),
 )
+SCREEN = Screen()  # DESKTOP_SCREEN: a screen of the agent's own; started with the backend, on the first call
+if SCREEN.on:
+    mcp._mcp_server.instructions += (
+        " You have a screen of your own, separate from the human's: it starts empty, `launch` opens programs on it, and "
+        "the human's windows, clipboard and browser logins are not there. Save files before you finish: it closes with "
+        "the session."
+    )
 
 HUMAN_STOP = STOP.Watch()  # `desktop-control stop`: no tool can lift it
 JOURNAL = Journal()  # the journal of actions: off unless DESKTOP_AUDIT_LOG is set
@@ -136,7 +144,7 @@ def check_cancel() -> None:
 
 def release_input() -> None:
     """Let go of every mouse button and modifier, if a backend is up (never raises)."""
-    if _backend is None or READ_ONLY:  # read-only: nothing of ours is held, and a key the human holds is theirs
+    if _backend is None or READ_ONLY or (SCREEN.on and not SCREEN.alive):  # read-only: nothing of ours is held, and a key the human holds is theirs
         return
     try:
         _backend.release_all()
@@ -227,12 +235,16 @@ def tool(annotations: ToolAnnotations):
 def backend() -> Backend:
     global _backend
     if _backend is None:
+        SCREEN.start()
         _backend = detect()
+        _backend.own_screen = SCREEN.on
         _backend.paste_settle = paste_settle
         _backend.check_stop = HUMAN_STOP.check
         CURSOR.defer = _worker.submit
         CURSOR.attach(_backend)
         RULES.attach(_backend)
+    else:
+        SCREEN.check()
     return _backend
 
 
@@ -2462,7 +2474,7 @@ def doctor() -> str:
         rows.append(("read only", True, "no tool can act, DESKTOP_DOCTOR_PROBE is ignored"))
     try:
         be = backend()
-        rows.append(("platform", True, be.name))
+        rows += [("platform", True, be.name), *SCREEN.doctor()]
         be.probe_allowed = not (stopped or READ_ONLY)
         rows += be.doctor()
     except Exception as e:
@@ -2538,6 +2550,7 @@ def shutdown_release() -> None:
         _cancel.set()
     release_input()
     CURSOR.close()
+    SCREEN.close()
 
 
 def exit_soon(code: int, grace: float = 1.0) -> None:

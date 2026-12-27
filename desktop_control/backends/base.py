@@ -54,6 +54,7 @@ class Backend(ABC):
     """True when doctor() already reports a screenshot check: the server then skips its own
     screenshot probe in doctor() (which could otherwise trigger a slow or interactive capture)."""
     # doctor() already reports whether human-takeover detection works (server adds no row of its own).
+    own_screen: bool = False  # DESKTOP_SCREEN: a screen of the agent's own, see bg_screen.py
     doctor_covers_takeover: bool = False
     # cursor() returns the real pointer position (False: last position we moved to, a guess).
     cursor_is_real: bool = True

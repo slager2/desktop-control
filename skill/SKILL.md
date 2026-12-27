@@ -78,6 +78,10 @@ Get fresh ones before the next `ui_click`.
   Use `find_text` for page content, or restart the app with `launch("chrome")`, which turns page
   accessibility on. Ask the user before restarting their app. On macOS the server can usually
   switch it on without a restart.
+- **A screen of your own** (the server's instructions say so when you have one). It starts empty: `launch` what you need. The
+  human's windows, clipboard and logins are not there; for a login ask them to do it in the "Claude's screen" window. If `launch`
+  brings no window, that app is probably running on the human's screen: say so instead of starting it again. Save files
+  before you finish. "was closed" means the human closed the screen: stop and tell them.
 - **OCR:** search for one or two distinctive words. OCR may split longer phrases into several
   boxes. A region takes ~0.3–1.5 s, the full screen 2–4 s. Russian and Latin by default.
 - **Keys:**

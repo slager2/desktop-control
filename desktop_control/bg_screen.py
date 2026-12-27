@@ -1,0 +1,285 @@
+"""DESKTOP_SCREEN: a screen of the agent's own, so that the human's mouse and keyboard stay theirs (Linux).
+
+`window`: Xephyr, an ordinary window in which the human sees what the agent does. `hidden`: Xvfb, nothing to see;
+works on a server without a screen. Both are a whole X server with a window manager and a D-Bus session of its own:
+over the shared session bus a single-instance program would open its window on the human's screen.
+
+The server points its own environment at the new screen, so every backend, helper and started program goes there.
+It never falls back to the human's screen: if the own one is not there, that is an error.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from .apps import is_chromium_like
+from .backends.base import BackendError
+from .desktop_entry import desktop_program
+
+VAR, SIZE_VAR = "DESKTOP_SCREEN", "DESKTOP_SCREEN_SIZE"
+TITLE = "Claude's screen"
+SERVERS = {"window": ("Xephyr", "sudo apt install xserver-xephyr"), "hidden": ("Xvfb", "sudo apt install xvfb")}
+MANAGERS = (("metacity", "--composite"), ("marco", "--composite"), ("xfwm4",), ("openbox",), ("muffin",), ("icewm",))
+A11Y_LAUNCHERS = ("/usr/libexec/at-spi-bus-launcher", "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+                  "/usr/lib/at-spi-bus-launcher")
+FIREFOX_LIKE = re.compile(r"^(firefox|librewolf|waterfox|zen)(-(esr|bin|browser|beta|nightly|developer-edition))?$")
+START_TIMEOUT = 10.0
+# Leftovers of the human's session. With any of them a program could talk to that session instead of ours.
+FOREIGN = ("AT_SPI_BUS_ADDRESS", "SESSION_MANAGER", "WAYLAND_SOCKET", "NO_AT_BRIDGE", "GTK_IM_MODULE", "QT_IM_MODULE",
+           "XMODIFIERS", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE")
+CLOSED = ("the agent's own screen was closed: the human closed its window, or it crashed. Its programs are closed too. "
+          "Tell the human; reconnecting the MCP server opens a new one")
+
+
+def mode(env) -> str:
+    raw = (env.get(VAR) or "").strip().lower()
+    if raw in ("", "0", "off", "no", "false"):
+        return ""
+    if raw not in SERVERS:
+        raise BackendError(f'{VAR}="{raw}" is unknown: use window (you can watch) or hidden, or remove it')
+    return raw
+
+
+def size(env) -> str:
+    raw = (env.get(SIZE_VAR) or "1366x768").strip().lower()
+    m = re.fullmatch(r"(\d{3,4})x(\d{3,4})", raw)
+    if not m or min(int(m[1]), int(m[2])) < 200:
+        raise BackendError(f'{SIZE_VAR}="{raw}" is wrong: use WIDTHxHEIGHT, for example 1366x768')
+    return raw
+
+
+def inner_env(env, display: str, auth: str, bus: str) -> dict[str, str]:
+    """The environment of everything on the own screen."""
+    out = {k: v for k, v in env.items() if k not in FOREIGN}
+    out.update(DISPLAY=display, XAUTHORITY=auth, DBUS_SESSION_BUS_ADDRESS=bus, XDG_SESSION_TYPE="x11", DESKTOP_BACKEND="x11",
+               # toolkits try Wayland first, and without the variable libwayland opens "wayland-0"
+               WAYLAND_DISPLAY="desktop-control-none", GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb", SDL_VIDEODRIVER="x11",
+               MOZ_ENABLE_WAYLAND="0", ELECTRON_OZONE_PLATFORM_HINT="x11",
+               GVFS_DISABLE_FUSE="1")  # its mount point is the human's
+    return out
+
+
+def write_auth(path: Path) -> None:
+    """An Xauthority file for whatever display number we get (FamilyWild), readable by the user only."""
+    name, cookie = b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(struct.pack(">HHH", 0xFFFF, 0, 0) + struct.pack(">H", len(name)) + name
+                + struct.pack(">H", len(cookie)) + cookie)
+
+
+# ---------------- programs that keep to one copy ----------------
+
+def profiles_dir() -> Path:
+    state = os.environ.get("XDG_STATE_HOME", "")
+    return Path(state if os.path.isabs(state) else Path.home() / ".local/state") / "desktop-control/profiles"
+
+
+def isolate(argv: list[str], profiles: Path, home: Path) -> list[str] | None:
+    """argv of a browser or Electron app with a profile of its own; None for any other program. With the human's
+    profile the running copy would open the window on their screen, and one started here would swallow theirs."""
+    prog = desktop_program(argv) or (argv[0] if argv else "")
+    base = os.path.basename(prog)
+    firefox = bool(FIREFOX_LIKE.match(base.lower().rsplit(".", 1)[-1]))
+    if not firefox and not is_chromium_like(prog):
+        return None
+    if any(os.path.basename(a) == "flatpak" for a in argv[:argv.index(prog)] if prog in argv):
+        folder = home / ".var/app" / base / "data/desktop-control"  # a sandbox sees only its own folders
+    elif prog.startswith("/snap/"):
+        folder = home / "snap" / base.split(".")[0] / "common/desktop-control"
+    else:
+        folder = profiles / base
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if firefox:
+        return [*argv, "--profile", str(folder)]
+    return [*argv, f"--user-data-dir={folder}", "--password-store=basic", "--no-first-run", "--no-default-browser-check"]
+
+
+def default_app(target: str) -> str | None:
+    """Desktop id of what opens this link or file by default."""
+    try:
+        if "://" in target:
+            kind = "x-scheme-handler/" + target.split("://", 1)[0].lower()
+        else:
+            kind = _out("xdg-mime", "query", "filetype", target)
+        did = _out("xdg-mime", "query", "default", kind) if kind else ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return did.split(";")[0].removesuffix(".desktop") or None
+
+
+def _out(*cmd: str) -> str:
+    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    return p.stdout.decode(errors="replace").strip()
+
+
+# ---------------- the screen itself ----------------
+
+class Screen:
+    def __init__(self, env=None) -> None:
+        self.env = os.environ if env is None else env
+        self.procs: list[subprocess.Popen] = []  # the X server first
+        self.dir: str | None = None
+        self.kind = ""
+        self._lock = threading.Lock()
+
+    @property
+    def on(self) -> bool:
+        """Asked for. A value we do not know counts: start() refuses it."""
+        try:
+            return bool(mode(self.env))
+        except BackendError:
+            return True
+
+    def start(self) -> None:
+        """Bring the screen up and point self.env at it. Does nothing when not asked for."""
+        kind = mode(self.env)
+        if not kind:
+            return
+        if self.procs:
+            return self.check()
+        if not sys.platform.startswith("linux"):
+            raise BackendError(f"{VAR} works on Linux only")
+        dims = size(self.env)
+        program, hint = SERVERS[kind]
+        if not shutil.which(program):
+            raise BackendError(f"{VAR}={kind} needs {program}: {hint}")
+        manager = next((m for m in MANAGERS if shutil.which(m[0])), None)
+        if manager is None:
+            raise BackendError(f"{VAR} needs a window manager: sudo apt install metacity (or openbox)")
+        for p, pkg in (("dbus-daemon", "dbus"), ("xprop", "x11-utils")):
+            if not shutil.which(p):
+                raise BackendError(f"{VAR} needs {p}: sudo apt install {pkg}")
+        self.kind = kind
+        try:
+            self._start(program, dims, manager)
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, program: str, dims: str, manager: tuple[str, ...]) -> None:
+        self.dir = tempfile.mkdtemp(prefix="desktop-control-screen-")
+        auth = os.path.join(self.dir, "auth")
+        write_auth(Path(auth))
+        outer = dict(self.env)
+        if program == "Xephyr":
+            if not outer.get("DISPLAY"):
+                from .backends.x11 import x11_env
+                x11_env()
+                outer = {**outer, **{k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY") if k in os.environ}}
+            args = ["-screen", dims, "-title", TITLE, "-no-host-grab"]
+        else:
+            args = ["-screen", "0", f"{dims}x24"]
+        number = self._spawn_and_read([program, "-displayfd", "{fd}", *args, "-auth", auth, "-nolisten", "tcp", "-noreset"],
+                                      outer, f"{program} did not start")
+        inner = inner_env(self.env, f":{number}", auth, "")
+        bus = self._spawn_and_read(["dbus-daemon", "--session", "--nofork", "--nopidfile", "--print-address={fd}"],
+                                   {k: v for k, v in inner.items() if k != "DBUS_SESSION_BUS_ADDRESS"},
+                                   "the D-Bus session did not start")
+        inner["DBUS_SESSION_BUS_ADDRESS"] = bus
+        launcher = next((p for p in A11Y_LAUNCHERS if os.access(p, os.X_OK)), None)
+        if launcher:  # --a11y: on for this session only, the human's setting stays as it is
+            self._spawn([launcher, "--launch-immediately", "--a11y=1"], inner)
+        wm = self._spawn(list(manager), inner)
+        self._wait_manager(wm, inner)
+        for k in set(self.env) - set(inner):
+            del self.env[k]
+        self.env.update(inner)
+
+    def _spawn(self, cmd: list[str], env: dict[str, str], fds: tuple[int, ...] = ()) -> subprocess.Popen:
+        p = subprocess.Popen(cmd, env=env, pass_fds=fds, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=_die_with_us)
+        self.procs.append(p)
+        return p
+
+    def _spawn_and_read(self, cmd: list[str], env: dict[str, str], failed: str) -> str:
+        """Start a server that writes one line to a descriptor when it is ready; that line."""
+        r, w = os.pipe()
+        try:
+            try:
+                p = self._spawn([a.replace("{fd}", str(w)) for a in cmd], env, (w,))
+            finally:
+                os.close(w)
+            got, end = b"", time.monotonic() + START_TIMEOUT
+            while not got.endswith(b"\n"):
+                left = end - time.monotonic()
+                if left <= 0 or not select.select([r], [], [], left)[0]:
+                    raise BackendError(f"{failed} within {START_TIMEOUT:.0f} s")
+                chunk = os.read(r, 4096)
+                if not chunk:
+                    why = "" if env.get("DISPLAY") else ": there is no screen to show its window on, use hidden"
+                    raise BackendError(f"{failed} (code {p.wait(2) if p.poll() is None else p.returncode}){why}")
+                got += chunk
+            return got.decode().strip()
+        except subprocess.TimeoutExpired:
+            raise BackendError(failed) from None
+        finally:
+            os.close(r)
+
+    def _wait_manager(self, wm: subprocess.Popen, env: dict[str, str]) -> None:
+        end = time.monotonic() + START_TIMEOUT
+        while time.monotonic() < end and wm.poll() is None:
+            p = subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=5)
+            if b"0x" in p.stdout:
+                return
+            time.sleep(0.05)
+        raise BackendError(f"the window manager {wm.args[0]} did not start on the own screen")
+
+    def check(self) -> None:
+        """Raises once the screen is gone: the tools must not touch a dead display, nor the human's."""
+        if self.procs and self.procs[0].poll() is not None:
+            raise BackendError(CLOSED)
+
+    @property
+    def alive(self) -> bool:
+        return bool(self.procs) and self.procs[0].poll() is None
+
+    def close(self) -> None:
+        """End the screen with all that runs on it."""
+        with self._lock:
+            procs, self.procs = self.procs, []
+            folder, self.dir = self.dir, None
+        for p in reversed(procs):
+            if p.poll() is None:
+                p.send_signal(signal.SIGTERM)
+        for p in procs:
+            try:
+                p.wait(1)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def doctor(self) -> list[tuple[str, bool | None, str]]:
+        if not self.on:
+            return []
+        if not self.alive:
+            return [("own screen", False, "not running")]
+        seen = f'the window "{TITLE}"' if self.kind == "window" else "hidden"
+        return [("own screen", True, f'{seen}, DISPLAY={self.env.get("DISPLAY")}: the human\'s screen is not touched')]
+
+
+try:
+    _prctl = ctypes.CDLL(None).prctl if sys.platform.startswith("linux") else None
+except (OSError, AttributeError):
+    _prctl = None
+
+
+def _die_with_us() -> None:
+    """In the child: end when the server ends, even if that is killed (PR_SET_PDEATHSIG)."""
+    if _prctl is not None:
+        _prctl(1, signal.SIGTERM)

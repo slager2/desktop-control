@@ -27,7 +27,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .. import clipboard, desktop_entry
+from .. import bg_screen, clipboard, desktop_entry
 from ..a11y import sanitize
 from ..apps import LEGACY_TERMINALS, TERMINALS, chromium_running, is_chromium_like
 from ..apps import list_procs as _procs
@@ -185,6 +185,9 @@ RESTART_NOTE = (". The browser was already running: the new window opened in the
                 " accessibility flag was not applied. To see pages through the accessibility tree,"
                 " restart the browser fully: close all its windows and launch it again.")
 
+
+ONE_COPY_NOTE = (". If no window appears here, the app allows one copy and that one runs on the human's screen:"
+                 " say so, do not start it again")
 
 _ATOMS = ("_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_CLASS", "_NET_WM_NAME", "WM_NAME")
 
@@ -981,7 +984,39 @@ class X11Backend(Backend):
         states = self._states(window, "_NET_WM_STATE")
         return None if states is None else {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"} <= set(states)
 
+    def _launch_own(self, argv: list[str], accessibility: bool, *targets: str) -> str | None:
+        """On the agent's own screen: a browser with a profile of its own. None: not a browser, start it as usual."""
+        own = bg_screen.isolate(argv, bg_screen.profiles_dir(), Path.home())
+        if own is None:
+            return None
+        if accessibility and is_chromium_like(desktop_entry.desktop_program(argv)):
+            own.append("--force-renderer-accessibility")
+        spawn(*own, *targets)
+        return f"launched {argv[0]} with a profile of its own: the human's logins and tabs are not there"
+
+    def _open_own(self, target: str) -> str:
+        did = bg_screen.default_app(target)
+        argv = desktop_entry.exec_for(did) if did else None
+        msg = self._launch_own(argv, True, target) if argv else None
+        if msg:
+            return f"opened {target}: {msg}"
+        if target.lower().startswith(("http://", "https://")):
+            raise BackendError(f"cannot open the link on your own screen: the default browser ({did or 'none'}) could open it on "
+                               "the human's. Launch Chrome or Firefox and type the address there")
+        spawn("xdg-open", target)
+        return f"opened {target}" + ONE_COPY_NOTE
+
     def launch(self, app: str, accessibility: bool = True) -> str:
+        if self.own_screen:
+            if "://" in app or app.startswith(("/", "~")):
+                return self._open_own(os.path.expanduser(app))
+            found = desktop_entry.find_ids(app)
+            argv = desktop_entry.exec_for(found[0]) if found else [app] if shutil.which(app) else None
+            msg = self._launch_own(argv, accessibility) if argv else None
+            return msg or self._launch(app, accessibility) + ONE_COPY_NOTE
+        return self._launch(app, accessibility)
+
+    def _launch(self, app: str, accessibility: bool = True) -> str:
         if "://" in app or app.startswith(("/", "~")):
             spawn("xdg-open", os.path.expanduser(app))
             return f"opened {app}"
