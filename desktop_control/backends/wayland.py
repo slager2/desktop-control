@@ -108,6 +108,13 @@ INSTALL = {  # package names: apt / dnf / pacman
                "sudo modprobe uinput (permanently: echo uinput | sudo tee /etc/modules-load.d/uinput.conf), "
                "log in again. For speed: systemctl --user enable --now dotoold"),
 }
+# COSMIC: access to /dev/uinput alone for whoever is logged in at the machine. Not the input group: it can read
+# every keystroke, and on Ubuntu 24.04 it does not even open /dev/uinput (root:root 0600). The file must sort
+# before 73-seat-late.rules, which acts on the uaccess tag. README and install.sh print the same commands.
+UINPUT_RULE = 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"'
+UINPUT_ACCESS = (f"echo '{UINPUT_RULE}' | sudo tee /etc/udev/rules.d/60-desktop-control-uinput.rules; "
+                 "echo uinput | sudo tee /etc/modules-load.d/desktop-control-uinput.conf; sudo modprobe uinput; "
+                 "sudo udevadm control --reload; sudo udevadm trigger --name-match=uinput")
 POINTER_TOLERANCE = 2   # px: a move counts as done when the real pointer is this close
 POINTER_WAIT = 0.2      # s: how long move() waits for the real pointer to arrive
 # Seconds a fresh dotool needs before the compositor sees its virtual devices (events sent earlier
@@ -1045,6 +1052,11 @@ class WaylandBackend(Backend):
             return None
         return p
 
+    def _dotool_hint(self) -> str:
+        if self.compositor == "cosmic":
+            return "build from git.sr.ht/~geb/dotool; for access see the /dev/uinput row of doctor"
+        return INSTALL["dotool"]
+
     def _no_dotool(self) -> BackendError:
         return BackendError(f"the mouse on {self.compositor} works only through dotool, which is not installed "
                             f"(ydotool --absolute sends the cursor to 0,0 there). Install: {INSTALL['dotool']}")
@@ -1096,7 +1108,7 @@ class WaylandBackend(Backend):
                 time.sleep(0.05)  # let the drain thread catch the last words
                 with self._dotool_lock:
                     err = "; ".join(e for e in self._dotool_err if e) or f"code {p.poll()}"
-                raise BackendError(f"dotool exited: {err[-300:]}. It needs access to /dev/uinput: {INSTALL['dotool']}")
+                raise BackendError(f"dotool exited: {err[-300:]}. It needs access to /dev/uinput: {self._dotool_hint()}")
         try:
             p.stdin.write(data)
             p.stdin.flush()
@@ -2233,7 +2245,7 @@ class WaylandBackend(Backend):
         else:
             rows.append(("dotool", False if self.compositor == "kde" else None,
                          f"not installed{'' if self.compositor == 'kde' else ' (optional)'}: "
-                         f"{INSTALL['dotool']}"))
+                         f"{self._dotool_hint()}"))
         pipe = self._dotoold_pipe() if dotool else None
         if pipe and self._has("pgrep"):
             try:
@@ -2256,6 +2268,11 @@ class WaylandBackend(Backend):
             else:
                 rows.append(("kdotool", False, "installed, but getmouselocation did not respond (old version or "
                              "the KWin script failed): mouse moves are not verified"))
+        if self.compositor == "cosmic" and not uinput:
+            rows.append(("/dev/uinput", False, "not writable: no mouse, and no keyboard without wtype. To give access: "
+                         f"{UINPUT_ACCESS} . After that any program you run can create input devices, that is, "
+                         "press keys and move the mouse"))
+            return rows
         rows.append(("/dev/uinput", uinput, "writable" if uinput else
                      "not writable (needed by dotool/ydotool): sudo usermod -aG input $USER, sudo modprobe uinput, "
                      "log in again"))
@@ -2287,13 +2304,15 @@ class WaylandBackend(Backend):
         uinput = os.access("/dev/uinput", os.W_OK)
         ydo_note = (f"ydotool {'0.1.x (movement and clicks only; keys, drag, scroll need 1.x)' if legacy else '1.x'}"
                     f", ydotoold socket: {sock or 'not found'}, /dev/uinput {'writable' if uinput else 'not writable'}"
-                    if ydo else f"ydotool is not installed: {INSTALL['ydotool']}")
+                    if ydo else "no access to /dev/uinput, see its row" if self.compositor == "cosmic" and not uinput
+                    else f"ydotool is not installed: {INSTALL['ydotool']}")
         ydo_ok = ydo and (bool(sock) if not legacy else uinput)
         ydo_full = ydo_ok and not legacy  # keys, held buttons/modifiers and wheel need ydotool 1.x
         rows += self._doctor_mouse(ydo_ok, ydo_full, ydo_note, uinput)
         if ydo:
             rows.append(("ydotool", ydo_ok, ydo_note + "; start ydotoold (systemctl --user enable --now ydotool or "
-                         "sudo ydotoold) and give access to /dev/uinput (input group or a udev rule). "
+                         "sudo ydotoold) and give access to /dev/uinput "
+                         f"({'see its row' if self.compositor == 'cosmic' else 'input group or a udev rule'}). "
                          "Pointer acceleration distorts moves: use the flat profile"))
         if self._use_wtype():
             clip = self._has_data_control() or (self._has("wl-copy") and self._has("wl-paste"))

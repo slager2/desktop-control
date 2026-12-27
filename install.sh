@@ -31,7 +31,8 @@ if [ "$OS" = Linux ]; then
 
   if [ "$session" = wayland ]; then
     tools=(wl-copy wl-paste gtk-launch xdg-open)
-    if [[ "${XDG_CURRENT_DESKTOP:-}" != *[Cc][Oo][Ss][Mm][Ii][Cc]* ]] || [ ! -w /dev/uinput ]; then
+    # COSMIC goes through /dev/uinput directly (checked below); apt's ydotool 0.1.8 is no use there
+    if [[ "${XDG_CURRENT_DESKTOP:-}" != *[Cc][Oo][Ss][Mm][Ii][Cc]* ]]; then
       command -v ydotool >/dev/null || command -v wtype >/dev/null || tools+=(ydotool)
     fi
   else
@@ -48,10 +49,7 @@ if [ "$OS" = Linux ]; then
     if [ "$session" = wayland ] && [[ "${XDG_CURRENT_DESKTOP:-}" == *[Cc][Oo][Ss][Mm][Ii][Cc]* ]]; then
       echo "  Pop!_OS/COSMIC: sudo apt install wl-clipboard python3-pyatspi at-spi2-core libgtk-3-bin python3-venv"
       echo "  Optional (DESKTOP_CURSOR=1): sudo apt install python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1"
-      echo "  Optional (keyboard): sudo apt install wtype"
-      if [ ! -w /dev/uinput ]; then
-        echo "  /dev/uinput is not writable: sudo usermod -aG input \$USER && sudo modprobe uinput (then log in again)"
-      fi
+      echo "  Optional (keyboard; letter shortcuts on a non-US layout need it): sudo apt install wtype"
       echo "  Note: Ubuntu/Pop!_OS 24.04 grim (1.4) and wl-clipboard (2.2) lack ext-capture/ext-data-control; built-in Wayland clients cover both."
       echo "  Note: apt ydotool on 24.04 is legacy 0.1.8 (no ydotoold); direct /dev/uinput or dotool is used instead."
       echo "  Stop/unlock hotkeys: COSMIC Settings -> Keyboard -> Custom Shortcuts ->"
@@ -67,6 +65,21 @@ if [ "$OS" = Linux ]; then
       echo "  Fedora:             sudo dnf install xdotool xclip wmctrl xprop xwininfo gtk3 libXScrnSaver python3-pyatspi at-spi2-core"
       echo "  Arch:               sudo pacman -S xdotool xclip wmctrl xorg-xprop xorg-xwininfo gtk3 libxss python-atspi at-spi2-core"
     fi
+    echo
+  fi
+
+  if [ "$session" = wayland ] && [[ "${XDG_CURRENT_DESKTOP:-}" == *[Cc][Oo][Ss][Mm][Ii][Cc]* ]] && [ ! -w /dev/uinput ]; then
+    echo "/dev/uinput is not writable: the mouse will not work, and the keyboard only through wtype."
+    command -v wtype >/dev/null || echo "  Keyboard: sudo apt install wtype"
+    echo "  To give the user logged in at this machine access to /dev/uinput (and to no other input device), run:"
+    cat <<'EOF'
+    echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-desktop-control-uinput.rules
+    echo uinput | sudo tee /etc/modules-load.d/desktop-control-uinput.conf
+    sudo modprobe uinput
+    sudo udevadm control --reload
+    sudo udevadm trigger --name-match=uinput
+EOF
+    echo "  After that any program you run can create input devices, that is, press keys and move the mouse."
     echo
   fi
 elif [ "$OS" = Darwin ]; then

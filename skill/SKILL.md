@@ -94,8 +94,10 @@ Get fresh ones before the next `ui_click`.
   screen with the cursor, and `focus_window` follows the window to its screen.
 - **Something broken?** Call `doctor()`. It reports what is missing on this machine.
 - **Platforms:**
-  - Wayland needs grim/wtype/ydotool, or kdotool on KDE. GNOME Wayland has the weakest window
-    control. The takeover check works only on Hyprland, and only for the mouse; elsewhere the
+  - Wayland needs grim/wtype/ydotool, or kdotool on KDE. COSMIC needs access to `/dev/uinput` for the mouse:
+    `doctor()` prints the commands, the human runs them (never you). With several monitors on COSMIC the mouse
+    refuses when its position can't be verified, and letter shortcuts on a non-US layout need wtype. GNOME Wayland has the weakest window
+    control. The takeover check works on COSMIC, and on Hyprland and KDE (with kdotool) only for the mouse; elsewhere the
     first action's reply says it is off.
   - macOS: the app running Claude Code needs Screen Recording and Accessibility permission.
   - Windows: apps running as administrator can't be driven unless Claude Code is elevated too.

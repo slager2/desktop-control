@@ -161,6 +161,22 @@ grant Screen Recording and Accessibility.
 pacman or the AUR, add yourself to the `input` group, and load `uinput`. Running
 `systemctl --user start dotoold` makes mouse actions instant.
 
+**Pop!_OS COSMIC** needs write access to `/dev/uinput` for the mouse; the keyboard can also go through `wtype`.
+On Ubuntu 24.04 and its relatives only root has that access. These commands give it to the user logged in at the
+machine and keep it after a reboot (the installer and `doctor` print them, but never run them):
+
+```bash
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-desktop-control-uinput.rules
+echo uinput | sudo tee /etc/modules-load.d/desktop-control-uinput.conf
+sudo modprobe uinput
+sudo udevadm control --reload
+sudo udevadm trigger --name-match=uinput
+```
+
+After that any program you run, not only this server, can create input devices: press keys and move the mouse
+in your session. To take the access back, delete the two files and reboot. Don't join the `input` group for this:
+its members can read every keystroke, and on these systems it does not open `/dev/uinput` anyway.
+
 The OCR models (15–30 MB) are downloaded on the first `find_text`, from rapidocr's model
 host (modelscope.cn).
 
