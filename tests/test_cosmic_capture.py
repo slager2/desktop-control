@@ -262,3 +262,16 @@ def test_cursor_maps_back_through_every_transform(comp, transform):
 def test_cursor_outside_every_output_is_none(comp):
     comp.outs = [output(0, 0, 10, 10)]
     assert cap.cursor_position() is None
+
+
+# ---------------- a region no monitor shows ----------------
+
+@linux_only
+def test_region_outside_every_output_is_an_error_not_black(comp):
+    comp.outs = [output(0, 0, 40, 20, color=(200, 0, 0)), output(40, 0, 40, 20, color=(0, 200, 0))]
+    assert cap.capture_region(40, 0, 40, 20).getcolors() == [(800, (0, 200, 0))]
+    comp.outs.pop()  # the second monitor was unplugged
+    with pytest.raises(cap.CaptureError, match="outside every monitor"):
+        cap.capture_region(40, 0, 40, 20)
+    # a partly missing area keeps its size, and what no monitor shows is black
+    assert sorted(cap.capture_region(30, 0, 20, 20).getcolors()) == [(200, (0, 0, 0)), (200, (200, 0, 0))]

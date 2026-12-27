@@ -327,7 +327,7 @@ def capture_screen(timeout: float = 5.0) -> Image.Image:
 def capture_region(left: int | None, top: int | None, width: int | None, height: int | None,
                    timeout: float = 5.0) -> Image.Image:
     """Capture only the outputs intersecting (left, top, width, height) and return the cropped
-    logical-pixel RGB image. Pass None for full virtual desktop."""
+    logical-pixel RGB image; the parts no output shows are black. Pass None for full virtual desktop."""
     deadline = time.monotonic() + timeout
     try:
         c = _Client(timeout)
@@ -347,7 +347,9 @@ def capture_region(left: int | None, top: int | None, width: int | None, height:
             rl, rt, rw, rh = int(left), int(top), int(width), int(height)
             rr, rb = rl + rw, rt + rh
             target_outs = [o for o in outs if o["left"] < rr and o["left"] + o["width"] > rl
-                           and o["top"] < rb and o["top"] + o["height"] > rt] or outs
+                           and o["top"] < rb and o["top"] + o["height"] > rt]
+            if not target_outs:
+                raise CaptureError(f"the area {rw}x{rh} at ({rl}, {rt}) is outside every monitor")
         if len(target_outs) == 1 and (rl, rt, rw, rh) == (target_outs[0]["left"], target_outs[0]["top"],
                                                           target_outs[0]["width"], target_outs[0]["height"]):
             o = target_outs[0]
