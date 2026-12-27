@@ -10,10 +10,13 @@ own list of protocols says. Two halves, as in clip_owner.py:
 
 The helper reads one JSON line {"offers": {type: text}} on stdin, takes the clipboard and prints
 "ready", or "error: ...". Every later line on stdin asks "still ours?": it answers "yes" after a round
-trip to the compositor. It exits when another program takes the clipboard over or stdin closes.
+trip to the compositor. It exits when another program takes the clipboard over or stdin closes. After
+the line "keep" (also answered "yes") stdin no longer matters: it serves until someone else copies, as
+wl-copy does. Bytes that are not text travel as {type: {"b64": ...}}.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import select
@@ -21,6 +24,7 @@ import struct
 import sys
 import threading
 import time
+from typing import Collection, Sequence
 
 try:
     from .clip_owner import ClipOwner
@@ -39,13 +43,27 @@ CHECK_TIMEOUT = 2.0
 class WlClipOwner(ClipOwner):
     """Owns the clipboard from the constructor's return until release() or until someone copies."""
 
-    def __init__(self, offers: dict[str, str], timeout: float = START_TIMEOUT):
-        super().__init__(offers, sys.executable, timeout, script=__file__)
+    def __init__(self, offers: dict[str, str | bytes], timeout: float = START_TIMEOUT):
+        super().__init__({k: v if isinstance(v, str) else {"b64": base64.b64encode(v).decode()}
+                          for k, v in offers.items()}, sys.executable, timeout, script=__file__)
 
     def owns(self) -> bool:
         """Asks the compositor (through the helper), so a copy made a moment ago is seen."""
+        return self._ask(b"?\n")
+
+    def keep(self) -> bool:
+        """Let the helper live on its own, past this process too, until someone else copies. False: it did
+        not confirm, release() it."""
+        if not self._ask(b"keep\n"):
+            return False
+        self.proc.stdin.close()
+        self.proc.stdout.close()
+        threading.Thread(target=self.proc.wait, daemon=True).start()  # no zombie, and nothing waits at exit
+        return True
+
+    def _ask(self, line: bytes) -> bool:
         try:
-            self.proc.stdin.write(b"?\n")
+            self.proc.stdin.write(line)
             return self._line(CHECK_TIMEOUT) == "yes"
         except (OSError, ValueError):
             return False
@@ -176,6 +194,36 @@ class _DataReader(Connection):
         self.roundtrip()
         return self.sel_offer or 0
 
+    def receive(self, offer: int, mime: str, deadline: float, room: int | None = None) -> bytes:
+        """The bytes of one type. TimeoutError past the deadline, Refused over room (MAX_READ_BYTES) bytes."""
+        room = MAX_READ_BYTES if room is None else room
+        r_fd, w_fd = os.pipe()
+        try:
+            self.send(offer, 0, self.string(mime), fds=[w_fd])  # receive(mime_type, fd)
+            os.close(w_fd)
+            w_fd = -1
+            os.set_blocking(r_fd, False)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0 or not select.select([r_fd], [], [], rem)[0]:
+                    raise TimeoutError("timed out reading Wayland clipboard")
+                try:
+                    data = os.read(r_fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    return b"".join(chunks)
+                total += len(data)
+                if total > room:
+                    raise Refused(f"clipboard content exceeds {MAX_READ_BYTES} bytes")
+                chunks.append(data)
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            os.close(r_fd)
+
 
 def data_control_supported(timeout: float = 1.5) -> bool:
     """True when the compositor exposes ext_data_control_manager_v1 or zwlr_data_control_manager_v1."""
@@ -206,37 +254,41 @@ def data_control_read(mime: str, primary: bool = False, timeout: float = 2.0) ->
         offer = c._bind_device()
         if not offer or mime not in c.offers.get(offer, ()):
             raise Refused(f"selection has no type {mime!r}")
-        r_fd, w_fd = os.pipe()
-        try:
-            c.send(offer, 0, c.string(mime), fds=[w_fd])  # receive(mime_type, fd)
-            os.close(w_fd)
-            w_fd = -1
-            os.set_blocking(r_fd, False)
-            chunks: list[bytes] = []
-            total = 0
-            deadline = time.monotonic() + timeout
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("timed out reading Wayland clipboard")
-                readable, _, _ = select.select([r_fd], [], [], rem)
-                if not readable:
-                    raise TimeoutError("timed out reading Wayland clipboard")
-                try:
-                    data = os.read(r_fd, 65536)
-                except BlockingIOError:
-                    continue
-                if not data:
-                    break
-                total += len(data)
-                if total > MAX_READ_BYTES:
-                    raise Refused(f"clipboard content exceeds {MAX_READ_BYTES} bytes")
-                chunks.append(data)
-            return b"".join(chunks)
-        finally:
-            if w_fd >= 0:
-                os.close(w_fd)
-            os.close(r_fd)
+        return c.receive(offer, mime, time.monotonic() + timeout)
+    finally:
+        c.close()
+
+
+def data_control_save(prefer: Sequence[str], secret: str, skip: Collection[str] = (),
+                      timeout: float = 3.0) -> tuple[dict[str, bytes], list[str]]:
+    """The clipboard to put back later: ({type: bytes}, [types that could not be read]). The main type (the
+    first of prefer that is offered, else the first offered) must be readable, or this raises; the rest share
+    one more timeout. ({}, []) when empty, ({secret: b""}, []) without reading when that type is offered.
+    Next to image/png other image types are left out: the same picture, often huge."""
+    c = _DataReader(timeout=timeout)
+    try:
+        offer = c._bind_device()
+        types = [t for t in dict.fromkeys(c.offers.get(offer, ())) if t not in skip]
+        if secret in types:
+            return {secret: b""}, []
+        if not types:
+            return {}, []
+        main = next((t for t in prefer if t in types), types[0])
+        got, lost = {main: c.receive(offer, main, time.monotonic() + timeout)}, []
+        deadline = time.monotonic() + timeout
+        for t in types:
+            if t == main or (main == "image/png" and t.startswith("image/")):
+                continue
+            try:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                got[t] = c.receive(offer, t, deadline, MAX_READ_BYTES - sum(map(len, got.values())))
+            except (TimeoutError, Refused):
+                lost.append(t)
+        c.roundtrip()
+        if c.sel_offer != offer:
+            raise Refused("the clipboard changed while it was being read")
+        return got, lost
     finally:
         c.close()
 
@@ -254,20 +306,21 @@ def data_control_clear(primary: bool = False, timeout: float = 2.0) -> None:
 
 
 def serve() -> None:
-    line = b""
+    line = bytearray()
     while not line.endswith(b"\n"):  # nothing follows the line until "ready" is printed
         chunk = os.read(0, 1 << 20)
         if not chunk:
             return
         line += chunk
-    offers = {k: v.encode() for k, v in json.loads(line)["offers"].items()}
-    c = None
+    offers = {k: v.encode() if isinstance(v, str) else base64.b64decode(v["b64"])
+              for k, v in json.loads(line)["offers"].items()}
+    c, kept = None, False
     try:
         c = Client(offers)
         c.own()
         print("ready", flush=True)
         while not c.lost:
-            ready = select.select([c.sock, 0], [], [])[0]
+            ready = select.select([c.sock] if kept else [c.sock, 0], [], [])[0]
             if c.sock in ready:
                 c.pump()
             if 0 in ready and not c.lost:
@@ -277,9 +330,16 @@ def serve() -> None:
                 c.roundtrip()
                 if not c.lost:
                     print("yes", flush=True)
+                    if b"keep" in asked:
+                        kept = True
+                        os.chdir("/")  # hold no directory and no pipe of the program that started us
+                        null = os.open(os.devnull, os.O_RDWR)
+                        os.dup2(null, 0)
+                        os.dup2(null, 1)
     except (Refused, OSError) as e:
         print(f"error: {e if isinstance(e, Refused) else f'cannot talk to the compositor ({e})'}", flush=True)
-    end = time.monotonic() + 0.5  # let readers that already began finish
+    # let readers that already began finish; nobody waits for a kept helper
+    end = time.monotonic() + (STALL_TIMEOUT if kept else 0.5)
     for t in c.writers if c else ():
         t.join(max(0.0, end - time.monotonic()))
 

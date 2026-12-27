@@ -252,3 +252,180 @@ def test_only_time_without_progress_counts(monkeypatch):
     c.writers[-1].join(3)
     assert not c.writers[-1].is_alive()
     os.close(r)
+
+
+# ---------------- the user's clipboard around a paste ----------------
+
+def cosmic(monkeypatch, tools=()):
+    """A COSMIC backend whose paste key reads the clipboard like an application."""
+    b = make(monkeypatch, "cosmic")
+    monkeypatch.setattr(wl, "data_control_supported", lambda *a, **k: True)
+    monkeypatch.setattr(b, "_has", lambda tool: tool in tools)
+    monkeypatch.setattr(b, "_run", lambda *cmd, **k: (_ for _ in ()).throw(BackendError(f"{cmd[0]}: not found")))
+    monkeypatch.setattr(b, "_clip_set", lambda *a, **k: (_ for _ in ()).throw(BackendError("wl-copy: not found")))
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: None)
+    monkeypatch.setattr(b, "wait_after_paste", lambda cap: None)
+    b.pasted = []
+    monkeypatch.setattr(b, "keys", lambda combos: b.pasted.append(
+        wl_clip_owner.data_control_read(UTF8) if combos == ["ctrl+v"] else combos))
+    return b
+
+
+def offered() -> dict:
+    return {t: wl_clip_owner.data_control_read(t) for t in wl_clip_owner.data_control_list_types()}
+
+
+@linux
+@pytest.mark.parametrize("content", [
+    {"text/plain": "старый текст"},
+    {UTF8: "old", "text/html": "<b>old</b>"},
+    {"image/png": b"\x89PNG\0\xff" * 50_000},
+    {"text/uri-list": "file:///a%20b\r\n", "x-special/gnome-copied-files": "cut\nfile:///a%20b"},
+])
+def test_native_paste_brings_every_type_back_without_wl_copy(compositor, monkeypatch, content):
+    c = compositor((EXT, 1))
+    user = WlClipOwner(content)
+    b = cosmic(monkeypatch)
+    b.type_text("hi\nthere")
+    user.release()
+    assert b.pasted == [b"hi", ["shift+Return"], b"there"]
+    want = {k: v if isinstance(v, bytes) else v.encode() for k, v in content.items()}
+    got = offered()
+    assert {k: got.get(k) for k in want} == want and SECRET_HINT not in got
+    assert b.take_clip_note() == "" and c.errors == []
+
+
+@linux
+def test_the_restored_clipboard_outlives_the_process_and_ends_with_the_next_copy(compositor):
+    import subprocess
+    c = compositor((EXT, 1))
+    code = ("from desktop_control.wl_clip_owner import WlClipOwner\n"
+            "o = WlClipOwner({'text/plain': b'kept'}); assert o.keep(); print('kept')")
+    started = time.monotonic()
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert p.communicate(timeout=20)[0].strip() == b"kept"  # returns at EOF: the helper does not hold our pipe either
+    assert p.returncode == 0 and time.monotonic() - started < 10
+    time.sleep(0.3)
+    assert offered() == {"text/plain": b"kept"}
+    helper = c.selection[0]
+    new = WlClipOwner({"text/plain": "new"})
+    end = time.monotonic() + 5
+    while helper in c.peers and time.monotonic() < end:
+        time.sleep(0.02)
+    assert helper not in c.peers and offered() == {"text/plain": b"new"}
+    new.release()
+
+
+@linux
+def test_unreadable_clipboard_refuses_before_pasting(compositor, monkeypatch):
+    c = compositor((EXT, 1))
+    user = WlClipOwner({"text/plain": "precious"})
+    b = cosmic(monkeypatch)
+    c.stuck.add("text/plain")
+    with pytest.raises(BackendError, match="nothing pasted"):
+        b.type_text("hi")
+    c.stuck.clear()
+    assert b.pasted == [] and offered() == {"text/plain": b"precious"} and user.owns()
+    monkeypatch.setattr(wl_clip_owner, "MAX_READ_BYTES", 3)
+    with pytest.raises(BackendError, match="nothing pasted"):
+        b.type_text("hi")
+    assert b.pasted == [] and user.owns()
+    user.release()
+
+
+@linux
+def test_a_type_that_cannot_be_saved_is_named_in_the_note(compositor, monkeypatch):
+    c = compositor((EXT, 1))
+    user = WlClipOwner({"text/plain": "main", "text/html": "<b>main</b>"})
+    b = cosmic(monkeypatch)
+    c.stuck.add("text/html")
+    b.type_text("hi")
+    user.release()
+    assert b.pasted == [b"hi"] and offered()["text/plain"] == b"main"
+    assert "text/html" in b.take_clip_note()
+
+
+@linux
+def test_a_secret_is_still_neither_read_nor_restored(compositor, monkeypatch):
+    c = compositor((EXT, 1))
+    user = WlClipOwner({"text/plain": "hunter2", SECRET_HINT: "secret"})
+    b = cosmic(monkeypatch)
+    b.type_text("hi")
+    user.release()
+    assert b.pasted == [b"hi"] and c.reads == [UTF8] and offered() == {}  # the one read is the paste itself
+    assert b.take_clip_note() == SECRET_CLEARED
+
+
+@linux
+def test_what_the_user_copied_meanwhile_stays(compositor, monkeypatch):
+    compositor((EXT, 1))
+    user, new = WlClipOwner({"text/plain": "old"}), []
+    b = cosmic(monkeypatch)
+    monkeypatch.setattr(b, "wait_after_paste", lambda cap: new.append(WlClipOwner({"text/plain": "new"})))
+    b.type_text("hi")
+    assert offered() == {"text/plain": b"new"} and b.take_clip_note() == ""
+    user.release()
+    new[0].release()
+
+
+@linux
+def test_an_empty_clipboard_ends_empty(compositor, monkeypatch):
+    compositor((EXT, 1))
+    b = cosmic(monkeypatch)
+    b.type_text("hi")
+    assert b.pasted == [b"hi"] and offered() == {} and b.take_clip_note() == ""
+
+
+@linux
+def test_clip_write_without_wl_copy(compositor, monkeypatch):
+    compositor((EXT, 1))
+    b = cosmic(monkeypatch)
+    b.clip_write("Привет")
+    assert b.clip_read() == "Привет" and SECRET_HINT not in offered()
+    b.clip_write("")
+    assert b.clip_read() is None
+
+
+class FakeOwner:
+    """fail: the numbers of the owners (from 1) that cannot start."""
+    made: list = []
+    fail: tuple = ()
+
+    def __init__(self, offers):
+        self.made.append(self)
+        self.offers, self.released = offers, False
+        if len(self.made) in self.fail:
+            raise wl.ClipOwnerError("no helper")
+
+    def owns(self):
+        return not self.released
+
+    def keep(self):
+        return True
+
+    def release(self):
+        self.released = True
+
+
+def with_fake_owner(monkeypatch, fail):
+    monkeypatch.setattr(FakeOwner, "made", [])
+    monkeypatch.setattr(FakeOwner, "fail", fail)
+    monkeypatch.setattr(wl, "WlClipOwner", FakeOwner)
+    b = cosmic(monkeypatch)
+    monkeypatch.setattr(b, "keys", lambda combos: None)
+    monkeypatch.setattr(b, "_clip_get", lambda sel: ("text/plain", b"old"))
+    return b
+
+
+def test_a_failed_restore_is_said_in_the_note(monkeypatch):
+    b = with_fake_owner(monkeypatch, (2,))
+    b.type_text("hi")
+    assert "could not be restored" in b.take_clip_note()
+
+
+def test_the_clipboard_comes_back_when_the_second_chunk_cannot_be_copied(monkeypatch):
+    b = with_fake_owner(monkeypatch, (2,))  # and there is no wl-copy
+    with pytest.raises(BackendError, match="no helper"):
+        b.type_text("one\ntwo")
+    assert FakeOwner.made[-1].offers["text/plain"] == b"old" and b.take_clip_note() == ""

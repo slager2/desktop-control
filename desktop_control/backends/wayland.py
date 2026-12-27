@@ -63,6 +63,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import unquote, urlparse
 
 from PIL import Image
@@ -85,10 +86,12 @@ from ..wl_clip_owner import (
     data_control_clear,
     data_control_list_types,
     data_control_read,
+    data_control_save,
     data_control_supported,
 )
 from ..wl_idle import IdleUnsupported, WaylandIdle
 from ..wl_pointer import MANAGER, PointerError, Unsupported, VirtualPointer
+from ..wl_wire import Refused
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
@@ -137,6 +140,19 @@ WTYPE_MODS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "logo"}
 # GTK3 ignores a lone Return/BackSpace/ctrl+a from wtype (the virtual keyboard goes away before the
 # key is processed); one more no-op key at the end makes it stick. Verified on headless sway 1.9.
 WTYPE_FLUSH = ["-k", "VoidSymbol"]
+
+
+# what to restore when only one type can be; text before text/html: HTML alone loses the plain text many apps paste
+CLIP_TYPES = ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html")
+CLIP_LOST = "the clipboard's earlier content could not be restored"
+
+
+class SavedClip(NamedTuple):
+    """The user's clipboard as saved through data-control: the main type first, as in the plain pair."""
+    mime: str
+    data: bytes
+    offers: dict[str, bytes]
+    lost: list[str]  # types that could not be read
 
 
 def _split(combo: str) -> tuple[list[str], str]:
@@ -1480,8 +1496,9 @@ class WaylandBackend(Backend):
                         try:
                             owner = WlClipOwner({"text/plain;charset=utf-8": chunk, "UTF8_STRING": chunk,
                                                  "text/plain": chunk, SECRET_HINT: "secret"})
-                        except ClipOwnerError:
-                            owner = None
+                        except ClipOwnerError as e:
+                            if not self._has("wl-copy"):
+                                raise BackendError(f"could not copy the text: {e}")
                     if owner is not None:
                         if last_owner is not None:
                             last_owner.release()
@@ -1492,12 +1509,12 @@ class WaylandBackend(Backend):
                         self.keys([combo])
                         self.wait_after_paste(0.6)
                     else:
-                        if last_owner is not None:
-                            last_owner.release()
-                            last_owner = None
                         encoded = chunk.encode()
                         self._clip_set(encoded, sel + self._sensitive())
                         data = encoded
+                        if last_owner is not None:  # only now: had the copy failed, the restore needs it
+                            last_owner.release()
+                            last_owner = None
                         time.sleep(0.05)
                         self.keys([combo])
                         self.wait_after_paste(0.6)
@@ -1583,7 +1600,13 @@ class WaylandBackend(Backend):
     def clip_write(self, text: str) -> None:
         data = text.encode("utf-8", "replace")
         if data:
-            self._clip_set(data, [])
+            if self._has("wl-copy") or not self._has_data_control():
+                self._clip_set(data, [])
+            else:
+                try:
+                    self._clip_keep(dict.fromkeys(("text/plain;charset=utf-8", "text/plain", "UTF8_STRING"), data))
+                except ClipOwnerError as e:
+                    raise BackendError(f"copying failed: {e}")
             ok = self._clip_bytes("text/plain;charset=utf-8") == data
         else:
             if self._has_data_control():
@@ -1609,38 +1632,55 @@ class WaylandBackend(Backend):
         secret = saved is not None and saved[0] == SECRET_HINT
         if secret:
             saved, self.clip_note = None, SECRET_GONE
+        native = not sel and self._has_data_control()
         try:
             kind = ["--type", mime] if mime else []
-            if ours():
-                still_ours = True
-            else:
-                still_ours = False
-        except Exception:
-            still_ours = False
-        if not ours:
-            try:
-                still_ours = self._run("wl-paste", "--no-newline", *kind, *sel, timeout=2, check=False) == data
-            except BackendError:
-                still_ours = False
-        if not still_ours:
-            return
-        try:
+            if not (ours() if ours else
+                    self._run("wl-paste", "--no-newline", *kind, *sel, timeout=2, check=False) == data):
+                # nobody copied when the clipboard is empty: our text went away with its helper
+                if not (native and saved and not data_control_list_types()):
+                    return
             if saved:
-                self._clip_set(saved[1], sel, saved[0])
-            else:
-                if not sel and self._has_data_control():
-                    try:
-                        data_control_clear()
-                        if secret:
-                            self.clip_note = SECRET_CLEARED
-                        return
-                    except Exception:
-                        pass
-                self._run("wl-copy", "--clear", *sel, timeout=3)
-                if secret:
-                    self.clip_note = SECRET_CLEARED
-        except BackendError:
-            pass
+                self._clip_put_back(saved, sel, native)
+                return
+            if native:
+                try:
+                    data_control_clear()
+                    if secret:
+                        self.clip_note = SECRET_CLEARED
+                    return
+                except (Refused, OSError):
+                    pass
+            self._run("wl-copy", "--clear", *sel, timeout=3)
+            if secret:
+                self.clip_note = SECRET_CLEARED
+        except (BackendError, Refused, OSError) as e:
+            if native and saved:
+                self.clip_note = f"{CLIP_LOST} ({e})"
+
+    def _clip_put_back(self, saved: tuple[str, bytes] | SavedClip, sel: list[str], native: bool) -> None:
+        whole = saved if isinstance(saved, SavedClip) else None
+        lost = whole.lost if whole else []
+        if native and (whole or not self._has("wl-copy")):
+            try:
+                self._clip_keep(whole.offers if whole else {saved[0]: saved[1]})
+            except ClipOwnerError as e:
+                if not self._has("wl-copy"):
+                    raise BackendError(str(e))
+                self._clip_set(saved[1], sel, saved[0])  # one type only
+                lost = lost + [t for t in (whole.offers if whole else ()) if t != saved[0]]
+        else:
+            self._clip_set(saved[1], sel, saved[0])
+        if lost:
+            self.clip_note = "the clipboard was restored without " + sanitize(", ".join(lost[:5]))
+
+    @staticmethod
+    def _clip_keep(offers: dict[str, bytes]) -> None:
+        """Own the clipboard natively until someone else copies, past our exit too (as wl-copy does)."""
+        owner = WlClipOwner(offers)
+        if not owner.keep():
+            owner.release()
+            raise ClipOwnerError("the clipboard helper did not keep the clipboard")
 
     def _sensitive(self) -> list[str]:
         """["--sensitive"] when wl-copy has it (wl-clipboard >= 2.3.0): it adds the password-manager
@@ -1656,26 +1696,32 @@ class WaylandBackend(Backend):
 
     def _clip_get(self, sel: list[str]) -> tuple[str, bytes] | None:
         """(type, data) to restore later, (SECRET_HINT, b"") without reading anything when a
-        password manager marked the content as secret, None when there is nothing to restore."""
+        password manager marked the content as secret, None when there is nothing to restore. Through
+        data-control every type is saved (SavedClip), and a clipboard that cannot be saved raises."""
         if not sel and self._has_data_control():
             try:
-                types = data_control_list_types()
-                if SECRET_HINT in types:
-                    return SECRET_HINT, b""
-                for t in ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html"):
-                    if t in types:
-                        return t, data_control_read(t)
+                offers, lost = data_control_save(CLIP_TYPES, SECRET_HINT, clipboard.NOT_CONTENT)
+            except (Refused, OSError) as e:
+                saved = self._clip_get_wl_paste(sel) if self._has("wl-paste") else None
+                if saved is None:
+                    raise BackendError(f"nothing pasted: the clipboard could not be saved ({e}) and would be lost")
+                return saved
+            if SECRET_HINT in offers:
+                return SECRET_HINT, b""
+            if not offers:
                 return None
-            except Exception:
-                pass
+            main = next(iter(offers))
+            return SavedClip(main, offers[main], offers, lost)
+        return self._clip_get_wl_paste(sel)
+
+    def _clip_get_wl_paste(self, sel: list[str]) -> tuple[str, bytes] | None:
         try:
             types = self._run("wl-paste", "--list-types", *sel, timeout=2, check=False).decode().split()
         except BackendError:
             return None
         if SECRET_HINT in types:
             return SECRET_HINT, b""
-        # text before text/html: restoring HTML alone loses the plain text many apps paste
-        for t in ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html"):
+        for t in CLIP_TYPES:
             if t in types:
                 try:
                     return t, self._run("wl-paste", "--no-newline", "--type", t, *sel, timeout=3)
