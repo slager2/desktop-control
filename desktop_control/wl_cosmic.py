@@ -253,6 +253,7 @@ class CosmicTracker:
         self._stop_ev = threading.Event()
         self._wake_r, self._wake_w = os.pipe()
         self._c: _Client | None = None  # set while the connection is live
+        self._handled = 0  # the last sync callback whose events are all in the snapshot
         self._thread: threading.Thread | None = None
         self._running = False           # the thread is connected or connecting
         self._closed = False
@@ -457,6 +458,7 @@ class CosmicTracker:
                     c.send(cid, 0)  # zcosmic_toplevel_handle_v1.destroy
                 c.send(hid, 0)  # ext_foreign_toplevel_handle_v1.destroy
             self._rebuild_snapshot_locked()
+            self._handled = c.synced
             self._changed.notify_all()
 
     def _session(self) -> None:
@@ -465,7 +467,7 @@ class CosmicTracker:
         try:
             self._connect(c)
             with self._lock:
-                self._c = c
+                self._c, self._handled = c, 0
                 self._changed.notify_all()
             while not self._stop_ev.is_set():
                 r, _, _ = select.select([c.sock, self._wake_r], [], [])
@@ -494,9 +496,25 @@ class CosmicTracker:
                 self._changed.notify_all()
 
     def windows(self) -> list[dict]:
+        """The list as of now: whatever the compositor sent before its answer to our sync is in it. Without
+        that a key could go to a closed app that has just got the focus."""
+        deadline = time.monotonic() + self._conn_timeout
         with self._lock:
-            self._live_locked()
-            return [dict(w) for w in self._snapshot]
+            while True:
+                c = self._live_locked()
+                cb = c.new_id()
+                c.callbacks.add(cb)
+                try:
+                    c.send(1, 0, struct.pack("=I", cb))  # wl_display.sync
+                except OSError:
+                    pass  # the connection broke: its thread is about to notice
+                while self._c is c and self._handled < cb:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise CosmicError("the COSMIC window list cannot be read: the compositor does not answer")
+                    self._changed.wait(left)
+                if self._c is c and self._live_locked() is c:
+                    return [dict(w) for w in self._snapshot]
 
     def action(self, wid: str, action: str) -> None:
         op = _MGR_OP.get(action)

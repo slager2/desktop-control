@@ -502,3 +502,26 @@ def test_idle_without_a_runtime_dir_says_why(monkeypatch):
     monkeypatch.setenv("WAYLAND_DISPLAY", "wl-fake")
     with pytest.raises(wl_idle.Refused, match="XDG_RUNTIME_DIR"):
         wl_idle.WaylandIdle()
+
+
+def test_a_list_is_never_older_than_what_the_compositor_has_sent(comp, be, monkeypatch):
+    """The tracker's thread may be late: windows() asks the compositor and waits until all before the answer is in."""
+    assert [w["app"] for w in be.windows() if w["active"]] == ["org.editor"]
+    handle = wl_cosmic.CosmicTracker._handle_events
+
+    def late(self, c):
+        time.sleep(0.05)
+        handle(self, c)
+    monkeypatch.setattr(wl_cosmic.CosmicTracker, "_handle_events", late)
+    k = comp.tracked()
+    for h, on in ((A, 0), (B, 1)):
+        k.ev(k.handles[h], 8, struct.pack("=II", 4, 2) if on else struct.pack("=I", 0))
+        k.ev(h, 1)
+    assert [w["app"] for w in be.windows() if w["active"]] == ["org.secret"]
+
+
+def test_a_connection_lost_while_asking_is_replaced(comp, be):
+    be.windows()
+    for _ in range(20):
+        comp.drop()
+        assert len(be.windows()) == 2
