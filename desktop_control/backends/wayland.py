@@ -91,6 +91,7 @@ from ..wl_idle import IdleUnsupported, WaylandIdle
 from ..wl_pointer import MANAGER, PointerError, Unsupported, VirtualPointer
 from .base import ANYWHERE, SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
+_idle_clock = time.monotonic  # of the pauses between attempts to connect; tests replace it
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
 WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
 RESTART_NOTE = (". The browser was already running: the new window opened in the old process, and the web page"
@@ -573,7 +574,10 @@ class WaylandBackend(Backend):
         self._cosmic_win_ok: bool | None = None
         self._cosmic_tracker: wl_cosmic.CosmicTracker | None = None
         self._idle: WaylandIdle | None = None
-        self._idle_ok: bool | None = None
+        self._idle_ok: bool | None = None  # False: the compositor has no usable idle clock
+        self._idle_why = ""   # why there is no idle clock now
+        self._idle_wait = 0.0  # pause before the next attempt to connect, s
+        self._idle_next = 0.0  # when that attempt is due
         self._uinput: UInputDevice | None = None
         self._data_ctrl_ok: bool | None = None
         self._grim_ver: tuple[int, ...] | None = None
@@ -741,16 +745,19 @@ class WaylandBackend(Backend):
         if self.compositor != "cosmic":
             return None
         if self._idle is not None and self._idle.closed:
-            # Allow one reconnect attempt after a transient compositor drop
-            self._idle = None
-            self._idle_ok = None if self._idle_ok is True else False
-        if self._idle_ok is None:
+            self._idle, self._idle_why = None, "the connection was dropped"
+        now = _idle_clock()
+        if self._idle is None and self._idle_ok is not False and now >= self._idle_next:
+            # A dropped connection is replaced at once; what fails is tried again after 1, 2, 4... 30 s
+            self._idle_wait = min(30.0, max(1.0, self._idle_wait * 2))
+            self._idle_next = now + self._idle_wait
             try:
                 self._idle = WaylandIdle()
-                self._idle_ok = True
-            except (IdleUnsupported, OSError, Exception):
-                self._idle = None
-                self._idle_ok = False
+                self._idle_ok, self._idle_wait, self._idle_next = True, 0.0, 0.0
+            except IdleUnsupported as e:
+                self._idle_ok, self._idle_why = False, str(e)
+            except Exception as e:
+                self._idle_why = str(e)
         return self._idle
 
     def _probe_monitors(self) -> list[dict]:
@@ -2400,17 +2407,15 @@ class WaylandBackend(Backend):
             rows.append(("AT-SPI", False, str(e)))
         idle_obj = self._ensure_idle() if self.compositor == "cosmic" else None
         if idle_obj is not None:
-            if idle_obj.version >= 2:
-                rows.append(("human detector", True, "ext-idle-notifier-v1 v2 (mouse and keyboard, ignores video inhibitors)"))
-            else:
-                rows.append(("human detector", True, "ext-idle-notifier-v1 v1 (mouse and keyboard; video inhibitors may suppress it)"))
+            rows.append(("human detector", True, "ext-idle-notifier-v1 v2 (mouse and keyboard, ignores video inhibitors)"))
         elif self.cursor_is_real:
             rows.append(("human detector", True, "mouse only: pauses if the pointer left the spot where the agent "
-                         "left it; the human's keyboard is not noticed (Wayland has no common idle counter)"))
+                         "left it; the human's keyboard is not noticed (" + (self._idle_why or "Wayland has no common "
+                         "idle counter") + ")"))
         else:
             rows.append(("human detector", False, f"does not work on {self.compositor}: no idle counter and no "
                          "cursor position (works only on Hyprland and on KDE with kdotool, and only for the mouse; "
-                         "the keyboard is not noticed anywhere)"))
+                         "the keyboard is not noticed anywhere)" + (f"; {self._idle_why}" if self._idle_why else "")))
         rows.append(("app launch", self._has("gtk-launch") and self._has("xdg-open"),
                      "gtk-launch + xdg-open" if self._has("gtk-launch") else "no gtk-launch (package libgtk-3-bin / gtk3)"))
         return rows

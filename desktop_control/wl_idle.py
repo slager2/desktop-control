@@ -1,4 +1,5 @@
-"""Wayland user idle tracking via ext-idle-notify-v1 (v2 preferred, ignores idle inhibitors).
+"""Wayland user idle tracking via ext-idle-notify-v1 version 2, which ignores idle inhibitors.
+Version 1 is refused: a playing video inhibits idling, and that looks like a human at work.
 
 Runs a tiny daemon thread listening on a dedicated Wayland socket for `idled` / `resumed` events
 from ext_idle_notifier_v1 so WaylandBackend.idle_ms() can detect human keyboard AND mouse activity."""
@@ -16,7 +17,7 @@ IDLE_NOTIFIER = "ext_idle_notifier_v1"
 
 
 class IdleUnsupported(Exception):
-    """The compositor does not advertise ext_idle_notifier_v1."""
+    """The compositor does not advertise a usable ext_idle_notifier_v1."""
 
 
 class IdleTrackerState:
@@ -26,7 +27,7 @@ class IdleTrackerState:
         self.timeout_ms = timeout_ms
         self._clock = clock
         now = clock()
-        self.started = now
+        self.started = now  # when the compositor got the request
         self.seen_event = False
         self.is_idle = False
         self.idle_since = now
@@ -44,7 +45,9 @@ class IdleTrackerState:
     def idle_ms(self) -> int | None:
         now = self._clock()
         if not self.seen_event:
-            return None  # unknown before the first idled/resumed event (avoids false "human active" on startup)
+            # `idled` comes timeout_ms after the last input, or after the request: well past that, somebody is
+            # at work. Before it nothing is known (0 would be a false "human active" at the start).
+            return 0 if (now - self.started) * 1000 >= 3 * self.timeout_ms else None
         if self.is_idle:
             return max(self.timeout_ms, round((now - self.idle_since) * 1000))
         return 0
@@ -57,19 +60,22 @@ class WaylandIdle(Connection):
         self.closed = False
         self.version = 0
         self._lock = threading.Lock()
+        self._fd_lock = threading.Lock()
+        self._fds_open = True
         self._wake_r, self._wake_w = os.pipe()
         try:
             super().__init__(conn_timeout)
             if IDLE_NOTIFIER not in self.globals or "wl_seat" not in self.globals:
                 raise IdleUnsupported(f"missing {IDLE_NOTIFIER} or wl_seat")
-            self.sock.settimeout(None)
+            if max(v for i, _, v in self.global_list if i == IDLE_NOTIFIER) < 2:
+                raise IdleUnsupported(f"{IDLE_NOTIFIER} is only v1, which takes a playing video for a human")
             mgr, self.version = self.bind_version(IDLE_NOTIFIER, 2)
             seat, _ = self.bind_version("wl_seat", 5)
             self.notif_id = self.new_id()
-            # op 2 = get_input_idle_notification (v2, ignores idle inhibitors); op 1 = get_idle_notification (v1)
-            op = 2 if self.version >= 2 else 1
-            self.send(mgr, op, struct.pack("=III", self.notif_id, timeout_ms, seat))
+            # op 2 = get_input_idle_notification, which ignores idle inhibitors
+            self.send(mgr, 2, struct.pack("=III", self.notif_id, timeout_ms, seat))
             self.roundtrip()
+            self.state.started = time.monotonic()
         except BaseException:
             self._close_fds()
             raise
@@ -96,7 +102,7 @@ class WaylandIdle(Connection):
         except (Refused, OSError, ValueError):
             pass
         finally:
-            self.closed = True
+            self._close_fds()
 
     def idle_ms(self) -> int | None:
         if self.closed:
@@ -105,22 +111,20 @@ class WaylandIdle(Connection):
             return self.state.idle_ms()
 
     def _close_fds(self) -> None:
+        """Once, by whoever is last to use them: the thread, or __init__ when there is no thread."""
         self.closed = True
-        for fd in (self._wake_w, self._wake_r):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        self.close()
+        with self._fd_lock:
+            if not self._fds_open:
+                return
+            self._fds_open = False
+            os.close(self._wake_w)
+            os.close(self._wake_r)
+        if hasattr(self, "sock"):  # not when there was nowhere to connect to
+            self.close()
 
     def stop(self) -> None:
-        if self.closed:
-            return
         self.closed = True
-        try:
-            os.write(self._wake_w, b"x")
-        except OSError:
-            pass
+        with self._fd_lock:
+            if self._fds_open:
+                os.write(self._wake_w, b"x")
         self._thread.join(timeout=0.5)
-        if not self._thread.is_alive():
-            self._close_fds()

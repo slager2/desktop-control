@@ -14,7 +14,7 @@ import time
 import pytest
 from PIL import Image
 
-from desktop_control import wl_cosmic
+from desktop_control import wl_cosmic, wl_idle
 from desktop_control.app_rules import AppRules
 from desktop_control.backends import wayland as wl
 from desktop_control.backends.base import BackendError
@@ -419,3 +419,79 @@ def test_denied_buttons_of_an_unplaced_window_are_left_to_ocr(be, monkeypatch):
     win = {"id": "B", "x": 0, "y": 0, "w": 1920, "h": 1080}
     assert be.deny_scan(win, ["Pay"], (5, 5))["silent"] is False
     assert be.deny_scan({**win, "unplaced": True}, ["Pay"], (5, 5))["silent"] is True
+
+
+# ---------------- idle clock ----------------
+
+def fds():
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_idle_v1_is_no_clock_and_doctor_says_so(comp, be, monkeypatch):
+    comp.globals[-1] = ("ext_idle_notifier_v1", 7, 1)
+    with pytest.raises(wl_idle.IdleUnsupported, match="v1"):
+        wl_idle.WaylandIdle()
+    assert be.idle_ms() is None
+    n = len(comp.clients)
+    assert be.idle_ms() is None and len(comp.clients) == n  # the answer will not change: not asked again
+    monkeypatch.setattr(wl.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no processes in tests")))
+    monkeypatch.setattr(wl.shutil, "which", lambda tool: None)
+    row = next(r for r in be.doctor() if r[0] == "human detector")
+    assert "video" in row[2] and "v1" in row[2]
+
+
+def test_silence_after_connecting_means_the_human_is_active(comp, be):
+    assert be.idle_ms() is None  # too early to tell
+    until(lambda: be.idle_ms() is not None)
+    assert be.idle_ms() == 0
+    c = next(c for c in comp.clients if c.notif)
+    c.ev(c.notif, 0)
+    until(lambda: be.idle_ms() >= 200)
+    c.ev(c.notif, 1)
+    until(lambda: be.idle_ms() == 0)
+
+
+def test_failed_idle_connection_is_tried_again_after_a_pause(comp, be, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(wl, "_idle_clock", lambda: now[0])
+    tries = []
+
+    class Real(wl_idle.WaylandIdle):
+        def __init__(self, *a, **k):
+            tries.append(now[0])
+            super().__init__(*a, **k)
+    monkeypatch.setattr(wl, "WaylandIdle", Real)
+    be.idle_ms()
+    first = be._idle
+    comp.die()
+    until(lambda: first.closed)
+    for _ in range(100):
+        assert be.idle_ms() is None
+        now[0] += 0.5
+    assert 4 <= len(tries) <= 9  # 1, 2, 4... s apart, not at every action
+    comp.up()
+    now[0] += 60
+    be.idle_ms()
+    assert be._idle is not None and not be._idle.closed
+
+
+def test_dropped_idle_connections_leak_no_descriptors(comp, be):
+    be.idle_ms()
+    until(lambda: be._idle.notif_id)
+    n = fds()
+    for _ in range(8):
+        old = be._idle
+        comp.drop()
+        until(lambda old=old: old.closed)
+        be.idle_ms()
+        assert be._idle is not old
+    until(lambda: fds() <= n + 1)
+    be._idle.stop()
+    be._idle.stop()
+
+
+def test_idle_without_a_runtime_dir_says_why(monkeypatch):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wl-fake")
+    with pytest.raises(wl_idle.Refused, match="XDG_RUNTIME_DIR"):
+        wl_idle.WaylandIdle()
