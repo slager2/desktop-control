@@ -210,9 +210,14 @@ def test_the_cursor_lands_before_the_click(cur, tmp_path, fake):
     ready(c)
     server.click(10, 10)
     server.click(200, 100)
-    cmds = [m.get("cmd") for m in sent(tmp_path)]
+    end = time.monotonic() + 3
+    while True:  # the last command may still be on its way to the helper's log
+        cmds = [m.get("cmd") for m in sent(tmp_path)]
+        rest = [x for x in cmds[cmds.index("landed"):] if x in ("hide", "show", "click")]
+        if len(rest) >= 5 or time.monotonic() > end:
+            break
+        time.sleep(0.02)
     assert cmds.count("fly") == 1 and cmds.index("fly") < cmds.index("landed")
-    rest = [x for x in cmds[cmds.index("landed"):] if x in ("hide", "show", "click")]
     assert rest == ["hide", "show", "click", "hide", "show"]
 
 

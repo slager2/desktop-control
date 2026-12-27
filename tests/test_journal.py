@@ -5,6 +5,7 @@ import contextlib
 import inspect
 import json
 import os
+import re
 import stat
 import sys
 import typing
@@ -201,7 +202,7 @@ def test_a_secret_never_reaches_the_journal(log, fake, monkeypatch):
     everything(SECRET, fake)
     seen = {r["tool"] for r in log.rows()}
     assert seen == set(tools)
-    raw = log.path.read_text()
+    raw = re.sub(r"\b\d{13}-", "", log.path.read_text())  # the time in names of pictures may well contain 7731
     for form in (SECRET, "hunter2", "7731", "Пароль", json.dumps(SECRET)[1:-1]):
         assert form not in raw, next(x for x in raw.splitlines() if form in x)
 

@@ -216,7 +216,13 @@ def test_testwin_hidden_fields_never_in_output(win, gtk):
     nameless = [i for i in items if i["name"] == "" and i["role"] == "password text"]
     assert nameless and all(w.helper(m, req=req(nameless[0], text="x")) == {"error": "password"}
                             for m in ("set", "act", "focus", "text"))
-    assert any("многострочный" in i.get("value", "") for i in items)  # multi-line text still readable
+    for _ in range(20):  # multi-line text still readable; a slow CI machine may give it a moment later
+        if any("многострочный" in i.get("value", "") for i in items):
+            break
+        time.sleep(0.25)
+        items = w.tree()
+    else:
+        raise AssertionError(items)
 
 
 # ---------------- through X11Backend (argv item + stdin text) ----------------
