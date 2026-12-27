@@ -293,12 +293,13 @@ def _capture_output(c: _Client, cap_mgr: int, src_mgr: int, shm_id: int, out_inf
 _buf_sizes: dict[int, tuple[int, int]] = {}  # wl_output global_name -> last captured (bw, bh)
 
 
-def supported(timeout: float = 1.5) -> bool:
-    """True when the compositor exposes ext-image-copy-capture-v1 + wl_shm + wl_output."""
+def supported(timeout: float = 1.5) -> bool | None:
+    """True when the compositor exposes ext-image-copy-capture-v1 + wl_shm + wl_output, False when it
+    answered without them, None when it could not be asked (no connection, no answer in time)."""
     try:
         c = _Client(timeout)
     except (Refused, OSError):
-        return False
+        return None
     try:
         return all(n in c.globals for n in (CAP_MANAGER, SRC_MANAGER, "wl_shm", "wl_output"))
     finally:

@@ -15,6 +15,7 @@ import traceback
 import pytest
 
 from desktop_control import wl_capture as cap
+from desktop_control.backends import wayland as wl
 
 linux_only = pytest.mark.skipif(sys.platform != "linux", reason="the fake compositor needs memfd and SCM_RIGHTS")
 
@@ -275,3 +276,71 @@ def test_region_outside_every_output_is_an_error_not_black(comp):
         cap.capture_region(40, 0, 40, 20)
     # a partly missing area keeps its size, and what no monitor shows is black
     assert sorted(cap.capture_region(30, 0, 20, 20).getcolors()) == [(200, (0, 0, 0)), (200, (200, 0, 0))]
+
+
+# ---------------- is the protocol there? ----------------
+
+@pytest.fixture
+def cosmic(monkeypatch):
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "COSMIC")
+    monkeypatch.setattr(wl.WaylandBackend, "_has", staticmethod(lambda tool: False))
+    return wl.WaylandBackend()
+
+
+@linux_only
+def test_supported_tells_missing_from_unreachable(wayland_socket):
+    assert cap.supported() is None  # nothing listens
+    silent = socket.socket(socket.AF_UNIX)
+    silent.bind(wayland_socket)
+    silent.listen(1)
+    assert cap.supported(timeout=0.1) is None  # connected, no answer
+    silent.close()
+    os.unlink(wayland_socket)
+    comp = FakeCompositor(wayland_socket)
+    comp.outs = [output(0, 0, 8, 8)]
+    assert cap.supported() is True
+    comp.missing = {cap.CAP_MANAGER}
+    assert cap.supported() is False
+    comp.close()
+
+
+@linux_only
+def test_backend_finds_capture_and_the_real_cursor_after_a_failed_start(wayland_socket, cosmic):
+    assert not cosmic._has_ext_capture() and not cosmic.cursor_is_real
+    assert cosmic._shot_methods() == ["portal"]
+    cosmic._shot_method = "portal"  # what a screenshot taken meanwhile leaves behind
+    comp = FakeCompositor(wayland_socket)
+    comp.outs = [output(0, 0, 40, 20)]
+    comp.cursor = (comp.outs[0], (30, 10))
+    assert cosmic.cursor_is_real and cosmic.cursor() == (30, 10)
+    assert cosmic._shot_method is None and cosmic._shot_methods()[0] == "ext-copy-capture"
+    comp.close()
+    assert comp.errors == []
+
+
+def _probe(monkeypatch, answers, took):
+    """wl_capture.supported() that answers in turn and takes `took` s on a clock of our own."""
+    now, calls = [100.0], []
+
+    def supported(*a, **k):
+        calls.append(now[0])
+        now[0] += took
+        return answers[min(len(calls), len(answers)) - 1]
+    monkeypatch.setattr(wl.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wl.wl_capture, "supported", supported)
+    return now, calls
+
+
+def test_missing_protocol_is_remembered(monkeypatch, cosmic):
+    _, calls = _probe(monkeypatch, [False], 0.0)
+    assert [cosmic._has_ext_capture() for _ in range(3)] == [False] * 3 and len(calls) == 1
+    assert cosmic.cursor_is_real is False and cosmic._cursor_real is False
+
+
+def test_a_hanging_compositor_is_not_asked_on_every_call(monkeypatch, cosmic):
+    now, calls = _probe(monkeypatch, [None, True], 1.5)
+    assert [cosmic._has_ext_capture() for _ in range(5)] == [False] * 5 and len(calls) == 1
+    assert cosmic.cursor_is_real is False and cosmic._cursor_real is None  # unknown, not "never"
+    now[0] += 5
+    assert cosmic._has_ext_capture() is True and len(calls) == 2
+    assert cosmic._has_ext_capture() is True and len(calls) == 2

@@ -569,6 +569,7 @@ class WaylandBackend(Backend):
         self._dotool_err: collections.deque[str] = collections.deque(maxlen=50)
         self._dotool_lock = threading.Lock()
         self._capture_ok: bool | None = None
+        self._capture_retry = 0.0  # monotonic time before which an unanswered question is not repeated
         self._cosmic_win_ok: bool | None = None
         self._cosmic_tracker: wl_cosmic.CosmicTracker | None = None
         self._idle: WaylandIdle | None = None
@@ -649,9 +650,17 @@ class WaylandBackend(Backend):
         return res
 
     def _has_ext_capture(self) -> bool:
-        if self._capture_ok is None:
+        """A "no" is remembered only when the compositor answered without the protocol. One that could not
+        be asked is asked again, after a pause twice as long as the failure took (a refusal is instant)."""
+        start = time.monotonic()
+        if self._capture_ok is None and start >= self._capture_retry:
             self._capture_ok = wl_capture.supported()
-        return self._capture_ok
+            if self._capture_ok is None:
+                now = time.monotonic()
+                self._capture_retry = now + 2 * (now - start)
+            elif self._capture_ok and self._capture_retry and self.compositor == "cosmic":
+                self._shot_method = None  # a fallback chosen while the answer was unknown
+        return bool(self._capture_ok)
 
     def _has_cosmic_windows(self) -> bool:
         if self.compositor != "cosmic":
@@ -935,6 +944,8 @@ class WaylandBackend(Backend):
         if self._cursor_real is None:
             if self.compositor == "cosmic":
                 if not self._has_ext_capture():
+                    if self._capture_ok is None:
+                        return False  # the compositor did not answer; retry later
                     self._cursor_real = False
                 else:
                     try:
