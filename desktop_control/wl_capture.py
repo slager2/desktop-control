@@ -141,7 +141,8 @@ def _query_outputs(c: _Client) -> list[dict]:
     for gname, _ in out_globals:
         oid, _ = c.bind_version("wl_output", 4, name=gname)
         info = {"oid": oid, "global_name": gname, "left": 0, "top": 0, "width": 0, "height": 0,
-                "name": "", "transform": 0, "phys_w": 0, "phys_h": 0, "has_xdg_pos": False, "has_xdg_size": False}
+                "name": "", "transform": 0, "phys_w": 0, "phys_h": 0, "scale": 1,
+                "has_xdg_pos": False, "has_xdg_size": False}
         by_oid[oid] = info
         if xdg_mgr is not None:
             xid = c.new_id()
@@ -164,6 +165,8 @@ def _query_outputs(c: _Client) -> list[dict]:
                 flags, w, h = struct.unpack_from("=Iii", args, 0)
                 if flags & 1:  # WL_OUTPUT_MODE_CURRENT
                     info["phys_w"], info["phys_h"] = w, h
+            elif op == 3 and len(args) >= 4:  # wl_output.scale
+                info["scale"] = max(1, struct.unpack_from("=i", args, 0)[0])
             elif op == 4 and len(args) >= 4:  # wl_output.name
                 info["name"], _ = c.unpack_string(args, 0)
         elif obj in by_xid:
@@ -185,7 +188,7 @@ def _query_outputs(c: _Client) -> list[dict]:
             w, h = info["phys_w"], info["phys_h"]
             if info["transform"] & 1:
                 w, h = h, w
-            info["width"], info["height"] = w, h
+            info["width"], info["height"] = w // info["scale"], h // info["scale"]
         if info["width"] > 0 and info["height"] > 0:
             res.append(info)
     if not res:

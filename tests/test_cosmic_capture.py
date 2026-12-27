@@ -398,3 +398,23 @@ def test_cursor_in_the_last_pixel_at_scale_2(comp):
     comp.outs = [output(0, 0, 80, 40, logical=(40, 20))]
     comp.cursor = (comp.outs[0], (79, 39))
     assert cap.cursor_position() == (39, 19)
+
+
+# ---------------- no zxdg_output_manager_v1 ----------------
+
+@linux_only
+@pytest.mark.parametrize("transform,size", [(0, (40, 20)), (1, (40, 20)), (2, (40, 20))])
+def test_without_xdg_output_the_logical_size_uses_the_scale(comp, transform, size):
+    comp.missing = {cap.XDG_OUTPUT_MGR}
+    comp.outs = [output(0, 0, 10, 10), output(10, 5, 80, 40, transform, scale=2, color=(9, 8, 7))]
+    o = cap.outputs()[1]
+    assert (o["left"], o["top"], o["width"], o["height"]) == (10, 5, *size)
+    comp.cursor = (comp.outs[1], surface_to_buffer(transform, 20, 10, 80, 40))
+    assert cap.cursor_position() == (20, 10)
+    assert cap.capture_region(10, 5, *size).getcolors() == [(800, (9, 8, 7))]
+
+
+@linux_only
+def test_xdg_output_size_wins_over_the_scale(comp):
+    comp.outs = [output(0, 0, 60, 30, logical=(40, 20), scale=2)]  # 150%: wl_output can only say 2
+    assert (cap.outputs()[0]["width"], cap.outputs()[0]["height"]) == (40, 20)
