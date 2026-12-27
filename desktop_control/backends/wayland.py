@@ -715,8 +715,8 @@ class WaylandBackend(Backend):
         if self.compositor != "cosmic":
             return False
         if self._data_ctrl_ok is None:
-            self._data_ctrl_ok = data_control_supported()
-        return self._data_ctrl_ok
+            self._data_ctrl_ok = data_control_supported()  # None (no answer) is asked again
+        return bool(self._data_ctrl_ok)
 
     def _tool_version(self, tool: str, *args: str) -> tuple[int, int, int] | None:
         if not self._has(tool):

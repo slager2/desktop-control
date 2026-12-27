@@ -225,12 +225,13 @@ class _DataReader(Connection):
             os.close(r_fd)
 
 
-def data_control_supported(timeout: float = 1.5) -> bool:
-    """True when the compositor exposes ext_data_control_manager_v1 or zwlr_data_control_manager_v1."""
+def data_control_supported(timeout: float = 1.5) -> bool | None:
+    """True when the compositor exposes ext_data_control_manager_v1 or zwlr_data_control_manager_v1,
+    False when it answered without them, None when it could not be asked."""
     try:
         c = Connection(timeout)
     except (Refused, OSError):
-        return False
+        return None
     try:
         return any(m in c.globals for m in MANAGERS) and "wl_seat" in c.globals
     finally:

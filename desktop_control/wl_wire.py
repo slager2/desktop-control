@@ -15,6 +15,9 @@ class Refused(Exception):
     pass
 
 
+MAX_FDS = 253  # the kernel passes no more in one message, and drops those there is no room for
+
+
 class Connection:
     def __init__(self, timeout: float | None = None):
         """Connects to $WAYLAND_DISPLAY and reads the list of globals. timeout: how long to wait for
@@ -108,7 +111,7 @@ class Connection:
     # ---- receiving ----
     def pump(self) -> None:
         """Read what is there (blocks when nothing is) and handle every whole message."""
-        data, fds, _, _ = socket.recv_fds(self.sock, 65536, 16)
+        data, fds, _, _ = socket.recv_fds(self.sock, 65536, MAX_FDS)
         self.fds += fds
         if not data:
             raise Refused("the compositor closed the connection")

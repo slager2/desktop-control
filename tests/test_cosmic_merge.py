@@ -1,7 +1,12 @@
 """Where the COSMIC parts meet: the picture of a monitor that is gone, and whose windows need an app id."""
+import os
+import socket
+import sys
+
 import pytest
 from PIL import Image
 
+from desktop_control import wl_clip_owner, wl_wire
 from desktop_control.backends import wayland
 from desktop_control.backends.base import BackendError
 
@@ -46,3 +51,37 @@ def test_only_cosmic_windows_are_looked_up_by_app_id(monkeypatch, compositor, se
     monkeypatch.setattr(wayland, "atspi_call", lambda argv, stdin, env, timeout: seen.update(env) or {})
     b._atspi({"x": 0, "y": 0, "w": 9, "h": 9, "pid": 0, "title": "t", "app": "org.good.Files"}, "tree")
     assert ("ATSPI_APP_ID" in seen) is sent
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="passes file descriptors as Wayland does")
+def test_every_fd_of_a_full_message_arrives():
+    """libwayland sends up to 28 fds at once: a clipboard of 28 types read in one go loses none."""
+    ours, theirs = socket.socketpair()
+    c = wl_wire.Connection.__new__(wl_wire.Connection)
+    c.sock, c.buf, c.fds = ours, b"", []
+    r, w = os.pipe()
+    try:
+        socket.send_fds(theirs, [b"\0"], [w] * 28)
+        c.pump()
+        assert len(c.fds) == 28
+    finally:
+        for fd in (r, w, *c.fds):
+            os.close(fd)
+        ours.close()
+        theirs.close()
+
+
+def test_clipboard_protocol_is_asked_again_after_no_answer(monkeypatch):
+    b = wayland.WaylandBackend.__new__(wayland.WaylandBackend)
+    monkeypatch.setattr(b, "compositor", "cosmic", raising=False)
+    b._data_ctrl_ok = None
+    answers = iter([None, True])
+    monkeypatch.setattr(wayland, "data_control_supported", lambda *a, **k: next(answers))
+    assert [b._has_data_control() for _ in range(3)] == [False, True, True]
+
+
+def test_clipboard_protocol_unknown_without_a_compositor(monkeypatch):
+    def refuse(*a, **k):
+        raise wl_wire.Refused("nobody listens")
+    monkeypatch.setattr(wl_clip_owner, "Connection", refuse)
+    assert wl_clip_owner.data_control_supported() is None
