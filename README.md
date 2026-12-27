@@ -130,7 +130,19 @@ Not protected:
 
 ## Installation
 
-Linux / macOS:
+**As a Claude Code plugin** (Linux; macOS not tried):
+
+```text
+/plugin marketplace add slager2/desktop-control
+/plugin install desktop-control@desktop-control
+```
+
+Restart Claude Code and run `/desktop-control:setup`. It installs the Python packages into the plugin's own folder, says which
+system packages are missing, and asks whether Claude should work on your screen or on
+[a screen of its own](#a-screen-of-the-agents-own). Restart once more, then ask for something: "open the calculator and
+work out 17 × 23". In the plugin the tools are named `mcp__plugin_desktop-control_desktop__*`, which matters for permission rules.
+
+**With the installer**, Linux / macOS:
 
 ```bash
 git clone https://github.com/slager2/desktop-control ~/desktop-control
@@ -220,7 +232,8 @@ accept larger images, so there you can raise the caps for sharper screenshots, f
 
 ### A screen of the agent's own
 
-With `DESKTOP_SCREEN` the agent gets a separate screen, and your mouse, keyboard, windows and clipboard stay yours (Linux):
+With `DESKTOP_SCREEN` the agent gets a separate screen, and your mouse, keyboard, windows and clipboard stay yours (Linux).
+In the plugin `/desktop-control:setup` switches it on; otherwise:
 
 ```bash
 claude mcp add desktop-own -s user -e DESKTOP_SCREEN=window -- /path/to/desktop-control/.venv/bin/python -m desktop_control.server

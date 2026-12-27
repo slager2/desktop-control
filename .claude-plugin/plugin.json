@@ -1,0 +1,16 @@
+{
+  "name": "desktop-control",
+  "description": "Computer use for Claude Code on Linux: screenshots, mouse, keyboard, windows, buttons and fields by name, OCR. On your screen or on a screen of its own that you can watch.",
+  "author": { "name": "slager2" },
+  "homepage": "https://github.com/slager2/desktop-control",
+  "repository": "https://github.com/slager2/desktop-control",
+  "license": "MIT",
+  "keywords": ["computer-use", "linux", "desktop", "mcp", "x11", "wayland", "accessibility", "ocr"],
+  "skills": ["./skill"],
+  "mcpServers": {
+    "desktop": {
+      "command": "bash",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/plugin.sh", "serve", "${CLAUDE_PLUGIN_DATA}"]
+    }
+  }
+}

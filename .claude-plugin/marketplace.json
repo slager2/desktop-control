@@ -1,0 +1,12 @@
+{
+  "name": "desktop-control",
+  "description": "desktop-control: computer use for Claude Code on Linux",
+  "owner": { "name": "slager2" },
+  "plugins": [
+    {
+      "name": "desktop-control",
+      "source": "./",
+      "description": "Claude sees and drives a Linux desktop: yours, or a screen of its own that you can watch"
+    }
+  ]
+}
