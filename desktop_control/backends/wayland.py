@@ -109,6 +109,8 @@ INSTALL = {  # package names: apt / dnf / pacman
                "log in again. For speed: systemctl --user enable --now dotoold"),
 }
 POINTER_TOLERANCE = 2   # px: a move counts as done when the real pointer is this close
+OTHER_MONITOR = ("COSMIC moves a virtual mouse only on its active monitor: focus a window on the other monitor or "
+                 "move the mouse there by hand first")
 POINTER_WAIT = 0.2      # s: how long move() waits for the real pointer to arrive
 # Seconds a fresh dotool needs before the compositor sees its virtual devices (events sent earlier
 # are lost). Paid once per backend: the dotool process is kept alive afterwards.
@@ -233,6 +235,10 @@ def wtype_text_calls(text: str) -> list[list[str]]:
     if cur:
         calls.append(cur)
     return calls
+
+
+def _inside(m: dict, x: int, y: int) -> bool:
+    return m["left"] <= x < m["left"] + m["width"] and m["top"] <= y < m["top"] + m["height"]
 
 
 def dotool_pipe() -> str:
@@ -555,6 +561,9 @@ class WaylandBackend(Backend):
         self._mon_cache: tuple[float, list[dict]] | None = None
         self._last = (0, 0)
         self._moved = False  # has move() run yet? until then _last means nothing
+        self._mon_guessed = False  # nothing listed the monitors: monitors() took the size of a screenshot
+        self._buttons_down: set[str] = set()  # held through button()
+        self._dotool_at = ""  # the last mouseto line on COSMIC
         # True only where cursor() asks the compositor; elsewhere it echoes our own last move, so the
         # server's "pointer moved away" takeover check must not trust it. KDE: probed lazily.
         self._cursor_real: bool | None = True if self.compositor == "hyprland" else (
@@ -641,6 +650,7 @@ class WaylandBackend(Backend):
         if self._mon_cache and time.monotonic() - self._mon_cache[0] < 2:
             return self._mon_cache[1]
         mons = self._probe_monitors()
+        self._mon_guessed = not mons
         if not mons:  # last resort: one monitor the size of a full screenshot
             img = self._full_shot()
             mons = [{"left": 0, "top": 0, "width": img.width, "height": img.height}]
@@ -974,14 +984,16 @@ class WaylandBackend(Backend):
         x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
         return int(float(x)), int(float(y))
 
-    def _verify_pointer(self, x: int, y: int) -> None:
-        """Read the real pointer back after a move; raise (before any click) if it is not there."""
+    def _verify_pointer(self, x: int, y: int, mon: dict | None = None) -> None:
+        """Read the real pointer back after a move; raise (before any click) if it is not there.
+        mon: the monitor it must be on, too (next to an edge the tolerance reaches the other one)."""
         deadline = time.monotonic() + POINTER_WAIT
         got, err = None, ""
         while True:
             try:
                 got = self._real_cursor()
-                if abs(got[0] - x) <= POINTER_TOLERANCE and abs(got[1] - y) <= POINTER_TOLERANCE:
+                if (abs(got[0] - x) <= POINTER_TOLERANCE and abs(got[1] - y) <= POINTER_TOLERANCE
+                        and (mon is None or _inside(mon, *got))):
                     return
             except (BackendError, ValueError) as e:
                 got, err = None, str(e)
@@ -990,7 +1002,40 @@ class WaylandBackend(Backend):
             time.sleep(0.02)
         where = f"it is at ({got[0]}, {got[1]})" if got else f"position cannot be read ({err[:150]})"
         raise BackendError(f"the cursor did not reach ({x}, {y}): {where}; action cancelled, nothing was pressed. "
-                           "Run doctor (DESKTOP_DOCTOR_PROBE=1 checks the mouse)")
+                           + (OTHER_MONITOR if mon else "Run doctor (DESKTOP_DOCTOR_PROBE=1 checks the mouse)"))
+
+    def _cosmic_monitor(self, x: int, y: int) -> dict | None:
+        """COSMIC with several monitors: the one (x, y) is on, else None. cosmic-comp maps an absolute device
+        to the active output, not to the whole desktop, and tells nobody which output that is. So a move
+        aims at the monitor of the target and counts only when the real cursor is seen there; without a way
+        to see it nothing may be pressed at all."""
+        mons = self.monitors()
+        if len(mons) <= 2 and not self._mon_guessed:
+            return None
+        if not self.cursor_is_real:
+            raise BackendError("the real cursor position cannot be read, and with several monitors COSMIC may put "
+                               "the pointer on another one: action cancelled, nothing was pressed. Run doctor")
+        if len(mons) <= 2:
+            return None  # a guess: move() still checks where the cursor went
+        on = [m for m in mons[1:] if _inside(m, x, y)]
+        if not on:
+            raise BackendError(f"({x}, {y}) is on no monitor: action cancelled, nothing was pressed")
+        try:
+            at = self._real_cursor()
+        except (BackendError, ValueError):
+            at = None
+        here = [m for m in on if at and _inside(m, *at)]
+        if self._buttons_down and not here:
+            raise BackendError(f"({x}, {y}) is not on the monitor the cursor is on: the drag was cancelled. "
+                               + OTHER_MONITOR)
+        return (here or on)[0]
+
+    def _check_spot(self) -> None:
+        """Before a button goes down on COSMIC with several monitors: is the cursor still where move() left it?"""
+        if self.compositor == "cosmic" and (mon := self._cosmic_monitor(*self._last)) is not None:
+            if not self._moved:
+                raise BackendError("the pointer was not moved to a checked place yet: nothing was pressed")
+            self._verify_pointer(*self._last, mon)
 
     def cursor(self) -> tuple[int, int]:
         """Real pointer position on Hyprland/KDE+kdotool; elsewhere the last position we moved to."""
@@ -1143,6 +1188,19 @@ class WaylandBackend(Backend):
 
     # ---------------- input ----------------
     def move(self, x: int, y: int) -> None:
+        try:
+            self._move(x, y)
+        except BackendError:
+            if self.compositor == "cosmic":  # a drag that lost its way ends here, not at a wrong place
+                for name in sorted(self._buttons_down):
+                    try:
+                        self.button(name, False)
+                    except BackendError:
+                        pass
+            raise
+
+    def _move(self, x: int, y: int) -> None:
+        mon = self._cosmic_monitor(x, y) if self.compositor == "cosmic" else None
         if self.compositor == "hyprland":
             out = self._run("hyprctl", "dispatch", "movecursor", str(x), str(y), timeout=5).decode().strip()
             if out and out != "ok":
@@ -1157,10 +1215,16 @@ class WaylandBackend(Backend):
             self._run("swaymsg", "seat", "-", "cursor", "set", str(max(0, x - root["left"])),
                       str(max(0, y - root["top"])), timeout=5)
         elif self._mouse_via_dotool():
-            self._dotool(dotool_mouseto(x, y, self.monitors()[0]))
+            root = mon or self.monitors()[0]
+            line = dotool_mouseto(x, y, root)
+            if self.compositor == "cosmic":
+                if line in (self._dotool_at, "mouseto 0.000000 0.000000"):  # the kernel drops an unchanged position
+                    self._dotool(dotool_mouseto(x + (1 if x < root["left"] + root["width"] - 1 else -1), y, root))
+                self._dotool_at = line
+            self._dotool(line)
         elif self._use_uinput():
             try:
-                self._uinput_dev().move(x, y, self.monitors()[0])
+                self._uinput_dev().move(x, y, mon or self.monitors()[0])
             except UInputError as e:
                 raise BackendError(str(e))
         elif self.compositor == "kde":
@@ -1175,8 +1239,8 @@ class WaylandBackend(Backend):
                 self._ydo_checked("mousemove", "-x", str(x), "-y", str(y))
         self._last = (x, y)
         self._moved = True
-        if self.cursor_is_real:
-            self._verify_pointer(x, y)
+        if mon is not None or self.cursor_is_real:
+            self._verify_pointer(x, y, mon)
 
     def _hold(self, mods: list[str], down: bool) -> None:
         codes = [EVDEV[m] for m in mods if m in EVDEV]
@@ -1201,6 +1265,14 @@ class WaylandBackend(Backend):
         idx = {"left": 0, "right": 1, "middle": 2}.get(button)
         if idx is None:
             raise BackendError("button: left, right or middle")
+        if down:
+            self._check_spot()
+            self._buttons_down.add(button)
+        self._button(button, down, idx)
+        if not down:
+            self._buttons_down.discard(button)
+
+    def _button(self, button: str, down: bool, idx: int) -> None:
         if (ptr := self._vptr()) is not None:
             self._via_pointer(ptr.button, button, down)
         elif self.compositor == "sway":  # a held button is for a drag, and windows would see no motion
@@ -1211,6 +1283,7 @@ class WaylandBackend(Backend):
             try:
                 self._uinput_dev().button(button, down)
             except UInputError as e:
+                self._buttons_down.discard(button)  # the device let go of it, or is gone
                 raise BackendError(str(e))
         elif self.compositor == "kde":
             raise self._no_dotool()
@@ -1229,6 +1302,9 @@ class WaylandBackend(Backend):
         self.move(x, y)
         if not self.cursor_is_real:  # a verified move already saw the pointer arrive: no blind wait
             time.sleep(0.03)
+        def check() -> None:
+            self.check_stop()
+            self._check_spot()
         held = holder = None
         try:
             if mods and self._use_wtype_holder():
@@ -1241,19 +1317,19 @@ class WaylandBackend(Backend):
                 for i in range(n):
                     if i:
                         time.sleep(0.03)
-                    self.check_stop()
+                    check()
                     self._dotool(f"click {button}")
                 n = 0
             elif self._vptr() is None and self._use_uinput():
                 try:
-                    self._uinput_dev().click(button, n, check_stop=self.check_stop)
+                    self._uinput_dev().click(button, n, check_stop=check)
                 except UInputError as e:
                     raise BackendError(str(e))
                 n = 0
             for i in range(n):
                 if i:
                     time.sleep(0.08)
-                self.check_stop()
+                check()
                 if self._vptr() is not None:
                     try:
                         self.button(button, True)
@@ -2081,6 +2157,7 @@ class WaylandBackend(Backend):
         Only through tools that could have pressed something: no dotool is started just for this."""
         mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
         steps, down = [], self._down
+        self._buttons_down.clear()
         if self._pointer is not None:
             steps.append(self._pointer.release)
         if self._uinput is not None:

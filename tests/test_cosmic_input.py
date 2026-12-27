@@ -3,6 +3,7 @@ events, and where a (fake) cosmic-comp puts the cursor. No real device, display 
 from __future__ import annotations
 
 import errno
+import re
 import struct
 import types
 
@@ -261,3 +262,228 @@ def test_releasing_never_makes_a_new_device(kernel, dev):
     dev.keys_up([29])
     dev.button("left", False)
     assert kernel.created == 0
+
+
+def test_a_press_that_fails_is_released(kernel, dev, monkeypatch):
+    monkeypatch.setattr(uinput, "select", types.SimpleNamespace(select=lambda r, w, x, t: kernel.sleep(t)))
+    kernel.fail = lambda evs: BlockingIOError() if (KEY, LEFT, 1) in evs else None
+    with pytest.raises(uinput.UInputError):
+        dev.button("left", True)
+    assert not dev._held_buttons and kernel.wrote == [(KEY, LEFT, 0)]
+
+
+# ---------------- the backend on COSMIC ----------------
+
+class Desk:
+    """cosmic-comp: an absolute device moves the pointer on the active output, wherever we meant."""
+
+    def __init__(self, kernel, mons):
+        self.mons, self.active = mons, mons[0]
+        self.pos: tuple[int, int] | None = (400, 300)
+        self.presses: list[tuple] = []
+        kernel.on_frame = self.frame
+
+    def to(self, fx, fy):
+        a = self.active
+        self.pos = a["left"] + int(fx * a["width"]), a["top"] + int(fy * a["height"])
+
+    def frame(self, fd, state, events):
+        if any(t == ABS for t, _, _ in events):
+            self.to(state.get((ABS, X), 0) / 65536, state.get((ABS, Y), 0) / 65536)
+        self.presses += [self.pos for t, c, v in events if t == KEY and c >= 0x110 and v]
+
+
+@pytest.fixture
+def cosmic(monkeypatch, tmp_path, kernel):
+    """cosmic(mons, tools, config) -> (backend, desk). config: the text of xkb_config."""
+    def build(mons=ONE, tools=(), config=None, real=True):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        monkeypatch.delenv("DESKTOP_COSMIC_KEYS", raising=False)
+        b = make(monkeypatch, "cosmic")
+        desk = Desk(kernel, mons)
+        path = b._cosmic_xkb_path()
+        if config is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(config)
+        monkeypatch.setattr(uinput, "INIT_DELAY", 0)
+        monkeypatch.setattr(wl, "time", kernel.time)
+        monkeypatch.setattr(b, "_has", lambda tool: tool in tools)
+        monkeypatch.setattr(b, "_probe_monitors", lambda: [dict(m) for m in desk.mons])
+        monkeypatch.setattr(b, "_has_data_control", lambda: True)
+        monkeypatch.setattr(b, "_has_ext_capture", lambda: real)
+        monkeypatch.setattr(wl.wl_capture, "cursor_position", lambda *a, **k: desk.pos)
+        monkeypatch.setattr(wl.os, "access", lambda path, mode: True)
+        monkeypatch.setattr(b, "_run", lambda *cmd, **k: pytest.fail(f"ran {cmd}"))
+        b._uinput = uinput.UInputDevice(init_delay=0)
+        return b, desk
+    return build
+
+
+def xkb(layout, variant=""):
+    return f'(\n    rules: "",\n    model: "pc104",\n    layout: "{layout}",\n    variant: "{variant}",\n    options: None,\n)'
+
+
+def short(value):
+    """A parameter as a one-line test id."""
+    return "/".join(re.findall(r'(?:layout|variant): "([^"]*)"', value)) or value if isinstance(value, str) else None
+
+
+# ---------------- item 1: several monitors ----------------
+
+def test_single_monitor_click(kernel, cosmic):
+    b, desk = cosmic()
+    b.click(1000, 700)
+    assert desk.presses == [(1000, 700)]
+    desk.pos = (3, 3)  # the human moved the mouse away
+    b.click(1000, 700)
+    assert desk.presses == [(1000, 700)] * 2
+
+
+def test_single_monitor_needs_no_real_cursor(kernel, cosmic):
+    b, desk = cosmic(real=False)
+    b.click(1000, 700)
+    assert desk.presses == [(1000, 700)]
+
+
+@pytest.mark.parametrize("n,point", [(0, (1000, 700)), (1, (2500, 1000)), (1, (1920, 0)), (0, (1919, 1079))])
+def test_two_monitors_map_to_the_active_one(kernel, cosmic, n, point):
+    b, desk = cosmic(TWO)
+    desk.active = TWO[n]
+    desk.pos = (TWO[n]["left"] + 9, 9)
+    b.click(*point)
+    assert len(desk.presses) == 1
+    assert all(abs(p - q) <= 2 for p, q in zip(desk.presses[0], point))
+
+
+def test_the_other_monitor_is_refused_before_a_press(kernel, cosmic):
+    b, desk = cosmic(TWO)
+    for act in (lambda: b.click(2500, 500), lambda: b.click(1920, 500, modifiers=["ctrl"]),
+                lambda: b.scroll(2500, 500, "down", 2)):
+        with pytest.raises(BackendError, match="monitor"):
+            act()
+    assert not [e for e in kernel.wrote if e[0] in (KEY, REL)]
+
+
+def test_a_landing_next_door_does_not_count(kernel, cosmic, monkeypatch):
+    b, desk = cosmic(TWO)
+    monkeypatch.setattr(desk, "to", lambda fx, fy: setattr(desk, "pos", (1919, 500)))
+    with pytest.raises(BackendError):
+        b.click(1920, 500)  # one pixel off, but on the other monitor
+    assert not desk.presses
+
+
+@pytest.mark.parametrize("tools", [(), ("dotool",), ("ydotool",)])
+def test_two_monitors_without_a_real_cursor_are_refused(kernel, cosmic, monkeypatch, tools):
+    b, desk = cosmic(TWO, tools, real=False)
+    sent = []
+    monkeypatch.setattr(b, "_dotool", lambda *lines: sent.extend(lines))
+    monkeypatch.setattr(b, "_ydo_checked", lambda *a: sent.append(a))
+    monkeypatch.setattr(b, "_ydo_is_legacy", lambda: False)
+    for act in (lambda: b.click(100, 100), lambda: b.button("left", True)):
+        with pytest.raises(BackendError, match="nothing was pressed"):
+            act()
+    assert not kernel.wrote and not sent
+
+
+def test_unknown_monitors_without_a_real_cursor_are_refused(kernel, cosmic, monkeypatch):
+    b, desk = cosmic([*ONE], real=False)
+    monkeypatch.setattr(b, "_probe_monitors", lambda: [])
+    monkeypatch.setattr(b, "_full_shot", lambda *a, **k: types.SimpleNamespace(width=3200, height=1080))
+    with pytest.raises(BackendError, match="nothing was pressed"):
+        b.click(100, 100)
+    assert not kernel.wrote
+
+
+def test_two_monitors_a_point_on_none_is_refused(kernel, cosmic):
+    b, desk = cosmic(TWO)
+    with pytest.raises(BackendError, match="monitor"):
+        b.click(2000, 1070)  # below the shorter monitor
+    assert not kernel.wrote
+
+
+def test_the_mouse_moved_between_clicks(kernel, cosmic, monkeypatch):
+    b, desk = cosmic(TWO)
+    frame = desk.frame
+
+    def jolt(fd, state, events):
+        frame(fd, state, events)
+        if (KEY, LEFT, 0) in events:
+            desk.pos = (50, 50)
+
+    kernel.on_frame = jolt
+    with pytest.raises(BackendError):
+        b.click(1000, 700, clicks=2)
+    assert desk.presses == [(1000, 700)] and kernel.wrote[-1] == (KEY, LEFT, 0)
+
+
+def test_drag_on_one_of_two_monitors(kernel, cosmic):
+    b, desk = cosmic(TWO)
+    b.move(100, 100)
+    b.button("left", True)
+    b.move(300, 200)
+    assert desk.pos == (300, 200)
+    b.button("left", False)
+    assert [e for e in kernel.wrote if e[0] == KEY] == [(KEY, LEFT, 1), (KEY, LEFT, 0)]
+
+
+def test_drag_to_the_other_monitor_is_refused_and_released_where_it_is(kernel, cosmic):
+    b, desk = cosmic(TWO)
+    b.move(100, 100)
+    b.button("left", True)
+    kernel.wrote.clear()
+    with pytest.raises(BackendError, match="monitor"):
+        b.move(2500, 500)
+    assert kernel.wrote == [(KEY, LEFT, 0)] and desk.pos == (100, 100)
+    b.button("left", False)  # what the server does in its finally
+
+
+def test_drag_with_a_cursor_that_went_astray_is_released(kernel, cosmic):
+    b, desk = cosmic(TWO)
+    b.move(100, 100)
+    b.button("left", True)
+    desk.active = TWO[1]  # a keyboard shortcut switched the active output
+    n = len(kernel.wrote)
+    with pytest.raises(BackendError):
+        b.move(110, 100)
+    assert len([e for e in kernel.wrote[n:] if e[0] == ABS]) == 2, "one try only"
+    assert kernel.wrote[-1] == (KEY, LEFT, 0)
+
+
+def test_button_needs_a_verified_place(kernel, cosmic):
+    b, desk = cosmic(TWO)
+    with pytest.raises(BackendError, match="nothing was pressed"):
+        b.button("left", True)  # nobody moved yet
+    b.move(100, 100)
+    desk.pos = None
+    with pytest.raises(BackendError, match="nothing was pressed"):
+        b.button("left", True)
+    assert not desk.presses
+
+
+def dotool(monkeypatch, b, desk, kernel):
+    """dotool with its own absolute device: the kernel drops a repeated mouseto."""
+    sent, last = [], ["mouseto 0.000000 0.000000"]
+
+    def run(*lines):
+        for ln in lines:
+            sent.append((kernel.now, ln))
+            if ln.startswith("mouseto") and ln != last[0]:
+                last[0] = ln
+                desk.to(*map(float, ln.split()[1:]))
+    monkeypatch.setattr(b, "_dotool", run)
+    return sent
+
+
+def test_dotool_on_two_monitors(kernel, cosmic, monkeypatch):
+    b, desk = cosmic(TWO, ("dotool",))
+    sent = dotool(monkeypatch, b, desk, kernel)
+    desk.active, desk.pos = TWO[1], (1950, 20)
+    for _ in range(2):  # the second one after the human moved the mouse
+        b.click(2560, 512)
+        assert abs(desk.pos[0] - 2560) <= 1 and abs(desk.pos[1] - 512) <= 1
+        desk.pos = (1930, 5)
+    b.move(1920, 0)
+    sent.clear()
+    with pytest.raises(BackendError, match="monitor"):
+        b.click(100, 100)
+    assert all(ln.startswith("mouseto") for _, ln in sent)

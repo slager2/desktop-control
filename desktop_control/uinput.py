@@ -252,7 +252,11 @@ class UInputDevice:
                 return
             self._ensure_pointer()
             self._held_buttons.add(name)
-            self._send("_ptr_fd", (EV_KEY, code, 1))
+            try:
+                self._send("_ptr_fd", (EV_KEY, code, 1))
+            except BaseException:
+                self._button_up(name)
+                raise
 
     def click(self, name: str, count: int = 1, check_stop=None) -> None:
         code = BUTTONS.get(name)
