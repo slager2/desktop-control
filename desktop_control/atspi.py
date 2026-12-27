@@ -77,14 +77,15 @@ def _ext(node, coords):
 
 def _window_relative(w):
     """GTK 4 gives DESKTOP_COORDS as (0,0,...): only WINDOW_COORDS are right. Detected by toolkit,
-    or when a frame's desktop extents equal its window extents while the window is not at (0,0)."""
+    or when a frame's desktop extents equal its window extents and are not where the window is (Firefox counts
+    window extents from the title bar: maximized at the corner of the screen both are equal and right)."""
     if toolkit_is_gtk4(w):
         return True
     g = _env_rect("ATSPI_GEOM")
     try:
         d = _ext(w, pyatspi.DESKTOP_COORDS)
         # a zero-size frame (Qt) says nothing about its coordinate system: keep desktop coordinates
-        return g is not None and (g[0], g[1]) != (0, 0) and d[2] > 0 and d[3] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS)
+        return g is not None and (g[0], g[1]) not in ((0, 0), d[:2]) and d[2] > 0 and d[3] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS)
     except Exception:
         return False
 
@@ -95,7 +96,7 @@ def _geom_score(w):
         return 0
     try:
         d = _ext(w, pyatspi.DESKTOP_COORDS)
-        if d[2] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS) and (g[0], g[1]) != (0, 0):  # window-relative: sizes
+        if d[2] > 0 and d == _ext(w, pyatspi.WINDOW_COORDS) and (g[0], g[1]) not in ((0, 0), d[:2]):  # window-relative: sizes
             c = _env_rect("ATSPI_CONTENT") or g
             return abs(d[2] - c[2]) + abs(d[3] - c[3])
         x, y, ww, hh = g

@@ -144,3 +144,14 @@ def test_gtk4_button_origin_is_corrected_only_before_4_14_6(atspi, monkeypatch, 
     win = N("w", "frame", (0, 0, 420, 260), (0, 0, 420, 260), [btn], toolkit=kit)
     got = tree(atspi, monkeypatch, capsys, win, "0,37,420,260", "0,37,420,260")["Удалить"]
     assert got == (x, (40 if x == 59 else 45) + 37, 88, 34)
+
+
+def test_firefox_maximized_at_the_corner_under_a_title_bar_is_not_window_relative(atspi, monkeypatch):
+    """Firefox counts WINDOW_COORDS from the corner of the title bar. In a window maximized at (0,0) both kinds are
+    equal and right; adding the origin once more put every click a title bar too low."""
+    monkeypatch.setenv("ATSPI_GEOM", "0,37,1366,731")
+    monkeypatch.setenv("ATSPI_CONTENT", "0,37,1366,731")
+    here = (0, 37, 1366, 731)
+    w = N("Page", "frame", here, here, toolkit=("Gecko", "146.0"))
+    assert atspi._window_relative(w) is False
+    assert atspi._geom_score(w) == 0
