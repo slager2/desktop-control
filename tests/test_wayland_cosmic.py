@@ -234,11 +234,11 @@ def test_idle_tracker_state_machine():
     now = [10.0]
     st = wl_idle.IdleTrackerState(200, clock=lambda: now[0])
     assert st.idle_ms() is None  # unknown before first idled/resumed event
-    now[0] = 10.5
-    st.on_idled()
+    now[0] = 10.7
+    st.on_idled()  # late: there was input after the request
     assert st.idle_ms() == 200
     now[0] = 12.0
-    assert st.idle_ms() == 1700
+    assert st.idle_ms() == 1500
     st.on_resumed()
     assert st.idle_ms() == 0
     now[0] = 12.1

@@ -6,7 +6,7 @@ import sys
 import pytest
 from PIL import Image
 
-from desktop_control import wl_clip_owner, wl_wire
+from desktop_control import wl_clip_owner, wl_idle, wl_wire
 from desktop_control.backends import wayland
 from desktop_control.backends.base import BackendError
 
@@ -85,3 +85,31 @@ def test_clipboard_protocol_unknown_without_a_compositor(monkeypatch):
         raise wl_wire.Refused("nobody listens")
     monkeypatch.setattr(wl_clip_owner, "Connection", refuse)
     assert wl_clip_owner.data_control_supported() is None
+
+
+@pytest.mark.parametrize("compositor, writes", [("sway", 1), ("kde", 1), ("gnome", 1), ("cosmic", 2)])
+def test_dotool_double_click_is_one_write_outside_cosmic(monkeypatch, compositor, writes):
+    b = wayland.WaylandBackend.__new__(wayland.WaylandBackend)
+    sent = []
+    for name, value in {"compositor": compositor, "cursor_is_real": True, "move": lambda *a: None,
+                        "check_stop": lambda: None, "_check_spot": lambda: None, "_vptr": lambda: None,
+                        "_has": lambda t: t == "dotool", "_dotool": lambda *lines: sent.append(lines)}.items():
+        monkeypatch.setattr(wayland.WaylandBackend, name, value if name in ("compositor", "cursor_is_real")
+                            else staticmethod(value), raising=False)
+    b.click(5, 5, clicks=2)
+    assert len(sent) == writes and [c for w in sent for c in w] == ["click left"] * 2
+
+
+def test_idle_since_connecting_does_not_date_the_last_input():
+    """The first `idled` comes 200 ms after the request, however long the human has been away."""
+    now = [10.0]
+    st = wl_idle.IdleTrackerState(200, clock=lambda: now[0])
+    now[0] = 10.2
+    st.on_idled()
+    now[0] = 10.3
+    assert st.idle_ms() is None
+    st.on_resumed()
+    assert st.idle_ms() == 0
+    now[0] = 11.0
+    st.on_idled()
+    assert st.idle_ms() == 200

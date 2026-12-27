@@ -30,16 +30,19 @@ class IdleTrackerState:
         self.started = now  # when the compositor got the request
         self.seen_event = False
         self.is_idle = False
+        self.seen_input = False  # since the request: only then is the time of the last input known
         self.idle_since = now
 
     def on_idled(self) -> None:
         now = self._clock()
+        if (now - self.started) * 1000 >= 3 * self.timeout_ms:
+            self.seen_input = True  # it came late: somebody was at work meanwhile
         self.seen_event = True
         self.is_idle = True
         self.idle_since = now - self.timeout_ms / 1000.0
 
     def on_resumed(self) -> None:
-        self.seen_event = True
+        self.seen_event = self.seen_input = True
         self.is_idle = False
 
     def idle_ms(self) -> int | None:
@@ -49,6 +52,8 @@ class IdleTrackerState:
             # at work. Before it nothing is known (0 would be a false "human active" at the start).
             return 0 if (now - self.started) * 1000 >= 3 * self.timeout_ms else None
         if self.is_idle:
+            if not self.seen_input:
+                return None  # idle ever since the request; how long before it is not known
             return max(self.timeout_ms, round((now - self.idle_since) * 1000))
         return 0
 

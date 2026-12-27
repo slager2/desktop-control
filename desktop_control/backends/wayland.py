@@ -1371,6 +1371,10 @@ class WaylandBackend(Backend):
                     time.sleep(0.03)  # keys and buttons come from two devices: keep them in order
             n = max(1, min(clicks, 3))
             if self._vptr() is None and self._has("dotool"):
+                if self.compositor != "cosmic":  # one write: dotool spaces clicks by 30 ms, a sure double click
+                    check()
+                    self._dotool(*[f"click {button}"] * n)
+                    n = 0
                 for i in range(n):
                     if i:
                         time.sleep(0.03)
