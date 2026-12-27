@@ -371,3 +371,30 @@ def test_cursor_without_any_known_size_still_undoes_the_rotation():
     out = {"left": 100, "top": 50, "width": 13, "height": 7}
     for t in range(8):
         assert cap.cursor_to_logical(*surface_to_buffer(t, 4, 2, 13, 7), out, None, transform=t) == (104, 52)
+
+
+# ---------------- rounding at the edges ----------------
+
+@pytest.mark.parametrize("logical,buffer", [((1920, 1080), (3840, 2160)), ((2560, 1440), (3840, 2160)),
+                                            ((3072, 1728), (3840, 2160)), ((1920, 1200), (1920, 1200))])
+@pytest.mark.parametrize("transform", range(8))
+def test_every_edge_pixel_stays_on_its_monitor(logical, buffer, transform):
+    out = {"left": -100, "top": 70, "width": logical[0], "height": logical[1]}
+    bsz = buffer[::-1] if transform & 1 else buffer
+    for sx, sy, want in ((0, 0, (-100, 70)), (buffer[0] - 1, buffer[1] - 1, (-101 + logical[0], 69 + logical[1]))):
+        px = surface_to_buffer(transform, sx, sy, *buffer)
+        assert cap.cursor_to_logical(*px, out, bsz, transform=transform) == want
+
+
+def test_one_pixel_past_the_edge_is_rounding_but_far_outside_is_not():
+    out = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    assert cap.cursor_to_logical(3840, 2160, out, (3840, 2160)) == (1919, 1079)
+    assert cap.cursor_to_logical(-1, -1, out, (3840, 2160)) == (0, 0)
+    assert cap.cursor_to_logical(5000, 10, out, (3840, 2160)) == (2500, 5)  # not "at the edge": a move check must fail
+
+
+@linux_only
+def test_cursor_in_the_last_pixel_at_scale_2(comp):
+    comp.outs = [output(0, 0, 80, 40, logical=(40, 20))]
+    comp.cursor = (comp.outs[0], (79, 39))
+    assert cap.cursor_position() == (39, 19)

@@ -99,16 +99,20 @@ def _logical_buffer(out: dict, transform: int) -> tuple[int, int]:
     return (out["height"], out["width"]) if transform & 1 else (out["width"], out["height"])
 
 
+def _scale_down(v: int, logical: int, physical: int) -> int:
+    """Physical pixel -> the logical pixel it lies in. One pixel past an edge is rounding and is put on
+    the edge; farther out stays out, so that a move check does not take it for the edge."""
+    v = v * logical // physical
+    return min(max(v, 0), logical - 1) if -1 <= v <= logical else v
+
+
 def cursor_to_logical(px: int, py: int, out: dict, buf_size: tuple[int, int] | None = None,
                       transform: int = 0) -> tuple[int, int]:
     """Map a cursor_session position on `out` (in transformed buffer pixels) into global logical coordinates."""
     lw, lh = out["width"], out["height"]
     bw, bh = buf_size if buf_size and buf_size[0] > 0 and buf_size[1] > 0 else _logical_buffer(out, transform)
     px, py, uw, uh = untransform_point(px, py, bw, bh, transform)
-    if uw != lw or uh != lh:
-        px = round(px * lw / uw)
-        py = round(py * lh / uh)
-    return out["left"] + px, out["top"] + py
+    return out["left"] + _scale_down(px, lw, uw), out["top"] + _scale_down(py, lh, uh)
 
 
 class _Client(Connection):
