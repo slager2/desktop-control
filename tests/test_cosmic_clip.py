@@ -202,3 +202,53 @@ def test_primary_on_the_old_wlr_version_is_refused_not_empty(compositor):
     with pytest.raises(Refused, match="primary"):
         wl_clip_owner.data_control_read("text/plain", primary=True)
     assert wl_clip_owner.data_control_list_types() == [] and c.errors == []  # the clipboard itself works
+
+
+@linux
+def test_a_slow_reader_gets_everything(compositor):
+    c = compositor((EXT, 1))
+    text = "y" * 400_000
+    owner = WlClipOwner({"text/plain": text})
+    try:
+        fd, got = c.ask("text/plain"), b""
+        time.sleep(2.3)  # does not read at all at first
+        for _ in range(4):  # then slowly
+            got += os.read(fd, 65536)
+            time.sleep(0.1)
+        assert len(got + drain(fd)) == len(text)
+    finally:
+        owner.release()
+
+
+@linux
+def test_many_stuck_readers_do_not_leave_a_new_one_empty(compositor):
+    c = compositor((EXT, 1))
+    text = "y" * 200_000
+    owner = WlClipOwner({"text/plain": text})
+    try:
+        stuck = [c.ask("text/plain") for _ in range(20)]
+        assert len(drain(c.ask("text/plain"))) == len(text) and owner.owns()
+        for fd in stuck:
+            os.close(fd)
+    finally:
+        owner.release()
+
+
+@linux
+def test_only_time_without_progress_counts(monkeypatch):
+    monkeypatch.setattr(wl_clip_owner, "STALL_TIMEOUT", 0.4)
+    c = wl_clip_owner.Client.__new__(wl_clip_owner.Client)
+    c.offers, c.writers = {"a": b"z" * 600_000}, []
+    r, w = os.pipe()
+    c._serve("a", w)
+    got = 0
+    while data := os.read(r, 65536):  # 10 reads, ~1 s in all, each pause shorter than the limit
+        got += len(data)
+        time.sleep(0.1)
+    os.close(r)
+    assert got == 600_000
+    r, w = os.pipe()
+    c._serve("a", w)  # nobody reads: given up
+    c.writers[-1].join(3)
+    assert not c.writers[-1].is_alive()
+    os.close(r)

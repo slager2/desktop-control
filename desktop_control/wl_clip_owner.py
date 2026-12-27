@@ -51,8 +51,8 @@ class WlClipOwner(ClipOwner):
             return False
 
 
-MAX_WRITERS = 16
-WRITE_TIMEOUT = 2.0
+MAX_WRITERS = 256     # far below the limit of open files
+STALL_TIMEOUT = 30.0  # s a reader may take nothing before it is given up; a slow one that goes on is not limited
 MAX_READ_BYTES = 16 * 1024 * 1024  # 16 MiB cap so a huge copied binary cannot exhaust memory
 _writer_sem = threading.Semaphore(MAX_WRITERS)
 
@@ -79,8 +79,9 @@ class Client(Connection):
                 self.lost = True
 
     def _serve(self, mime: str, fd: int) -> None:
-        """Each reader gets its own bounded thread with write timeout so a hung reader
-        cannot stall the helper or freeze clients like cosmic-files (#2136)."""
+        """Each reader gets its own thread, so a hung one cannot stall the helper or freeze clients like
+        cosmic-files (#2136). Giving up looks like the end of the data to the reader: only a long time without
+        progress counts, and a new reader is turned away only when MAX_WRITERS others are being served."""
         if not _writer_sem.acquire(blocking=False):
             try:
                 os.close(fd)
@@ -92,13 +93,8 @@ class Client(Connection):
             try:
                 os.set_blocking(fd, False)
                 left = memoryview(self.offers.get(mime, b""))
-                deadline = time.monotonic() + WRITE_TIMEOUT
                 while left:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    _, writable, _ = select.select([], [fd], [], rem)
-                    if not writable:
+                    if not select.select([], [fd], [], STALL_TIMEOUT)[1]:
                         break
                     try:
                         wrote = os.write(fd, left)
