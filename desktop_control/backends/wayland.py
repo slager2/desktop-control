@@ -958,7 +958,10 @@ class WaylandBackend(Backend):
                 if self._shot_method == "grim":
                     raise
         full = self._full_shot(skip=skip)
-        root = self.monitors()[0]
+        root, *screens = self.monitors()
+        if not any(left < m["left"] + m["width"] and m["left"] < left + width
+                   and top < m["top"] + m["height"] and m["top"] < top + height for m in screens or [root]):
+            raise BackendError(f"({left},{top}) {width}x{height} is outside every monitor: nothing to show there")
         if full.size != (root["width"], root["height"]):  # HiDPI: physical -> logical pixels
             full = full.resize((root["width"], root["height"]), Image.LANCZOS)
         x0, y0 = left - root["left"], top - root["top"]
@@ -2177,7 +2180,7 @@ class WaylandBackend(Backend):
         if not script.exists():
             raise BackendError("atspi.py not found")
         env = {"ATSPI_GEOM": f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}'}
-        if w.get("app"):
+        if w.get("app") and self.compositor == "cosmic":  # its windows come without a pid
             env["ATSPI_APP_ID"] = str(w["app"])
         if self.compositor == "sway" and "cx" in w:
             # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
