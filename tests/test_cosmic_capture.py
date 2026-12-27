@@ -310,6 +310,7 @@ def test_backend_finds_capture_and_the_real_cursor_after_a_failed_start(wayland_
     assert not cosmic._has_ext_capture() and not cosmic.cursor_is_real
     assert cosmic._shot_methods() == ["portal"]
     cosmic._shot_method = "portal"  # what a screenshot taken meanwhile leaves behind
+    cosmic._capture_retry = 1e-9  # the pause after the failure is over, however slow this machine is
     comp = FakeCompositor(wayland_socket)
     comp.outs = [output(0, 0, 40, 20)]
     comp.cursor = (comp.outs[0], (30, 10))
