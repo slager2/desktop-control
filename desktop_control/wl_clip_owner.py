@@ -170,7 +170,9 @@ class _DataReader(Connection):
         if "wl_seat" not in self.globals:
             raise Refused("the compositor has no seat")
         seat, _ = self.bind_version("wl_seat", 1)
-        man, _ = self.bind_version(manager, 2 if manager == MANAGERS[1] else 1)
+        man, version = self.bind_version(manager, 2 if manager == MANAGERS[1] else 1)
+        if self.primary and manager == MANAGERS[1] and version < 2:
+            raise Refused(f"the compositor's {manager} is version {version}: it has no primary selection")
         self.device = self.new_id()
         self.send(man, 1, struct.pack("=II", self.device, seat))  # get_data_device
         self.roundtrip()
