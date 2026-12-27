@@ -1312,6 +1312,8 @@ class WaylandBackend(Backend):
             elif mods:
                 held = True  # before pressing: a half-done press is released too
                 self._hold(mods, True)
+                if self.compositor == "cosmic":
+                    time.sleep(0.03)  # keys and buttons come from two devices: keep them in order
             n = max(1, min(clicks, 3))
             if self._vptr() is None and self._has("dotool"):
                 for i in range(n):
@@ -1345,13 +1347,16 @@ class WaylandBackend(Backend):
                     idx = {"left": 0, "right": 1, "middle": 2}[button]
                     self._ydo_checked("click", hex(idx | 0xC0))
         finally:
+            if mods and self.compositor == "cosmic":
+                time.sleep(0.03)  # libinput may hold the button-up back for 25 ms (debouncing)
             if holder is not None:
                 self._wtype_release(holder)
             if held:
                 try:
                     self._hold(mods, False)
                 except BackendError:
-                    pass
+                    if self.compositor == "cosmic":
+                        raise
 
     def _use_wtype_holder(self) -> bool:
         """wlroots without dotool/ydotool: modifiers for a click come from a background wtype."""
@@ -1478,10 +1483,7 @@ class WaylandBackend(Backend):
                 wait()
             finally:
                 self._down = ()
-                try:
-                    self._dotool("keyup " + " ".join(f"k:{c}" for c in reversed(codes)))
-                except BackendError:
-                    pass
+                self._dotool("keyup " + " ".join(f"k:{c}" for c in reversed(codes)))
             return
         if self._use_uinput_keys():
             codes = keycodes(combo)
@@ -1496,8 +1498,8 @@ class WaylandBackend(Backend):
                 self._down = ()
                 try:
                     self._uinput_dev().keys_up(codes)
-                except UInputError:
-                    pass
+                except UInputError as e:
+                    raise BackendError(str(e))
             return
         if self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x cannot hold a key: install ydotool >= 1.0 or wtype")
@@ -2156,6 +2158,7 @@ class WaylandBackend(Backend):
         """Release every button and modifier we may hold (shutdown, SIGTERM mid-drag). Never raises.
         Only through tools that could have pressed something: no dotool is started just for this."""
         mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
+        held = self._down if self._use_dotool_keys() else ()
         steps, down = [], self._down
         self._buttons_down.clear()
         if self._pointer is not None:
@@ -2168,7 +2171,7 @@ class WaylandBackend(Backend):
             p = self._dotool_proc
             if self._has("dotool") and ((p is not None and p.poll() is None) or self._dotoold_pipe()):
                 steps.append(lambda: self._dotool("buttonup left", "buttonup right", "buttonup middle",
-                                                  "keyup " + " ".join(f"k:{c}" for c in mods)))
+                                                  "keyup " + " ".join(f"k:{c}" for c in (*held, *mods))))
             if self.compositor == "sway":
                 steps += [lambda n=n: self._run("swaymsg", "seat", "-", "cursor", "release", f"button{n}",
                                                 timeout=3, check=False) for n in (1, 2, 3)]

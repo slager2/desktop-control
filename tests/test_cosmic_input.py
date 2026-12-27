@@ -487,3 +487,71 @@ def test_dotool_on_two_monitors(kernel, cosmic, monkeypatch):
     with pytest.raises(BackendError, match="monitor"):
         b.click(100, 100)
     assert all(ln.startswith("mouseto") for _, ln in sent)
+
+
+# ---------------- items 4 and 5: modifiers and holding ----------------
+
+@pytest.mark.parametrize("tools", [(), ("dotool",)])
+def test_modifier_click_outlives_the_debounce(kernel, cosmic, monkeypatch, tools):
+    b, desk = cosmic(tools=tools)
+    if tools:
+        sent = dotool(monkeypatch, b, desk, kernel)
+        b.click(10, 10, modifiers=["ctrl", "shift"])
+        at = {ln: t for t, ln in sent}
+        assert [ln for _, ln in sent][1:] == ["keydown k:29 k:42", "click left", "keyup k:42 k:29"]
+        assert at["keyup k:42 k:29"] - at["click left"] >= 0.03
+        return
+    b.click(10, 10, modifiers=["ctrl", "shift"])
+    assert [e for e in kernel.wrote if e[0] == KEY] == [
+        (KEY, 29, 1), (KEY, 42, 1), (KEY, LEFT, 1), (KEY, LEFT, 0), (KEY, 42, 0), (KEY, 29, 0)]
+    assert kernel.when((KEY, LEFT, 0))[0] - kernel.when((KEY, LEFT, 1))[0] >= 0.035
+    assert kernel.when((KEY, 42, 0))[0] - kernel.when((KEY, LEFT, 0))[0] >= 0.03
+
+
+def test_a_modifier_that_stays_down_is_reported(kernel, cosmic):
+    b, desk = cosmic()
+    kernel.fail = lambda evs: OSError(errno.ENODEV, "gone") if (KEY, 29, 0) in evs else None
+    with pytest.raises(BackendError, match="uinput"):
+        b.click(10, 10, modifiers=["ctrl"])
+
+
+def test_hold_reports_a_failed_release_uinput(kernel, cosmic):
+    b, desk = cosmic()
+    b.hold("ctrl+Right", 100, lambda: kernel.sleep(0.1))
+    assert kernel.wrote == [(KEY, 29, 1), (KEY, 106, 1), (KEY, 106, 0), (KEY, 29, 0)]
+    kernel.fail = lambda evs: OSError(errno.ENODEV, "gone") if (KEY, 106, 0) in evs else None
+    with pytest.raises(BackendError, match="uinput"):
+        b.hold("ctrl+Right", 100, lambda: None)
+    assert b._down == ()
+
+
+def test_hold_reports_a_failed_release_dotool(kernel, cosmic, monkeypatch):
+    b, desk = cosmic(tools=("dotool",))
+    monkeypatch.setenv("DESKTOP_COSMIC_KEYS", "dotool")
+
+    def run(line):
+        if line.startswith("keyup"):
+            raise BackendError("dotool: gone")
+    monkeypatch.setattr(b, "_dotool", run)
+    with pytest.raises(BackendError, match="gone"):
+        b.hold("Right", 100, lambda: None)
+    assert b._down == ()
+
+
+def test_release_all_lets_go_of_a_key_held_through_dotoold(kernel, cosmic, monkeypatch):
+    b, desk = cosmic(tools=("dotool",))
+    monkeypatch.setenv("DESKTOP_COSMIC_KEYS", "dotool")
+    monkeypatch.setattr(b, "_dotoold_pipe", lambda: "/tmp/pipe")
+    sent = []
+    monkeypatch.setattr(b, "_dotool", lambda *lines: sent.extend(lines))
+    b.hold("Right", 100, b.release_all)
+    assert sent[:2] == ["keydown k:106", "buttonup left"]
+    assert "k:106" in sent[4].split() and sent[4].startswith("keyup ")
+
+
+def test_release_all_of_the_backend(kernel, cosmic):
+    b, desk = cosmic(TWO)
+    b.move(100, 100)
+    b.button("left", True)
+    b.release_all()
+    assert kernel.wrote[-1] == (KEY, LEFT, 0) and not b._buttons_down
