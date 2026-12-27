@@ -344,3 +344,30 @@ def test_a_hanging_compositor_is_not_asked_on_every_call(monkeypatch, cosmic):
     now[0] += 5
     assert cosmic._has_ext_capture() is True and len(calls) == 2
     assert cosmic._has_ext_capture() is True and len(calls) == 2
+
+
+# ---------------- cursor after a mode change ----------------
+
+@linux_only
+def test_cursor_uses_the_current_mode_not_the_last_captured_size(comp):
+    o = output(0, 0, 40, 20, logical=(20, 10))
+    comp.outs, comp.cursor = [o], (o, (20, 10))
+    cap.capture_screen()
+    assert cap.cursor_position() == (10, 5)
+    o.update(bw=20, bh=10)  # half the resolution, scale 1: the same logical size
+    comp.cursor = (o, (10, 5))
+    assert cap.cursor_position() == (10, 5)
+
+
+@linux_only
+def test_cursor_keeps_a_captured_size_that_differs_from_the_mode(comp):
+    o = output(0, 0, 40, 20, logical=(20, 10), mode_size=(80, 40))  # frames smaller than the mode
+    comp.outs, comp.cursor = [o], (o, (20, 10))
+    cap.capture_screen()
+    assert cap.cursor_position() == (10, 5)
+
+
+def test_cursor_without_any_known_size_still_undoes_the_rotation():
+    out = {"left": 100, "top": 50, "width": 13, "height": 7}
+    for t in range(8):
+        assert cap.cursor_to_logical(*surface_to_buffer(t, 4, 2, 13, 7), out, None, transform=t) == (104, 52)

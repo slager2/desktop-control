@@ -94,18 +94,20 @@ def shm_to_image(buf: bytes | bytearray | memoryview | mmap.mmap, width: int, he
     return apply_transform(img, transform)
 
 
+def _logical_buffer(out: dict, transform: int) -> tuple[int, int]:
+    """Buffer size of an output at scale 1, for when the real one is unknown."""
+    return (out["height"], out["width"]) if transform & 1 else (out["width"], out["height"])
+
+
 def cursor_to_logical(px: int, py: int, out: dict, buf_size: tuple[int, int] | None = None,
                       transform: int = 0) -> tuple[int, int]:
     """Map a cursor_session position on `out` (in transformed buffer pixels) into global logical coordinates."""
     lw, lh = out["width"], out["height"]
-    if buf_size and buf_size[0] > 0 and buf_size[1] > 0:
-        bw, bh = buf_size
-        px, py, uw, uh = untransform_point(px, py, bw, bh, transform)
-        if uw != lw or uh != lh:
-            px = round(px * lw / uw)
-            py = round(py * lh / uh)
-    elif transform & 7:
-        px, py, _, _ = untransform_point(px, py, lw, lh, transform)
+    bw, bh = buf_size if buf_size and buf_size[0] > 0 and buf_size[1] > 0 else _logical_buffer(out, transform)
+    px, py, uw, uh = untransform_point(px, py, bw, bh, transform)
+    if uw != lw or uh != lh:
+        px = round(px * lw / uw)
+        py = round(py * lh / uh)
     return out["left"] + px, out["top"] + py
 
 
@@ -290,7 +292,20 @@ def _capture_output(c: _Client, cap_mgr: int, src_mgr: int, shm_id: int, out_inf
             pass
 
 
-_buf_sizes: dict[int, tuple[int, int]] = {}  # wl_output global_name -> last captured (bw, bh)
+# wl_output global_name -> (mode and transform at the last capture, its (bw, bh))
+_buf_sizes: dict[int, tuple[tuple[int, int, int], tuple[int, int]]] = {}
+
+
+def _mode_key(o: dict) -> tuple[int, int, int]:
+    return o["phys_w"], o["phys_h"], o["transform"]
+
+
+def _buffer_size(o: dict) -> tuple[int, int] | None:
+    """Buffer size of `o`: as last captured if the mode is still the same, else the current mode."""
+    key, size = _buf_sizes.get(o["global_name"], (None, None))
+    if size is not None and key == _mode_key(o):
+        return size
+    return (o["phys_w"], o["phys_h"]) if o["phys_w"] > 0 and o["phys_h"] > 0 else None
 
 
 def supported(timeout: float = 1.5) -> bool | None:
@@ -355,14 +370,14 @@ def capture_region(left: int | None, top: int | None, width: int | None, height:
                                                           target_outs[0]["width"], target_outs[0]["height"]):
             o = target_outs[0]
             img, bsz = _capture_output(c, cap_mgr, src_mgr, shm_id, o, deadline)
-            _buf_sizes[o["global_name"]] = bsz
+            _buf_sizes[o["global_name"]] = (_mode_key(o), bsz)
             if img.size != (rw, rh):
                 img = img.resize((rw, rh), Image.LANCZOS)
             return img
         canvas = Image.new("RGB", (rw, rh), (0, 0, 0))
         for o in target_outs:
             img, bsz = _capture_output(c, cap_mgr, src_mgr, shm_id, o, deadline)
-            _buf_sizes[o["global_name"]] = bsz
+            _buf_sizes[o["global_name"]] = (_mode_key(o), bsz)
             if img.size != (o["width"], o["height"]):
                 img = img.resize((o["width"], o["height"]), Image.LANCZOS)
             canvas.paste(img, (o["left"] - rl, o["top"] - rt))
@@ -413,11 +428,9 @@ def cursor_position(timeout: float = 1.5) -> tuple[int, int] | None:
             for csess, st in state.items():
                 if st["entered"] and st["pos"] is not None:
                     o = sessions[csess]
-                    bsz = _buf_sizes.get(o["global_name"])
-                    if bsz is None and o["phys_w"] > 0 and o["phys_h"] > 0:
-                        bsz = (o["phys_w"], o["phys_h"])
+                    bsz = _buffer_size(o)
                     px, py = st["pos"]
-                    bw, bh = bsz if bsz else (o["width"], o["height"])
+                    bw, bh = bsz or _logical_buffer(o, o["transform"])
                     pt = cursor_to_logical(px, py, o, bsz, transform=o["transform"])
                     if 0 <= px < bw and 0 <= py < bh:
                         return pt
