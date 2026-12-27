@@ -13,7 +13,7 @@ from desktop_control import server as SRV
 from desktop_control.backends import x11
 from desktop_control.backends.base import BackendError
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="an X server of our own: Linux only")
+pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="an X server of our own: Linux only")
 
 
 @pytest.mark.parametrize("value", ["", "0", "off", "no", "false", None])

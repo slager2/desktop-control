@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-pytestmark = pytest.mark.live
+pytestmark = [pytest.mark.live, pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only")]
 
 DRIVER = textwrap.dedent("""
     import json, os, sys, time
@@ -124,6 +124,9 @@ def test_program_field_and_button_work_there_and_not_on_the_outer_screen(drive, 
 
 def test_the_window_mode_shows_a_window_on_the_outer_screen(drive):
     p, out = drive("window", "hold")
+    end = time.time() + 10  # the outer window manager lists it in its own time
+    while "Claude's screen" not in windows(out["outer"]) and time.time() < end:
+        time.sleep(0.2)
     assert "Claude's screen" in windows(out["outer"])
 
 
@@ -143,10 +146,10 @@ def test_the_humans_mouse_pauses_the_agent_only_over_its_window(drive):
     assert "human" in human("mousemove", "--window", wid, 300, 300)
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGKILL])
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP", "SIGKILL"])
 def test_nothing_is_left_when_the_server_is_killed(drive, sig):
     p, out = drive("hidden", "hold")
-    p.send_signal(sig)
+    p.send_signal(getattr(signal, sig))
     p.wait(10)
     assert gone(out["pids"])
 
