@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import struct
+import subprocess
+import sys
 
 import pytest
 
@@ -94,6 +96,49 @@ def test_sandboxed_browsers_get_a_folder_they_can_write(tmp_path):
 
 def test_other_programs_are_left_alone(tmp_path):
     assert B.isolate(["gedit", "a.txt"], tmp_path, tmp_path) is None
+    assert B.isolate(["sh", "-c", "a | b"], tmp_path, tmp_path) is None
+
+
+def test_flags_stand_before_a_double_dash(tmp_path):
+    a = B.isolate(["/usr/bin/discord", "--url", "--"], tmp_path, tmp_path, accessibility=True)
+    assert a[0] == "/usr/bin/discord" and a[-2:] == ["--url", "--"]
+    assert a[1].startswith("--user-data-dir=") and "--force-renderer-accessibility" in a[1:-2]
+
+
+def test_wrappers(tmp_path):
+    p = ["--profile", f"{tmp_path}/firefox"]
+    assert B.isolate(["bash", "-c", "exec firefox -new-window"], tmp_path, tmp_path) == ["firefox", *p, "-new-window"]
+    assert B.isolate(["sh", "-c", "A=1 firefox"], tmp_path, tmp_path) == ["env", "A=1", "firefox", *p]
+    with pytest.raises(BackendError, match="profile of its own"):
+        B.isolate(["sh", "-c", "firefox; true"], tmp_path, tmp_path, "firefox")
+    s = B.isolate(["snap", "run", "chromium"], tmp_path, tmp_path)
+    assert s[:3] == ["snap", "run", "chromium"] and s[3] == f"--user-data-dir={tmp_path}/snap/chromium/common/desktop-control"
+
+
+@pytest.mark.parametrize("argv,did", [(["/opt/Cursor-1.2-x86_64.AppImage"], ""), (["/opt/x/start"], "cursor"),
+                                      (["/opt/zen-x86_64.AppImage"], ""), (["thunderbird"], ""), (["floorp"], "")])
+def test_more_names_are_recognized(tmp_path, argv, did):
+    assert len(B.isolate(argv, tmp_path, tmp_path, did)) > 1
+
+
+def test_two_servers_never_share_a_profile(tmp_path):
+    first = B.isolate(["firefox"], tmp_path, tmp_path)[-1]
+    assert B.isolate(["firefox"], tmp_path, tmp_path)[-1] == first
+    code = ("import sys; from pathlib import Path; from desktop_control import bg_screen as B; p = Path(sys.argv[1]);"
+            "print(B.isolate(['firefox'], p, p)[-1])")
+    other = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, check=True).stdout.strip()
+    assert other == first + "-2"
+
+
+def test_leftovers_of_killed_servers_are_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr(B.tempfile, "gettempdir", lambda: str(tmp_path))
+    dead = subprocess.Popen([sys.executable, "-c", ""])
+    dead.wait()
+    old, live, other = (tmp_path / f"{B.DIR_PREFIX}{n}" for n in (f"{dead.pid}-a", f"{os.getpid()}-b", "abc"))
+    for d in (old, live, other):
+        d.mkdir()
+    B._sweep()
+    assert not old.exists() and live.exists() and other.exists()
 
 
 @pytest.fixture
@@ -125,9 +170,12 @@ def test_a_link_opens_in_the_own_browser_or_not_at_all(own, monkeypatch):
     be.launch("https://example.org")
     assert ran[-1][0] == "firefox" and ran[-1][-1] == "https://example.org" and "--profile" in ran[-1]
     n = len(ran)
+    be.launch("file:///tmp/a%20b.html")
+    assert ran[-1][-1] == "/tmp/a b.html" and "--profile" in ran[-1]
+    n = len(ran)
     for handler in ("odd", None):
         monkeypatch.setattr(B, "default_app", lambda t, h=handler: h)
-        with pytest.raises(BackendError, match="your own screen|human's"):
+        with pytest.raises(BackendError, match="your own screen"):
             be.launch("https://example.org")
     assert len(ran) == n
 

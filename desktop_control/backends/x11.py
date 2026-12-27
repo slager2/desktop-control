@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 from PIL import Image
@@ -186,7 +187,7 @@ RESTART_NOTE = (". The browser was already running: the new window opened in the
                 " restart the browser fully: close all its windows and launch it again.")
 
 
-ONE_COPY_NOTE = (". If no window appears here, the app allows one copy and that one runs on the human's screen:"
+ONE_COPY_NOTE = (". It uses the human's own settings and accounts. If no window appears here, the app allows one copy and that one runs on the human's screen:"
                  " say so, do not start it again")
 
 _ATOMS = ("_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_CLASS", "_NET_WM_NAME", "WM_NAME")
@@ -276,11 +277,14 @@ def _device_looker(display: str):
         n, m = ctypes.c_int(), ctypes.c_int()
         if not dpy or not ext.XSyncInitialize(dpy, ctypes.byref(n), ctypes.byref(m)):
             return None
+        xlib.survive(x11, dpy)
 
         def look() -> tuple[int, list[int]] | None:
             """(server time, idle ms of every device). Listed anew each time: devices come and go."""
+            if xlib.lost(dpy):
+                return None
             found = ext.XSyncListSystemCounters(dpy, ctypes.byref(n))
-            if not found:
+            if not found or xlib.lost(dpy):
                 return None
             try:
                 now, devices = None, []
@@ -327,9 +331,11 @@ def _common_idle_reader(display: str):
         if not dpy:
             return None
         root, info = x11.XDefaultRootWindow(dpy), xss.XScreenSaverAllocInfo()
+        xlib.survive(x11, dpy)
 
-        def idle_ms() -> int:
-            xss.XScreenSaverQueryInfo(dpy, root, info)
+        def idle_ms() -> int | None:
+            if xlib.lost(dpy) or not xss.XScreenSaverQueryInfo(dpy, root, info) or xlib.lost(dpy):
+                return None
             return int(info.contents.idle)
         return idle_ms
     except OSError:
@@ -984,25 +990,25 @@ class X11Backend(Backend):
         states = self._states(window, "_NET_WM_STATE")
         return None if states is None else {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"} <= set(states)
 
-    def _launch_own(self, argv: list[str], accessibility: bool, *targets: str) -> str | None:
+    def _launch_own(self, argv: list[str], accessibility: bool, *targets: str, did: str = "") -> str | None:
         """On the agent's own screen: a browser with a profile of its own. None: not a browser, start it as usual."""
-        own = bg_screen.isolate(argv, bg_screen.profiles_dir(), Path.home())
+        own = bg_screen.isolate(argv, bg_screen.profiles_dir(), Path.home(), did, accessibility)
         if own is None:
             return None
-        if accessibility and is_chromium_like(desktop_entry.desktop_program(argv)):
-            own.append("--force-renderer-accessibility")
         spawn(*own, *targets)
         return f"launched {argv[0]} with a profile of its own: the human's logins and tabs are not there"
 
     def _open_own(self, target: str) -> str:
+        if target.lower().startswith("file://"):
+            target = urllib.parse.unquote(urllib.parse.urlsplit(target).path)
         did = bg_screen.default_app(target)
         argv = desktop_entry.exec_for(did) if did else None
-        msg = self._launch_own(argv, True, target) if argv else None
+        msg = self._launch_own(argv, True, target, did=did) if argv else None
         if msg:
             return f"opened {target}: {msg}"
-        if target.lower().startswith(("http://", "https://")):
-            raise BackendError(f"cannot open the link on your own screen: the default browser ({did or 'none'}) could open it on "
-                               "the human's. Launch Chrome or Firefox and type the address there")
+        if not argv or target.lower().startswith(("http://", "https://")):  # xdg-open would try browsers by itself
+            raise BackendError(f"cannot open {target} on your own screen: what opens it by default ({did or 'nothing'}) could do that on "
+                               "the human's. Launch a program there and open it from inside: a browser, an editor")
         spawn("xdg-open", target)
         return f"opened {target}" + ONE_COPY_NOTE
 
@@ -1012,7 +1018,7 @@ class X11Backend(Backend):
                 return self._open_own(os.path.expanduser(app))
             found = desktop_entry.find_ids(app)
             argv = desktop_entry.exec_for(found[0]) if found else [app] if shutil.which(app) else None
-            msg = self._launch_own(argv, accessibility) if argv else None
+            msg = self._launch_own(argv, accessibility, did=found[0] if found else "") if argv else None
             return msg or self._launch(app, accessibility) + ONE_COPY_NOTE
         return self._launch(app, accessibility)
 

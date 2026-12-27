@@ -67,6 +67,19 @@ def _on_io_exit(dpy, _data) -> None:
 _error_cb, _io_cb, _io_exit_cb = _ERROR_HANDLER(_on_error), _IO_HANDLER(_on_io_error), _IO_EXIT_HANDLER(_on_io_exit)
 
 
+def survive(x11, dpy) -> None:
+    """For a connection opened elsewhere: when the X server goes away, libX11 must not end our process."""
+    x11.XSetIOErrorHandler.argtypes, x11.XSetIOErrorHandler.restype = [_IO_HANDLER], c_void_p
+    x11.XSetIOErrorHandler(_io_cb)
+    if hasattr(x11, "XSetIOErrorExitHandler"):
+        x11.XSetIOErrorExitHandler.argtypes, x11.XSetIOErrorExitHandler.restype = [c_void_p, _IO_EXIT_HANDLER, c_void_p], None
+        x11.XSetIOErrorExitHandler(dpy, _io_exit_cb, None)
+
+
+def lost(dpy) -> bool:
+    return int(dpy or 0) in _dead
+
+
 def _load(name: str, soname: str):
     return ctypes.cdll.LoadLibrary(ctypes.util.find_library(name) or soname)
 

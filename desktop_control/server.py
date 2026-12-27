@@ -2571,7 +2571,7 @@ def install_shutdown_handlers() -> None:
         raise SystemExit(128 + signum)
 
     atexit.register(shutdown_release)
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGINT, *((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ())):
         signal.signal(sig, on_signal)
 
 

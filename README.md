@@ -251,8 +251,8 @@ Both also need a window manager: metacity, marco, xfwm4, openbox, muffin or icew
 - Your mouse over the "Claude's screen" window pauses the agent, as on a shared desktop. Beside it, it does not.
 - Closing that window stops the agent: every tool answers with an error, and it never moves over to your screen.
 - **Browsers and Electron apps** get a separate profile in `~/.local/state/desktop-control/profiles`. You are not logged in there;
-  a login you make in that window stays for next time.
-- Other programs that allow one copy (Telegram, for example) may open on your screen if they already run there. The reply to
+  a login you make in that window stays for next time. A second agent running at the same time gets a profile of its own (`-2`).
+- All other programs use your own settings and accounts. Those that allow one copy (Telegram, for example) may open on your screen if they already run there. The reply to
   `launch` says so. A link clicked inside a program may do the same with your browser.
 - It is a separate screen, not a sandbox: programs run as you and can reach your files.
 - It is an X11 screen. Under Wayland `window` needs XWayland and was not tried.

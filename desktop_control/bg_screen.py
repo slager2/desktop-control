@@ -26,15 +26,16 @@ from pathlib import Path
 
 from .apps import is_chromium_like
 from .backends.base import BackendError
-from .desktop_entry import desktop_program
+from .desktop_entry import desktop_program, parse_exec
 
 VAR, SIZE_VAR = "DESKTOP_SCREEN", "DESKTOP_SCREEN_SIZE"
 TITLE = "Claude's screen"
+DIR_PREFIX = "desktop-control-screen-"
 SERVERS = {"window": ("Xephyr", "sudo apt install xserver-xephyr"), "hidden": ("Xvfb", "sudo apt install xvfb")}
 MANAGERS = (("metacity", "--composite"), ("marco", "--composite"), ("xfwm4",), ("openbox",), ("muffin",), ("icewm",))
 A11Y_LAUNCHERS = ("/usr/libexec/at-spi-bus-launcher", "/usr/lib/at-spi2-core/at-spi-bus-launcher",
                   "/usr/lib/at-spi-bus-launcher")
-FIREFOX_LIKE = re.compile(r"^(firefox|librewolf|waterfox|zen)(-(esr|bin|browser|beta|nightly|developer-edition))?$")
+FIREFOX_LIKE = re.compile(r"^(firefox|librewolf|waterfox|zen|floorp|thunderbird)(-(esr|bin|browser|beta|nightly|developer-edition))?$")
 START_TIMEOUT = 10.0
 # Leftovers of the human's session. With any of them a program could talk to that session instead of ours.
 FOREIGN = ("AT_SPI_BUS_ADDRESS", "SESSION_MANAGER", "WAYLAND_SOCKET", "NO_AT_BRIDGE", "GTK_IM_MODULE", "QT_IM_MODULE",
@@ -87,24 +88,79 @@ def profiles_dir() -> Path:
     return Path(state if os.path.isabs(state) else Path.home() / ".local/state") / "desktop-control/profiles"
 
 
-def isolate(argv: list[str], profiles: Path, home: Path) -> list[str] | None:
+def _program_at(argv: list[str]) -> tuple[list[str], int, str]:
+    """(argv, index of the last word that names the program, "" | "flatpak" | "snap"): past env, `sh -c`, `flatpak run`
+    and `snap run`. A shell line is taken apart if it is one simple command; its index is -1 if it is not."""
+    i = 0
+    while i < len(argv):
+        base = os.path.basename(argv[i])
+        if base == "env":
+            i += 1
+            while i < len(argv) and (argv[i].startswith("-") or "=" in argv[i]):
+                i += 2 if argv[i] in ("-u", "--unset", "-C", "--chdir") else 1
+        elif base in ("sh", "bash", "dash", "zsh", "ksh") and "-c" in argv[i + 1:i + 3]:
+            j = argv.index("-c", i + 1) + 1
+            line = argv[j] if j < len(argv) else ""
+            if re.search(r"[;|&<>$`(){}\n]", line):
+                return argv, -1, ""
+            words = parse_exec(line)
+            argv = argv[:i] + (["env"] if words and "=" in words[0] else []) + words[words[:1] == ["exec"]:]
+        elif base in ("flatpak", "snap") and argv[i + 1:i + 2] == ["run"]:
+            j = next((k for k in range(i + 2, len(argv)) if not argv[k].startswith("-")), -1)
+            return argv, j, base
+        else:
+            return argv, i, "snap" if argv[i].startswith("/snap/") else ""
+    return argv, -1, ""
+
+
+def isolate(argv: list[str], profiles: Path, home: Path, did: str = "", accessibility: bool = False) -> list[str] | None:
     """argv of a browser or Electron app with a profile of its own; None for any other program. With the human's
-    profile the running copy would open the window on their screen, and one started here would swallow theirs."""
-    prog = desktop_program(argv) or (argv[0] if argv else "")
+    profile the running copy would open the window on their screen, and one started here would swallow theirs.
+    did: the desktop id, which may name an app better than its program does."""
+    whole, at, box = _program_at(list(argv))
+    prog = whole[at] if at >= 0 else desktop_program(argv)
     base = os.path.basename(prog)
-    firefox = bool(FIREFOX_LIKE.match(base.lower().rsplit(".", 1)[-1]))
-    if not firefox and not is_chromium_like(prog):
+    short = re.split(r"[-_]v?\d|[-_]x86|\.appimage", base.lower())[0]  # Cursor-1.2-x86_64.AppImage
+    firefox = any(FIREFOX_LIKE.match(n.lower().rsplit(".", 1)[-1]) for n in (base, short, did) if n)
+    if not firefox and not any(is_chromium_like(n) for n in (prog, short, did) if n):
         return None
-    if any(os.path.basename(a) == "flatpak" for a in argv[:argv.index(prog)] if prog in argv):
-        folder = home / ".var/app" / base / "data/desktop-control"  # a sandbox sees only its own folders
-    elif prog.startswith("/snap/"):
-        folder = home / "snap" / base.split(".")[0] / "common/desktop-control"
+    if at < 0:
+        raise BackendError(f"{did or base} is started by a shell script line, so it cannot get a profile of its own here: "
+                           "use another browser")
+    if box == "flatpak":
+        folder = _claim(home / ".var/app" / base / "data/desktop-control")  # a sandbox sees only its own folders
+    elif box == "snap":
+        folder = _claim(home / "snap" / base.split(".")[0] / "common/desktop-control")
     else:
-        folder = profiles / base
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder = _claim(profiles / (short or base))
     if firefox:
-        return [*argv, "--profile", str(folder)]
-    return [*argv, f"--user-data-dir={folder}", "--password-store=basic", "--no-first-run", "--no-default-browser-check"]
+        flags = ["--profile", str(folder)]
+    else:
+        flags = [f"--user-data-dir={folder}", "--password-store=basic", "--no-first-run", "--no-default-browser-check"]
+        flags += ["--force-renderer-accessibility"] if accessibility else []
+    return whole[:at + 1] + flags + whole[at + 1:]  # right after the program: the rest may hold a "--"
+
+
+_claimed: dict[Path, tuple[Path, int]] = {}  # wanted folder -> (the one we got, its lock held until we end)
+
+
+def _claim(folder: Path) -> Path:
+    """The folder, or folder-2, -3... while another server uses it: a shared profile would open our windows on its screen."""
+    if folder in _claimed:
+        return _claimed[folder][0]
+    import fcntl
+    for n in range(1, 21):
+        d = folder if n == 1 else folder.with_name(f"{folder.name}-{n}")
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(d / ".desktop-control-lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        _claimed[folder] = (d, fd)
+        return d
+    raise BackendError(f"no free browser profile next to {folder}")
 
 
 def default_app(target: str) -> str | None:
@@ -170,7 +226,8 @@ class Screen:
             raise
 
     def _start(self, program: str, dims: str, manager: tuple[str, ...]) -> None:
-        self.dir = tempfile.mkdtemp(prefix="desktop-control-screen-")
+        _sweep()
+        self.dir = tempfile.mkdtemp(prefix=f"{DIR_PREFIX}{os.getpid()}-")
         auth = os.path.join(self.dir, "auth")
         write_auth(Path(auth))
         outer = dict(self.env)
@@ -219,7 +276,7 @@ class Screen:
                     raise BackendError(f"{failed} within {START_TIMEOUT:.0f} s")
                 chunk = os.read(r, 4096)
                 if not chunk:
-                    why = "" if env.get("DISPLAY") else ": there is no screen to show its window on, use hidden"
+                    why = "" if cmd[0] != "Xephyr" or env.get("DISPLAY") else ": there is no screen to show its window on, use hidden"
                     raise BackendError(f"{failed} (code {p.wait(2) if p.poll() is None else p.returncode}){why}")
                 got += chunk
             return got.decode().strip()
@@ -277,6 +334,17 @@ try:
     _prctl = ctypes.CDLL(None).prctl if sys.platform.startswith("linux") else None
 except (OSError, AttributeError):
     _prctl = None
+
+
+def _sweep() -> None:
+    """Remove what servers that were killed left behind: their folders carry their process id."""
+    for d in Path(tempfile.gettempdir()).glob(DIR_PREFIX + "*-*"):
+        pid = d.name[len(DIR_PREFIX):].split("-")[0]
+        try:
+            if pid.isdigit() and not os.path.exists(f"/proc/{pid}") and d.lstat().st_uid == os.getuid() and not d.is_symlink():
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def _die_with_us() -> None:

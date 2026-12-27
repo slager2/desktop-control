@@ -37,12 +37,14 @@ DRIVER = textwrap.dedent("""
                 print(e, flush=True)
         sys.exit()
     if sys.argv[1] == "lost":
+        s.backend().idle_ms()
         s.SCREEN.procs[0].kill(); s.SCREEN.procs[0].wait()
         for name, call in (("shot", s.screenshot), ("click", lambda: s.click(5, 5))):
             try:
                 call(); out[name] = "no error"
             except Exception as e:
                 out[name] = str(e)
+        out["idle"] = s._backend.idle_ms()  # libX11 would end the process here
         print(json.dumps(out), flush=True)
         sys.exit()
     s.launch("zenity-entry")
@@ -135,7 +137,7 @@ def test_the_humans_mouse_pauses_the_agent_only_over_its_window(drive):
     assert "human" in human("mousemove", "--window", wid, 300, 300)
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGKILL])
 def test_nothing_is_left_when_the_server_is_killed(drive, sig):
     p, out = drive("hidden", "hold")
     p.send_signal(sig)
