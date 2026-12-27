@@ -484,3 +484,22 @@ def test_cosmic_does_not_repeat_the_failed_native_capture_but_tries_grim(monkeyp
     monkeypatch.setattr(wl.wl_capture, "capture_screen", broken)
     assert b.grab(5, 6, 70, 80).size == (70, 80)
     assert calls == [("native",), FULL]
+
+
+# ---------------- launch ----------------
+
+@pytest.mark.parametrize("procs,definite", [
+    ([("chrome", "/opt/google/chrome/chrome")], True),
+    ([], False),
+    ([("vivaldi-bin", "/opt/vivaldi/vivaldi-bin")], False),  # not recognised: the general note must stay
+])
+def test_a_chromium_app_always_gets_a_restart_note(monkeypatch, tmp_path, procs, definite):
+    (tmp_path / "google-chrome.desktop").write_text("[Desktop Entry]\nExec=/usr/bin/google-chrome-stable %U\n")
+    monkeypatch.setattr(desktop_entry, "APP_DIRS", [str(tmp_path)])
+    b = make(monkeypatch, "sway")
+    monkeypatch.setattr(b, "_spawn", lambda *cmd, env=None: None)
+    monkeypatch.setattr(wl, "_procs", lambda: procs)
+    note = b.launch("google-chrome")
+    assert (wl.RESTART_NOTE in note) is definite
+    assert ("if it was already running, close and restart it" in note) is not definite
+    assert "running" not in b.launch("google-chrome", accessibility=False)

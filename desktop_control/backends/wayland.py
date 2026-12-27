@@ -2026,7 +2026,7 @@ class WaylandBackend(Backend):
                 prog = desktop_entry.desktop_program(argv) or target
                 already = chromium_running(prog, _procs())
                 self._spawn(*argv, "--force-renderer-accessibility", env=env)
-                note = RESTART_NOTE if already else ""
+                note = RESTART_NOTE if already else restart  # no match proves nothing: Flatpak, Snap, vivaldi-bin
                 return f"launched {target}.desktop with --force-renderer-accessibility{more}{note}"
             if self._has("gtk-launch"):
                 self._spawn("gtk-launch", target, env=env)
