@@ -5,6 +5,7 @@ others are touched. Linux X11 only (Xvfb or Xephyr, metacity, nemo, xed, zenity,
 the `claude` command with a login).
 
     python benchmarks/run.py --out results.jsonl [--runs 5] [--tasks form,mask] [--jobs 2] [--model ...]
+    python benchmarks/run.py --out before.jsonl --root ../old-checkout    # the server and skill of another version
     python benchmarks/run.py --report results.jsonl
 
 A run is one line of the results file; failed ones stay there. Runs already in the file are not repeated.
@@ -12,7 +13,9 @@ A run is one line of the results file; failed ones stay there. Runs already in t
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
+import io
 import json
 import os
 import re
@@ -138,17 +141,29 @@ def wait(ready, timeout: float, what: str) -> None:
         time.sleep(0.15)
 
 
-def ask_model(w: World, prompt: str, model: str, keep: Path | None) -> dict:
+def picture_tokens(message: dict) -> list[int]:
+    """Tokens of the pictures in a message with tool results: width * height / 750, the rule of thumb for Claude."""
+    from PIL import Image
+    content, out = message.get("content"), []
+    for part in content if isinstance(content, list) else []:
+        for c in part["content"] if isinstance(part.get("content"), list) else []:
+            if c.get("type") == "image":
+                width, height = Image.open(io.BytesIO(base64.b64decode(c["source"]["data"]))).size
+                out.append(round(width * height / 750))
+    return out
+
+
+def ask_model(w: World, prompt: str, model: str, keep: Path | None, root: Path = ROOT) -> dict:
     """Let `claude` do the task with the desktop tools only; its own login, none of your settings."""
     config = w.dir / "mcp.json"
     config.write_text(json.dumps({"mcpServers": {"desktop": {
         "command": sys.executable, "args": ["-m", "desktop_control.server"],
-        "env": {**w.env, "PYTHONPATH": str(ROOT), "DESKTOP_BACKEND": "x11", "PYTHONDONTWRITEBYTECODE": "1"}}}}))
+        "env": {**w.env, "PYTHONPATH": str(root), "DESKTOP_BACKEND": "x11", "PYTHONDONTWRITEBYTECODE": "1"}}}}))
     work = w.dir / "work"
     work.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))}
     cmd = ["claude", "-p", prompt, "--model", model, "--mcp-config", str(config), "--strict-mcp-config", "--allowedTools", "mcp__desktop",
-           "--tools", "", "--setting-sources", "", "--append-system-prompt", (ROOT / "skill" / "SKILL.md").read_text(),
+           "--tools", "", "--setting-sources", "", "--append-system-prompt", (root / "skill" / "SKILL.md").read_text(),
            "--no-session-persistence", "--max-turns", "60", "--output-format", "stream-json", "--verbose"]
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -159,7 +174,8 @@ def ask_model(w: World, prompt: str, model: str, keep: Path | None) -> dict:
     timer.cancel()
     if keep:
         keep.write_text(out)
-    r = {"seconds": round(time.monotonic() - t0, 1), "calls": 0, "tools": Counter(), "answer": "", "model": model, "usd": None}
+    r = {"seconds": round(time.monotonic() - t0, 1), "calls": 0, "tools": Counter(), "answer": "", "model": model, "usd": None,
+         "pictures": 0, "picture_tokens": 0, "turns": None, "tokens_in": None, "tokens_out": None}
     for line in out.splitlines():
         try:
             m = json.loads(line)
@@ -171,8 +187,14 @@ def ask_model(w: World, prompt: str, model: str, keep: Path | None) -> dict:
                 if c.get("type") == "tool_use" and c["name"].startswith("mcp__desktop__"):
                     r["calls"] += 1
                     r["tools"][c["name"].removeprefix("mcp__desktop__")] += 1
+        elif m.get("type") == "user":
+            sizes = picture_tokens(m["message"])
+            r["pictures"] += len(sizes)
+            r["picture_tokens"] += sum(sizes)
         elif m.get("type") == "result":
-            r["answer"], r["usd"] = m.get("result") or "", m.get("total_cost_usd")
+            r["answer"], r["usd"], r["turns"], u = m.get("result") or "", m.get("total_cost_usd"), m.get("num_turns"), m.get("usage") or {}
+            r["tokens_in"] = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            r["tokens_out"] = u.get("output_tokens")
     if late:
         r["trouble"] = f"over {LIMIT} s"
     elif p.returncode:
@@ -180,13 +202,13 @@ def ask_model(w: World, prompt: str, model: str, keep: Path | None) -> dict:
     return r
 
 
-def one(task, run: int, display: int, model: str, client: str, keep: Path | None) -> dict:
+def one(task, run: int, display: int, model: str, client: str, keep: Path | None, root: Path = ROOT) -> dict:
     row = {"task": task.name, "group": task.group, "run": run, "date": time.strftime("%Y-%m-%d"), "client": client}
     w = World(display)
     try:
         w.start()
         task.setup(w)
-        r = ask_model(w, task.prompt.replace("{docs}", str(w.docs)) + TAIL, model, keep and keep / f"{task.name}-{run}.jsonl")
+        r = ask_model(w, task.prompt.replace("{docs}", str(w.docs)) + TAIL, model, keep and keep / f"{task.name}-{run}.jsonl", root)
         time.sleep(0.6)  # the page and the windows report a moment later
         w.answer = r["answer"]
         wrong = task.check(w)
@@ -228,6 +250,7 @@ def main() -> None:
     a.add_argument("--model", default="claude-sonnet-5-6")
     a.add_argument("--first-display", type=int, default=90)
     a.add_argument("--keep", type=Path, help="folder for the full logs of the model")
+    a.add_argument("--root", type=Path, default=ROOT, help="another checkout: its server and skill are tested")
     o = a.parse_args()
 
     def read(p):
@@ -251,7 +274,7 @@ def main() -> None:
         with lock:
             n = free.pop()
         try:
-            row = one(*item, n, o.model, client, o.keep)
+            row = one(*item, n, o.model, client, o.keep, o.root.resolve())
         finally:
             with lock:
                 free.append(n)
