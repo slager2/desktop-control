@@ -62,6 +62,12 @@ def _get():
         return _engine
 
 
+def warm() -> None:
+    """Load the models and run them once: the first real picture is then as fast as any other."""
+    import numpy as np
+    _get()(np.full((80, 320, 3), 255, np.uint8))
+
+
 _cache: dict[bytes, list[dict]] = {}
 _cache_lock = threading.Lock()
 

@@ -2957,6 +2957,20 @@ def ocr_rows() -> list[tuple[str, bool | None, str]]:
                      "find_text, needs internet"))
     return rows
 
+def warm_ocr() -> threading.Thread | None:
+    """With DESKTOP_DENY_BUTTONS the first click may need OCR: load the model now, in the background. Only a model that
+    is on the disk (nothing is downloaded unasked), and a failure shows up in the click."""
+    def load():
+        with contextlib.suppress(Exception):
+            if ocr_rows()[-1][1] is True:
+                OCR.warm()
+    if not DENY.on or READ_ONLY:
+        return None
+    t = threading.Thread(target=load, name="ocr-warm-up", daemon=True)
+    t.start()
+    return t
+
+
 
 def doctor_mark(ok: bool | None) -> str:
     """✓ works, ? not verified, ✗ broken. Only None means "not verified": any other falsy value is
@@ -3003,6 +3017,7 @@ def install_shutdown_handlers() -> None:
 def main() -> None:
     if sys.argv[1:2] in (["stop"], ["unlock"], ["report"]):  # a console script installed before cli.py existed ends up here
         command(sys.argv[1:])
+    warm_ocr()
     install_shutdown_handlers()
     mcp.run()
 

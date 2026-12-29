@@ -353,8 +353,9 @@ site (`ctrl+Enter` in a multi-line editor, access keys) or autosave gets around 
   browser's address bar. A line break in `type_text` that goes out as a key counts as Return.
 - In browsers and Electron apps `F12` and `ctrl+shift+I/J/C/K` are refused: code in the console can press any button.
 - The list is read at the start; no tool can change it. `doctor` shows it.
-- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, 0.5-0.8 s for the first click that
-  needs OCR. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
+- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, about 1.1 s for a click that needs OCR
+  (measured on a busy machine). The first of those took 1.9 s; now the server loads the OCR model in the background when it starts
+  with this list, if the model is already downloaded. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
 - Checked in Chrome and GTK 3 on X11. On Wayland, Windows and macOS it is tested with mocks only.
 
 ### Journal of actions
