@@ -37,7 +37,8 @@ PACKAGES = {  # what: (apt, dnf, pacman)
     "grim": ("grim", "grim", "grim"),
     "gtk-launch": ("libgtk-3-bin", "gtk3", "gtk3"),
     "xdg-open": ("xdg-utils", "xdg-utils", "xdg-utils"),
-    "pyatspi": ("python3-pyatspi at-spi2-core", "python3-pyatspi at-spi2-core", "python-atspi at-spi2-core"),
+    "pyatspi": ("python3-pyatspi at-spi2-core", "python3-pyatspi at-spi2-core gobject-introspection",  # its DBus typelib
+                "python-atspi at-spi2-core"),
     "GTK": ("python3-gi gir1.2-gtk-3.0", "python3-gobject gtk3", "python-gobject gtk3"),
     "libGL": ("libgl1", "libglvnd-glx", "libglvnd"),  # OCR (opencv) does not load without it
 }
