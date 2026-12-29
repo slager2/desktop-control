@@ -19,5 +19,9 @@ What is in it, for those who took an early copy:
 - **Fewer tokens and turns**: `look="changed"`, `wait_for(until=...)`, `scroll(until="text")`, shorter tool descriptions.
 - Reading the screen (OCR) is about twice as fast.
 - The plugin now updates with releases, not with every commit.
+- Keys and drags wait longer for slow programs, and "no visible change" no longer sounds like a failure: file managers answered late,
+  and the agent repeated what had already worked.
+- `read_text` really reads long texts page by page. On Windows a button whose answer got lost is not pressed a second time.
+- What the agent types on X11 is marked for clipboard managers as not to be kept.
 - Limits you can switch on: apps and buttons closed to the agent, read-only mode, a journal, `desktop-control stop`.
 - Clicks on X11 take about 0.16 s instead of 0.52 s.

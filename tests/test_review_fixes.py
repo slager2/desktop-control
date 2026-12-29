@@ -268,3 +268,54 @@ def test_more_names_of_secrets(label):
 @pytest.mark.parametrize("label", ["Сидоров", "Код товара", "Postal code", "Номер карты пациента", "Ключевые слова", "Фраза дня"])
 def test_ordinary_fields_stay_ordinary(label):
     assert not atspi.SECRET.search(label)
+
+
+# ---------------- typing on X11 tells clipboard managers to forget it ----------------
+
+def test_x11_typing_marks_the_clipboard(monkeypatch):
+    made, b = [], X11Backend.__new__(X11Backend)
+
+    class Owner:
+        def __init__(self, offers, selection):
+            made.append((offers, selection))
+
+        def owns(self):
+            return True
+
+        def release(self):
+            made.append("released")
+    sets = []
+    monkeypatch.setattr(x11, "XClipOwner", Owner)
+    monkeypatch.setattr(b, "_x", lambda: object())
+    monkeypatch.setattr(b, "_combo", lambda c: made.append(c))
+    monkeypatch.setattr(b, "_active_class", lambda: '"gedit", "Gedit"')
+    monkeypatch.setattr(b, "wait_after_paste", lambda s: None)
+    monkeypatch.setattr(X11Backend, "_clip_get", staticmethod(lambda sel="clipboard": ("UTF8_STRING", b"old")))
+    monkeypatch.setattr(X11Backend, "_clip_set", staticmethod(lambda *a, **k: sets.append(a[0])))
+    b.type_text("Привет")
+    offers, sel = made[0]
+    assert sel == "clipboard" and offers["UTF8_STRING"] == "Привет".encode() and x11.SECRET_HINT in offers
+    assert made[1:] == ["ctrl+v", "released"] and sets == [b"old"]
+
+
+@pytest.mark.live
+def test_owner_on_a_real_display():
+    from desktop_control.clip_owner import ClipOwnerError
+    from desktop_control.x_clip import MAX_BYTES, XClipOwner
+    text = "Привет 😀".encode()
+    for sel in ("clipboard", "primary"):
+        o = XClipOwner({"UTF8_STRING": text, x11.SECRET_HINT: b"secret"}, sel)
+        targets = x11.run("xclip", "-selection", sel, "-o", "-t", "TARGETS").split()
+        assert {"UTF8_STRING", x11.SECRET_HINT, "TARGETS"} == set(targets)
+        assert X11Backend._clip_holds(text, sel) and o.owns()
+        X11Backend._clip_set(b"other", selection=sel)
+        time.sleep(0.1)
+        assert not o.owns()
+        o.release()
+        assert X11Backend._clip_holds(b"other", sel)
+    big = b"x" * MAX_BYTES
+    o = XClipOwner({"UTF8_STRING": big})
+    assert X11Backend._clip_holds(big, "clipboard")
+    o.release()
+    with pytest.raises(ClipOwnerError):
+        XClipOwner({"UTF8_STRING": big + b"x"})

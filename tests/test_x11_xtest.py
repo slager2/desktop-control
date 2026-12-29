@@ -54,9 +54,14 @@ class FakeX:
         return self.hint if w and w == self.active else None
 
 
+def no_owner(*a):
+    raise x11.ClipOwnerError("no display in tests")
+
+
 def backend(monkeypatch, fx=None):
     b = X11Backend.__new__(X11Backend)
     b._xl = fx or FakeX()
+    monkeypatch.setattr(x11, "XClipOwner", no_owner)  # the real one opens a display
     monkeypatch.setattr(x11.time, "sleep", lambda s: None)
     monkeypatch.setattr(x11, "xdo", lambda *a: b._xl.ev.append(("xdo",) + a))
     monkeypatch.setattr(x11, "run", lambda *a, **k: pytest.fail(f"no subprocess expected: {a}"))

@@ -14,6 +14,7 @@ without it and Return is pressed, which runs it deliberately. Send multi-line co
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.util
 import functools
@@ -36,6 +37,7 @@ from ..atspi_client import call as atspi_call
 from ..atspi_client import sys_py
 from ..clip_owner import ClipOwner, ClipOwnerError
 from ..keys import NAMED, PUNCT_NAMES, split
+from ..x_clip import XClipOwner
 from . import xlib
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line
 
@@ -676,7 +678,12 @@ class X11Backend(Backend):
         data = text.encode()
         sel = "primary" if legacy else "clipboard"  # save, use and restore the same selection
         saved = self._clip_get(sel)
-        self._clip_set(data, selection=sel)
+        owner = None
+        if self._x():  # clipboard managers forget what is marked; xclip cannot mark
+            with contextlib.suppress(ClipOwnerError, OSError, AttributeError):
+                owner = XClipOwner({"UTF8_STRING": data, "text/plain;charset=utf-8": data, SECRET_HINT: b"secret"}, sel)
+        if owner is None:
+            self._clip_set(data, selection=sel)
         try:
             if legacy:
                 self._combo("shift+Insert")
@@ -687,7 +694,9 @@ class X11Backend(Backend):
             # The server's paste_settle hook ends the wait early once the screen reacted (cap 0.6 s).
             self.wait_after_paste(0.6)
         finally:
-            self._clip_restore(saved, sel, lambda: self._clip_holds(data, sel))
+            self._clip_restore(saved, sel, owner.owns if owner else lambda: self._clip_holds(data, sel))
+            if owner:
+                owner.release()
 
     @staticmethod
     def _clip_holds(data: bytes, selection: str) -> bool:
