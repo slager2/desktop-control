@@ -54,7 +54,9 @@ REQ_ENV = {"env": os.environ}
 # "Spinning" or "Shipping". Plain "код" and "ключ" are left out on purpose: they would
 # hit "почтовый код" and "ключевые слова". "Секретарь" is a job, not a secret.
 SECRET = re.compile(r"password|passwd|парол|\bpin\b|\bпин(?:-?код\w*)?\b|passphrase|token|токен|secret(?!ar)|секрет(?!ар)|api[_ -]?key"
-                    r"|\botp\b|\btotp\b|\b2fa\b|\bcvv\b|\bcvc\b|одноразов|код подтверждения", re.IGNORECASE)
+                    r"|\botp\b|\btotp\b|\b2fa\b|\bcvv\b|\bcvc\b|одноразов|код подтверждения"
+                    r"|private key|(?:приватн|закрыт)\w* ключ|(?:seed|recovery|mnemonic)[ -]phrase|\bсид-?\s?фраз|мнемоническ\w* фраз"
+                    r"|(?:sms|verification|security|backup|recovery) code|код\w* из (?:смс|sms)|\b(?:смс|sms)-?\s?код|резервн\w* код", re.IGNORECASE)
 STATES = [
     ("focused", pyatspi.STATE_FOCUSED), ("checked", pyatspi.STATE_CHECKED),
     ("selected", pyatspi.STATE_SELECTED), ("expanded", pyatspi.STATE_EXPANDED),

@@ -624,7 +624,7 @@ def test_atspi_cyrillic_pin_secret():
     text = src.read_text(encoding="utf-8")
     ns: dict = {"re": re}
     # Extract and execute the real SECRET and _norm_app_parts definitions without requiring pyatspi
-    m_sec = re.search(r"^SECRET = .*?\n.*?\)$", text, re.M)
+    m_sec = re.search(r"^SECRET = .*?IGNORECASE\)$", text, re.M | re.S)
     assert m_sec
     exec(m_sec.group(0), ns)
     pat = ns["SECRET"]

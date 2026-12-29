@@ -1679,7 +1679,7 @@ class WaylandBackend(Backend):
     def paste_html(self, html: str, text: str, confirm=None) -> str:
         """Through the data-control helper the clipboard offers HTML and plain text at once. Without it
         wl-copy offers the HTML only, and the returned note warns about that."""
-        if not (self._has("wl-copy") and self._has("wl-paste")):
+        if not self._can_paste():
             raise BackendError(f"nothing pasted: HTML needs wl-clipboard ({INSTALL['wl-clipboard']})")
         app = self._active_app()
         if not app:

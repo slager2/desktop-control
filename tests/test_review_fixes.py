@@ -255,3 +255,16 @@ def test_the_rules_set_that_check(fake, monkeypatch):
 
 def test_backends_have_a_harmless_default():
     assert Backend.check_target() is None
+
+
+# ---------------- fields that hold a secret ----------------
+
+@pytest.mark.parametrize("label", ["Private key", "Приватный ключ", "Seed phrase", "Сид-фраза", "Мнемоническая фраза", "SMS code",
+                                   "Код из СМС", "СМС-код", "Verification code", "Security code", "Backup code", "Резервный код"])
+def test_more_names_of_secrets(label):
+    assert atspi.SECRET.search(label)
+
+
+@pytest.mark.parametrize("label", ["Сидоров", "Код товара", "Postal code", "Номер карты пациента", "Ключевые слова", "Фраза дня"])
+def test_ordinary_fields_stay_ordinary(label):
+    assert not atspi.SECRET.search(label)

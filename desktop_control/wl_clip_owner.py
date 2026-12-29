@@ -338,6 +338,7 @@ def serve() -> None:
                         null = os.open(os.devnull, os.O_RDWR)
                         os.dup2(null, 0)
                         os.dup2(null, 1)
+                        os.close(null)
     except (Refused, OSError) as e:
         print(f"error: {e if isinstance(e, Refused) else f'cannot talk to the compositor ({e})'}", flush=True)
     # let readers that already began finish; nobody waits for a kept helper
