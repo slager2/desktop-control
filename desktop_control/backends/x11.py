@@ -994,7 +994,9 @@ class X11Backend(Backend):
         own = bg_screen.isolate(argv, bg_screen.profiles_dir(), Path.home(), did, accessibility)
         if own is None:
             return None
-        bg_screen.browsers.append(spawn(*own, *targets))
+        p = spawn(*own, *targets)
+        bg_screen.browsers.append(p)
+        bg_screen.started(p, argv[0], own)
         return f"launched {argv[0]} with a profile of its own: the human's logins and tabs are not there"
 
     def _open_own(self, target: str) -> str:
@@ -1221,10 +1223,10 @@ class X11Backend(Backend):
             rows.append(("screenshot", img.size == (32, 32), f"mss, test capture {img.width}x{img.height}"))
         except Exception as e:
             rows.append(("screenshot", False, f"mss cannot capture the screen: {e}"))
-        rows.append(("input path", True, self.input_path() + ("" if self._x() else
-                     ": libX11/libXtst missing, display not opened or DESKTOP_X11_XDOTOOL=1")))
             if not self._x():
                 rows[0] = ("X11 session", False, f"{rows[0][2]}: this display does not answer")
+        rows.append(("input path", True, self.input_path() + ("" if self._x() else
+                     ": libX11/libXtst missing, display not opened or DESKTOP_X11_XDOTOOL=1")))
         if probe_mouse:
             rows.append(("mouse", *self._probe_mouse()))
         else:

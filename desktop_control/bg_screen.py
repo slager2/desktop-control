@@ -38,6 +38,10 @@ A11Y_LAUNCHERS = ("/usr/libexec/at-spi-bus-launcher", "/usr/lib/at-spi2-core/at-
                   "/usr/lib/at-spi-bus-launcher")
 FIREFOX_LIKE = re.compile(r"^(firefox|librewolf|waterfox|zen|floorp|thunderbird)(-(esr|bin|browser|beta|nightly|developer-edition))?$")
 START_TIMEOUT = 10.0
+START_CHECK = 1.5  # seconds a browser is watched after its start: without its sandbox Chrome gives up in under one
+SANDBOX_VAR = "DESKTOP_BROWSER_SANDBOX"
+SANDBOX_ADVICE = ("Use Firefox, or run the agent as a normal user on a machine that allows the sandbox. Only the human may switch it "
+                  f"off, where the container itself is the protection: {SANDBOX_VAR}=off in the settings of the MCP server")
 QUIT_TIME = 1.5  # seconds the programs get to end by themselves: Chrome writes its profile then
 BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -158,7 +162,33 @@ def isolate(argv: list[str], profiles: Path, home: Path, did: str = "", accessib
         flags = [f"--user-data-dir={folder}", "--password-store=basic", "--no-first-run", "--no-default-browser-check",
                  "--hide-crash-restore-bubble"]
         flags += ["--force-renderer-accessibility"] if accessibility else []
+        if os.environ.get(SANDBOX_VAR, "").strip().lower() == "off":
+            flags.append("--no-sandbox")
+        elif os.geteuid() == 0:
+            raise BackendError(f"{short or base} does not run as root with its sandbox on. {SANDBOX_ADVICE}")
+        if _shm_size() < 512 << 20:  # 64 MB in a container: pages would crash. It uses /tmp then
+            flags.append("--disable-dev-shm-usage")
     return whole[:at + 1] + flags + whole[at + 1:]  # right after the program: the rest may hold a "--"
+
+
+def started(p: subprocess.Popen, name: str, flags: list[str]) -> None:
+    """Raises if the browser ended at once: "launched" would be a lie. Code 0 is a launcher that has handed over."""
+    try:
+        code = p.wait(START_CHECK)
+    except subprocess.TimeoutExpired:
+        return
+    if code:
+        why = ""
+        if any(f.startswith("--user-data-dir=") for f in flags) and "--no-sandbox" not in flags:
+            why = f". In a container this is mostly its sandbox, which may not make namespaces there. {SANDBOX_ADVICE}"
+        raise BackendError(f"{name} ended at once (code {code}): there will be no window{why}")
+
+
+def _shm_size() -> int:
+    try:
+        return shutil.disk_usage("/dev/shm").total
+    except OSError:
+        return 0
 
 
 browsers: list[subprocess.Popen] = []  # started with a profile of ours; Chrome hides its environment from /proc
@@ -236,11 +266,9 @@ class Screen:
         dims = size(self.env)
         program = SERVERS[kind]
         manager = next((m for m in MANAGERS if shutil.which(m[0])), None)
-        if manager is None:
-            raise BackendError(f"{VAR} needs a window manager: sudo apt install metacity (or openbox)")
-        for p, pkg in (("dbus-daemon", "dbus"), ("xprop", "x11-utils")):
-            if not shutil.which(p):
-                raise BackendError(f"{VAR} needs {p}: sudo apt install {pkg}")
+        if manager is None or not all(shutil.which(p) for p in (program, "dbus-daemon", "xprop")):
+            gaps = deps.missing(kind, self.env)
+            raise BackendError(f"{VAR}={kind} needs {', '.join(gaps)}: {deps.advice(gaps)}")
         self.view = view.View(self.env) if watched else None
         self.kind = kind
         try:
