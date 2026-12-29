@@ -17,8 +17,8 @@ have the tools for that, do it that way: it is quicker and surer than the screen
    {"tool": "ui_click", "query": "Save"}])`. A query must fit exactly one element; `role` helps. Drop-down lists take
    `ui_set_text` with the text of the option. What is out of sight is scrolled to by itself.
 3. **Read the reply instead of looking again**: "appeared", "changed", "gone" and "the active window shows" are what the
-   window really shows now. No picture is needed to confirm it. A dialog that opened is listed with its buttons: answer it with
-   `ui_click(query=...)`. Take a picture (`look="auto"`, or `screenshot(changed=True)`) only when the words leave the result open.
+   window really shows now. No picture is needed to confirm it, so leave `look` out. A dialog that opened is listed with its
+   buttons: answer it with `ui_click(query=...)`. Take a picture (`look="auto"`, or `screenshot(changed=True)`) only when the words leave the result open.
    - "no visible change": the app may be slow. `wait_for(...)`, then look; never just repeat the action.
    - "WARNING", "NOT verified", "NOT pressed", "stale", "could not confirm": it did not happen or is not known. Look.
 4. **Done?** Say what you did, and what you did not check.

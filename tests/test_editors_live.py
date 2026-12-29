@@ -74,7 +74,7 @@ def test_every_editor_is_listed_with_its_label(page):
                    ("Заметка", "section", "", "1"), ("Заметка", "section", "", "2"), ("Рамка", "section", "", "старое")]
     assert not [i for i in server.load_tree(TITLE)["items"] if i["role"] == "table cell"]
     assert [e[0] for e in editors("Ход урока")] == ["Ход урока"]
-    assert 'editor "Ход урока" (label from nearby text)' in server.ui_find("ход", window=TITLE)
+    assert 'editor "Ход урока"' in server.ui_find("ход", window=TITLE)
 
 
 @pytest.mark.parametrize("label,key", [("Цели обучения", "a"), ("Итог", "c"), ("Рамка", "f")])

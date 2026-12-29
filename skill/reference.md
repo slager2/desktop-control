@@ -8,7 +8,7 @@ Read this when something does not go as `SKILL.md` says.
   `grid=True` adds a 100 px grid for aiming by pixels.
 - A full picture costs about 1400 tokens. `screenshot(changed=True)` and `look="changed"` send only what differs from your
   last picture; `x0..y1` and `window="active"` a part, in the coordinates of the full one.
-- `look="auto"`: words if the window can tell them, else the changed part. `look=True`: always the whole picture.
+- `look="auto"`: words if the window can tell them, else the changed part. `look="full"`: always the whole picture.
 - Numbers from `ui_find`, `find_text` and marks expire after any action. In a batch they mean the list from before it.
 
 ## Fields

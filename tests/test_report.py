@@ -88,7 +88,7 @@ def test_a_failed_batch_brings_a_picture(seen):
 
 def test_asked_for_a_picture_is_a_picture(seen):
     out = server.ui_click(query="Сохранить", look=True)
-    assert isinstance(out, list) and "appeared" not in out[0]
+    assert isinstance(out, list) and "appeared" in out[0]  # the words come with it: small text need not be zoomed
 
 
 def test_without_a_tree_a_batch_still_shows(fake):

@@ -81,7 +81,7 @@ NO_GUARD_NOTE = " (note: on this system the pause on human takeover does not wor
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 
-Look = bool | typing.Literal["auto", "changed"]  # the look parameter of the actions
+Look = bool | typing.Literal["auto", "changed", "full"]  # the look parameter of the actions; True is "full"
 
 READ_ONLY = read_only(sys.argv[1:], os.environ)  # the ACT tools do not exist, nothing presses or moves anything
 
@@ -237,13 +237,13 @@ def slim(schema, names: bool = False):
     ("title": "Look" for look) and defaults that mean "not given"."""
     if isinstance(schema, dict):
         if not names and schema.get("anyOf") == LOOK_SCHEMA:
-            return {"enum": [False, True, "auto", "changed"]}
+            return {"enum": [False, "auto", "changed", "full"]}  # True is taken too, but models ask for it out of habit
         return {k: slim(v, k == "properties" and not names) for k, v in schema.items()
                 if names or not (k == "title" or (k == "default" and (v is None or v is False or v == "")))}
     return [slim(v) for v in schema] if isinstance(schema, list) else schema
 
 
-LOOK_SCHEMA = [{"type": "boolean"}, {"enum": ["auto", "changed"], "type": "string"}]
+LOOK_SCHEMA = [{"type": "boolean"}, {"enum": ["auto", "changed", "full"], "type": "string"}]
 
 
 def tool(annotations: ToolAnnotations):
@@ -1014,10 +1014,8 @@ def after(look: Look, msg: str, marks: bool = False, judge: bool = True):
 
 def reply(msg: str, look: Look, was: dict | None, img: PILImage.Image | None = None, changed: bool = True, news: str = ""):
     """The end of an answer: what happened in words, and the picture that was asked for ("auto": only if words fail)."""
-    words = ""
-    if look in (False, "auto"):
-        words = told(was, changed, "new window" in news, look == "auto")
-        msg += f"; {words}" if words else ""
+    words = told(was, changed, "new window" in news, look == "auto")
+    msg += f"; {words}" if words else ""
     if not look or (look == "auto" and words):
         return msg
     return with_picture(msg, "changed" if look == "auto" else look, img)
@@ -1458,8 +1456,8 @@ def type_here(text: str, enter: bool = False) -> None:
 def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: Look = False,
           marks: bool = False):
     """Click at (x, y). button: left|right|middle; clicks: 1-3; modifiers: "ctrl", "shift+ctrl".
-    The reply says in words what changed. look="auto" adds a picture only if words cannot tell, True a whole one, "changed" the
-    changed part; marks=True numbers it for ui_click."""
+    The reply says in words what the window shows now, so leave look out. look="auto": a picture if words cannot tell (for a click
+    into a drawing, a map, a game), "changed": the changed part, "full": all; marks=True numbers it for ui_click."""
     check_xy((x, y))
     if button not in BUTTONS:
         raise BackendError(f"button: left, right or middle, not {button}")
@@ -2611,7 +2609,7 @@ def batch(actions: list[dict], look: Look = "auto"):
     [{"tool": "ui_set_text", "query": "Subject", "text": "Algebra"}, {"tool": "ui_click", "query": "Save"}].
     Steps: click, move_mouse, drag, scroll, type_text, key, focus_window, window_action, ui_click, ui_set_text, wait (seconds),
     wait_for (stops the batch if it waits in vain; 60 s in all). Name elements by query; an index means the list from before the batch.
-    The reply tells what changed in words, with a picture when words cannot tell or a step failed (look: as in click)."""
+    Leave look out: the reply tells in words what changed, and a picture comes by itself when words cannot tell or a step failed."""
     return run_steps(actions, look)[0]
 
 
