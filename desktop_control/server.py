@@ -1222,19 +1222,19 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         info += f"\n{what} ({crop[0]},{crop[1]})-({crop[2]},{crop[3]}), coordinates as on the full screenshot"
         info += covered if win else ""
     img = grab_view()
-    items = active = None
+    last, args = _state["shot"], (v, grid, marks, crop, win and win["id"])
+    if skip_if_unchanged and last and last[1] == args and same_frame(last[0], img) and (not marks or same_marks(last[3], win)):
+        return unchanged(bool(last[3]))
+    items = active = t = None
     listed = ""
     if marks:
         t, listed, active = load_marks(v, win)
         info += listed
         if t:
             items = t["items"]
-    last, args = _state["shot"], (v, grid, marks, crop, win and win["id"], listed)
-    _state["shot"] = (img, args)
-    if skip_if_unchanged and last and last[1] == args and same_frame(last[0], img):
-        at = f"; the cursor is now at {cursor_position()}" if getattr(backend(), "cursor_is_real", True) else ""
-        return ("the screen has not changed since the previous screenshot: no picture sent, its coordinates"
-                + (" and numbers" if items else "") + " are still valid" + at)
+    _state["shot"] = (img, args, listed, t)
+    if skip_if_unchanged and last and last[1:3] == (args, listed) and same_frame(last[0], img):
+        return unchanged(bool(items))
     if changed or _state["wins"] is not None:
         late_window_news()
     info += take_late_news().replace("; ", "\n", 1)
@@ -1247,6 +1247,22 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         saw(img, crop)
         return [info, render(grid, items, img, crop)]
     return with_picture(info, "changed" if changed and not marks else True, img, items, grid)
+
+
+def unchanged(numbers: bool) -> str:
+    at = f"; the cursor is now at {cursor_position()}" if getattr(backend(), "cursor_is_real", True) else ""
+    return ("the screen has not changed since the previous screenshot: no picture sent, its coordinates"
+            + (" and numbers" if numbers else "") + " are still valid" + at)
+
+
+def same_marks(t: dict | None, win: dict | None) -> bool:
+    """Do the numbers of the previous picture still stand: no action and no other list since, and the same window?"""
+    if t is None or _state["tree"] is not t:
+        return False
+    try:
+        return win is not None or find_window("")["id"] == t["win"]["id"]
+    except (BackendError, KeyError, TypeError):
+        return False
 
 
 def window_monitor(w: dict) -> int | None:

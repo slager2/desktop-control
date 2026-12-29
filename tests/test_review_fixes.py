@@ -27,3 +27,22 @@ def test_a_file_manager_gets_time_to_answer(kind):
 def test_no_change_is_said_without_a_verdict(fake):
     out = server.key("ctrl+shift+n")
     assert "no visible change within" in out and "may still be working" in out and "before repeating" in out
+
+
+# ---------------- screenshot: the cheap comparison first ----------------
+
+def test_the_same_screen_is_not_read_again_for_marks(fake, monkeypatch):
+    server.screenshot(marks=True)
+    monkeypatch.setattr(server, "load_marks", lambda *a, **k: pytest.fail("nothing changed: no tree, no OCR"))
+    assert "numbers are still valid" in server.screenshot(marks=True, skip_if_unchanged=True)
+
+
+def test_marks_are_read_again_after_an_action_or_a_window_switch(fake):
+    server.screenshot(marks=True)
+    server._state["tree"] = None
+    assert "numbers" in server.screenshot(marks=True, skip_if_unchanged=True) and server._state["tree"]
+    for w in fake.wins:
+        w["active"] = not w["active"]
+    fake.calls.clear()
+    server.screenshot(marks=True, skip_if_unchanged=True)
+    assert any(c[0] == "a11y_tree" for c in fake.calls)
