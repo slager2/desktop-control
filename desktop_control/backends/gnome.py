@@ -445,9 +445,11 @@ class GnomeBackend(WaylandBackend):
     def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
         if self._has_state():
             return self._do(window, action, *(box or (0, 0)))
-        calls = {"close": ("Close",), "minimize": ("Minimize",), "maximize": ("Maximize",), "move": ("Move",),
-                 "resize": ("Resize",), "restore": ("Unminimize" if window["hidden"] else "Unmaximize",)}[action]
-        if str(window["id"]).startswith("atspi:") or self._gnome_ext(*calls, str(window["id"]), *map(str, box or ())) is None:
+        method, args = {"close": "Close", "minimize": "Minimize", "maximize": "Maximize", "move": "Move", "resize": "MoveResize",
+                        "restore": "Unminimize" if window["hidden"] else "Unmaximize"}[action], box or ()
+        if action == "resize":  # its Resize also moves the window by the width of its shadow
+            args = (window["x"], window["y"], *args)
+        if str(window["id"]).startswith("atspi:") or self._gnome_ext(method, "--", str(window["id"]), *map(str, args)) is None:
             raise BackendError(f"GNOME gives other programs no way to {action} a window without an extension: nothing was "
                                f"done; {EXTENSION_HINT}")
 

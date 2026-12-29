@@ -308,6 +308,14 @@ def test_clipboard_tool(be, app):
         be.clip_read()
 
 
+@with_ext
+def test_html_is_offered_with_its_plain_text(be, app):
+    be.clip_write("mine")
+    assert be.paste_html("<b>жирный</b>", "жирный") == ""
+    assert app.wait("text")["t"] == "жирный"  # an entry takes the plain form
+    assert be.clip_read() == "mine"
+
+
 # ---------------- the human ----------------
 
 def test_our_own_input_is_not_the_human_and_the_humans_is(be, app, human):
@@ -406,7 +414,7 @@ def test_the_pointer_is_read_back(be, app, human):
 
 
 @with_ext
-def test_a_closed_app_is_black_and_out_of_reach(be, app):
+def test_a_closed_app_is_black_and_out_of_reach(be, app, human):
     other = App("секрет", "org.test.Closed", "-")
     try:
         w = next(x for x in be.windows() if x["title"] == "секрет")
@@ -429,6 +437,11 @@ def test_a_closed_app_is_black_and_out_of_reach(be, app):
         finally:
             overview("false")
             time.sleep(0.3)
+        human.ask("input", events=[["sym", 0xffe9, True], ["sym", 0xff09, True], ["sym", 0xff09, False], ["sleep", 0.4]])
+        try:  # alt+Tab shows previews too
+            assert set(be.grab(m["left"], m["top"], m["width"], m["height"]).get_flattened_data()) == {(0, 0, 0)}
+        finally:
+            human.ask("input", events=[["sym", 0xff1b, True], ["sym", 0xff1b, False], ["sym", 0xffe9, False]])
     finally:
         other.close()
 

@@ -324,7 +324,8 @@ def test_window_calls_still_works(be, monkeypatch):
     assert (w["id"], w["app"], w["active"]) == ("7", "app", True) and "unplaced" not in w
     be.window_do(w, "resize", (300, 200))
     be.focus(w)
-    assert calls[-2:] == [("Resize", "7", "300", "200"), ("Activate", "7")]
+    # not its Resize, which also moves the window by the width of its shadow
+    assert calls[-2:] == [("MoveResize", "--", "7", "1", "2", "300", "200"), ("Activate", "7")]
 
 
 def test_elements_of_a_window_at_200_percent(be, monkeypatch):
