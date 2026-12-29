@@ -369,6 +369,16 @@ class X11Backend(Backend):
         xl = self._xl
         return xl if xl is not None and xl.alive else None
 
+    def close(self) -> None:
+        """Let go of the connections (an X server takes 256 clients in all). What still uses this object goes through xdotool."""
+        if self._xl is not None:
+            self._xl.close()
+        tl = self._local()
+        if getattr(tl, "mss", None) is not None:
+            with contextlib.suppress(Exception):
+                tl.mss.close()
+            tl.mss = None
+
     def input_path(self) -> str:
         return "XTest (libXtst, in process)" if self._x() else "xdotool (subprocess)"
 

@@ -300,6 +300,8 @@ def backend() -> Backend:
 def set_backend(b: Backend | None) -> None:
     """Inject a backend (tests) and reset all cached state."""
     global _backend
+    if b is None and _backend is not None and hasattr(_backend, "close"):
+        _backend.close()
     _backend = b
     if b is not None:
         b.paste_settle = paste_settle

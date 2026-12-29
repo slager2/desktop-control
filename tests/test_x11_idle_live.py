@@ -72,3 +72,18 @@ def test_new_backends_open_no_more_connections(be):
     before = open_files()
     readers = [x11._idle_reader() for _ in range(10)]
     assert all(r() is not None for r in readers) and open_files() == before
+
+
+def test_a_backend_that_is_let_go_closes_its_connections(be):
+    def sockets():
+        return sum(os.path.realpath(f"/proc/self/fd/{f}").rpartition("/")[2].startswith("socket:") for f in os.listdir("/proc/self/fd"))
+
+    def once():
+        server.set_backend(None)
+        server.backend().windows()
+        server.screenshot()
+    once()
+    before = sockets()
+    for _ in range(5):
+        once()
+    assert sockets() == before
