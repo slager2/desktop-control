@@ -356,3 +356,25 @@ def test_a_scrollbar_that_moves_does_not_make_it_read_all(paged):
     paged.grab = grab
     server.scroll(400, 300, until="Chapter 9", amount=1)
     assert paged.looked[1][1] == 100 + server.SCROLL_KEEP
+
+
+def test_a_tree_that_follows_in_pieces_is_waited_for(paged, monkeypatch):
+    """Without OCR: the first change in the tree is not yet the whole new page."""
+    monkeypatch.setattr(OCR, "available", lambda: False)
+    late = {"at": 0, "polls": 0}
+
+    def tree(w, query="", role=""):
+        if paged.at != late["at"]:
+            late["polls"] += 1
+            if late["polls"] >= 4:
+                late["at"], late["polls"] = paged.at, 0
+        rows = [{"path": [n], "x": 200, "y": 60 + n * 100 - late["at"], "w": 100, "h": 20, "role": "label",
+                 "name": "Chapter 9" if n == 20 else f"row {n}"} for n in range(60)]
+        rows.append({"path": [99], "x": 0, "y": 0, "w": 9, "h": 9, "role": "label", "name": f"bar {late['polls'] > 0}"})
+        if late["polls"]:
+            rows[-1]["x"] = 1  # one piece has moved already
+        items = [r for r in rows if 60 <= r["y"] <= VIEW_H - 20 or r["path"] == [99]]
+        return {"window": "", "items": [r for r in items if query in r["name"]], "total": len(items)}
+    paged.a11y_tree = tree
+    out = server.scroll(400, 300, until="Chapter 9")
+    assert out.startswith("found"), out

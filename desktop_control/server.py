@@ -1451,7 +1451,8 @@ SCROLL_TIME = 30.0  # s for one scroll(until=...)
 SCROLL_STEP = 30  # notches between two looks at most
 SCROLL_KEEP = 64  # real pixels that two looks must have in common: a line of text is whole in one of them
 SCROLL_NOISE = 64  # px: a change no bigger than this square (caret, clock) or narrower than 24 px (a scrollbar) is no scrolling
-SCROLL_TREE = 1.0  # s: how long the accessibility tree gets to follow
+SCROLL_TREE = 2.0  # s: how long the accessibility tree gets to follow
+SCROLL_TREE_REST = 0.15  # s between two readings of it
 SCROLL_MORE = 0.8  # s: at the end, how long a page gets to load more
 
 
@@ -1525,12 +1526,16 @@ class Scroller:
 
     def tree_follows(self, was: list | None) -> None:
         """Without OCR the tree is all there is, and a browser updates it a moment after the picture."""
-        end = _wait_clock() + SCROLL_TREE
-        while was and self.places() == was:
+        end, last = _wait_clock() + SCROLL_TREE, was
+        while was:
+            now = self.places()
+            if now != was and now == last:  # it comes in pieces: two readings in a row must agree
+                return
             if _wait_clock() >= end:
                 self.gaps = True
                 return
-            rest(0.05)
+            last = now
+            rest(SCROLL_TREE_REST)
 
     def fresh(self, was: PILImage.Image, now: PILImage.Image, by: int, seen: S.Box) -> S.Box | None:
         """The strip of the pane that look `was`, which covered `seen`, did not show, with SCROLL_KEEP more: a line cut
