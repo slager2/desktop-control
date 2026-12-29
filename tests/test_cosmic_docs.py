@@ -120,7 +120,9 @@ def run_installer(tmp_path, tools=(), uinput=False, desktop="COSMIC"):
     release = tmp_path / "os-release"
     release.write_text("ID=ubuntu\n")
     deps_py = repo / "desktop_control/deps.py"
-    deps_py.write_text(deps_py.read_text(encoding="utf-8").replace("/etc/os-release", str(release)), encoding="utf-8")
+    deps = deps_py.read_text(encoding="utf-8").replace("/etc/os-release", str(release))
+    assert "ctypes.CDLL(name)" in deps
+    deps_py.write_text(deps.replace("ctypes.CDLL(name)", "pass"), encoding="utf-8")  # libGL: a Mac has none
     stub(bin_ / "uname", "echo Linux")
     stub(repo / ".venv" / "bin" / "python")
     for name in ("dirname", "mkdir", "ln", "cat"):

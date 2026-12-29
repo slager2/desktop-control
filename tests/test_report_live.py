@@ -1,4 +1,5 @@
 """Replies in words, lists, elements out of sight and recipes in real programs (X11, hidden display)."""
+import os
 import shutil
 import subprocess
 import sys
@@ -7,6 +8,8 @@ import time
 import pytest
 
 from desktop_control import server
+from desktop_control.backends.base import BackendError
+from desktop_control.backends.x11 import A11Y_ENV
 
 pytestmark = [pytest.mark.live, pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("xclip"), reason="X11 only")]
 CHROME = shutil.which("google-chrome") or shutil.which("chromium")
@@ -56,10 +59,21 @@ def page(tmp_path):
     server.set_backend(None)
     (tmp_path / "p.html").write_text(PAGE, encoding="utf-8")
     p = subprocess.Popen([CHROME, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", "--password-store=basic",
-                          f"--user-data-dir={tmp_path}/profile", (tmp_path / "p.html").as_uri()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                          # no "Chrome is outdated" bubble: it takes the keyboard focus a second after the start
+                          "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT",
+                          f"--user-data-dir={tmp_path}/profile", (tmp_path / "p.html").as_uri()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env={**os.environ, **A11Y_ENV})  # what launch() sets: without it Chrome stays out of the tree on a CI runner
     opened("dc-page")
     server.focus_window("dc-page")
-    time.sleep(1)
+    end = time.monotonic() + 25
+    while True:
+        try:
+            if server.load_tree("dc-page", "Имя")["items"]:
+                break
+        except BackendError:
+            pass
+        assert time.monotonic() < end, "Chrome did not show the page in the accessibility tree in 25 s"
+        time.sleep(0.3)
     yield
     p.terminate()
     p.wait(10)

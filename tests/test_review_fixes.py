@@ -1,6 +1,7 @@
 """Defects found by an outside review of 0.3.0, one test or more for each."""
 import asyncio
 import signal
+import sys
 import threading
 import time
 
@@ -303,6 +304,7 @@ def test_x11_typing_marks_the_clipboard(monkeypatch):
 
 
 @pytest.mark.live
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the X11 clipboard")
 def test_owner_on_a_real_display():
     from desktop_control.clip_owner import ClipOwnerError
     from desktop_control.x_clip import MAX_BYTES, XClipOwner
