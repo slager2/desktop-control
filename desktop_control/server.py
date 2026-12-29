@@ -1523,8 +1523,23 @@ class Scroller:
                 return
             rest(0.05)
 
-    def look(self, frame: PILImage.Image) -> dict | None:
-        """The text as an element list, or None."""
+    def fresh(self, was: PILImage.Image, now: PILImage.Image, by: int, seen: S.Box) -> S.Box | None:
+        """The strip of the pane that look `was`, which covered `seen`, did not show, with SCROLL_KEEP more: a line cut
+        there is whole here. None if the rest is not the old content moved `by` pixels, a scrollbar aside: read it all."""
+        x0, y0, x1, y1 = self.pane
+        dx, dy = (by, 0) if self.sideways else (0, by)
+        first, last = (x0, y0, x1 - dx, y1 - dy), (x0 + dx, y0 + dy, x1, y1)
+        a, b = (first, last) if self.reverse else (last, first)
+        d = ImageChops.difference(was.crop(a), now.crop(b)).getbbox()
+        if S.union([seen, a]) != seen or (d and (self.sideways or d[2] - d[0] >= 24)):
+            return None
+        more = by + (max(SCROLL_KEEP, 14 * len(self.text)) if self.sideways else SCROLL_KEEP)
+        if self.sideways:
+            return (x0, y0, min(x1, x0 + more), y1) if self.reverse else (max(x0, x1 - more), y0, x1, y1)
+        return (x0, y0, x1, min(y1, y0 + more)) if self.reverse else (x0, max(y0, y1 - more), x1, y1)
+
+    def look(self, frame: PILImage.Image, new: S.Box | None = None) -> dict | None:
+        """The text as an element list, or None. new: OCR needs to read only this part."""
         p = self.pane or (0, 0, self.box[2], self.box[3])
         region = self.box[0] + p[0], self.box[1] + p[1], p[2] - p[0], p[3] - p[1]
         error = "no window here"
@@ -1541,6 +1556,8 @@ class Scroller:
             if error:
                 raise BackendError(f"cannot look for the text: accessibility tree: {error}, and OCR is not installed")
             return None
+        p = new or p
+        region = self.box[0] + p[0], self.box[1] + p[1], p[2] - p[0], p[3] - p[1]
         items, total = ocr_items(self.text, region, img=frame.crop(p))
         win = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0}
         return {"win": win, "items": items, "total": total, "window": "screen (OCR)"} if items else None
@@ -1576,9 +1593,9 @@ class Scroller:
         keep = max(SCROLL_KEEP, 14 * len(self.text)) if self.sideways else SCROLL_KEEP
         return way[0], max(way[1], length - way[0]) >= min(keep, length // 2)
 
-    def steady(self, frame: PILImage.Image) -> dict | None:
+    def steady(self, frame: PILImage.Image, new: S.Box | None) -> dict | None:
         """The match, looked up again while the pane or the match itself still moves."""
-        t = self.look(frame)
+        t = self.look(frame, new)
         for _ in range(5):
             if t is None:
                 break
@@ -1602,6 +1619,7 @@ class Scroller:
         if t:
             return t, f'"{self.text}" is already on the screen, nothing was scrolled'
         n, why, notch = 1, "", 0.0
+        seen: S.Box = (0, 0, *frame.size)  # what the last look covered
         while not why:
             if self.turned[0] >= self.cap:
                 why = "stopped at the amount after {way}"
@@ -1629,9 +1647,10 @@ class Scroller:
                 continue
             self.gaps = self.gaps or not went[1]
             self.turned[0] += n
-            frame = now
+            new = self.fresh(frame, now, went[0], seen) if went[1] and went[0] else None
+            frame, seen = now, self.pane
             self.tree_follows(was)
-            t = self.steady(frame)
+            t = self.steady(frame, new)
             if t:
                 return t, f'found "{self.text}" after {{way}}'
             if went[0]:

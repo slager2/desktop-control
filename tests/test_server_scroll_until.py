@@ -323,3 +323,36 @@ def test_a_tree_that_follows_late_is_waited_for(paged, monkeypatch):
     out = server.scroll(400, 300, until="Chapter 9")
     assert out.startswith("found") and 0 < 2500 - paged.at < 540
     assert server._state["tree"]["items"][0]["y"] == 2500 - paged.at + 60 - paged.at % 7
+
+
+def test_after_a_turn_only_the_new_strip_is_read(paged):
+    server.scroll(400, 300, until="Chapter 9", amount=1)
+    assert [h for _, h in paged.looked] == [VIEW_H, 100 + server.SCROLL_KEEP]
+
+
+def test_going_up_the_new_strip_is_at_the_top(paged):
+    paged.at = 3000
+    text_at(paged, 2930)
+    assert server.scroll(400, 300, "up", until="Chapter 9").startswith("found") and paged.looked[1][1] == 100 + server.SCROLL_KEEP
+
+
+def test_a_text_that_loads_late_in_the_old_part_is_read_too(paged):
+    real = paged.scroll
+
+    def scroll(*a):
+        real(*a)
+        text_at(paged, 300)  # was on the screen all the time, empty
+    paged.scroll = scroll
+    assert server.scroll(400, 300, until="Chapter 9").startswith('found "Chapter 9" after scrolling down×1 ')
+
+
+def test_a_scrollbar_that_moves_does_not_make_it_read_all(paged):
+    real = paged.grab
+
+    def grab(left, top, w, h):
+        img = real(0, 0, VIEW_W, VIEW_H)
+        img.paste("gray", (788, 60 + paged.at // 11, 800, 100 + paged.at // 11))
+        return img.crop((left, top, left + w, top + h))
+    paged.grab = grab
+    server.scroll(400, 300, until="Chapter 9", amount=1)
+    assert paged.looked[1][1] == 100 + server.SCROLL_KEEP
