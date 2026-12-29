@@ -951,8 +951,9 @@ def load_tree(window: str, query: str = "", role: str = "") -> dict:
     return _state["tree"]
 
 
-def ocr_items(query: str = "", region: tuple[int, int, int, int] | None = None, limit: int = 150) -> tuple[list[dict], int]:
-    """OCR the current view (or a real-pixel region) into tree-like items with real coordinates.
+def ocr_items(query: str = "", region: tuple[int, int, int, int] | None = None, limit: int = 150,
+              img: PILImage.Image | None = None) -> tuple[list[dict], int]:
+    """OCR the current view (or a real-pixel region; img: its picture, already taken) into tree-like items with real coordinates.
     Returns (items, total matches)."""
     v = view()
     if region:
@@ -960,7 +961,7 @@ def ocr_items(query: str = "", region: tuple[int, int, int, int] | None = None, 
     else:
         left, top, w, h = v["left"], v["top"], v["w"], v["h"]
     left, top, w, h = clamp(left, top, w, h)  # boxes are relative to what was actually grabbed
-    boxes = OCR.read(backend().grab(left, top, w, h))
+    boxes = OCR.read(img or backend().grab(left, top, w, h))
     if query:
         boxes = OCR.find(boxes, query)
     items = [{"path": "", "role": "text", "name": b["text"], "states": [], "ocr": True, "score": b["score"],
@@ -1413,17 +1414,233 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: Look = False, path: list[list
 
 
 @tool(ACT)
-def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: Look = False, marks: bool = False):
-    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches.
-    look=True returns a screenshot after; marks=True numbers it for ui_click."""
+def scroll(x: int, y: int, direction: str = "down", amount: int | None = None, look: Look = False, marks: bool = False,
+           until: str = ""):
+    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches (default 5).
+    look=True returns a screenshot after; marks=True numbers it for ui_click.
+    until: scroll until this text is on the screen and number it for ui_click; amount is then the most to turn (default 100,
+    up to 200). If it is not found the reply says why it stopped: the end, the amount or 30 s."""
     check_xy((x, y))
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
+    check_scroll(until, marks)
+    if until and not cheap_frames():
+        raise BackendError("scroll: until is not possible on this system, a picture takes too long here: scroll and look")
     fly_to(*real(x, y))
     before("scroll", point=(x, y))
-    amount = max(1, min(amount, 30))
+    if until:
+        return scroll_until(x, y, direction, max(1, min(amount or SCROLL_CAP, SCROLL_MOST)), until, look)
+    amount = max(1, min(5 if amount is None else amount, 30))
     backend().scroll(*real(x, y), direction, amount)
     return after(look, f"scrolled {direction}×{amount} at {x},{y}", marks)
+
+
+SCROLL_CAP, SCROLL_MOST = 100, 200  # notches of scroll(until=...): default and limit
+SCROLL_TIME = 30.0  # s for one scroll(until=...)
+SCROLL_STEP = 30  # notches between two looks at most
+SCROLL_KEEP = 64  # real pixels that two looks must have in common: a line of text is whole in one of them
+SCROLL_NOISE = 64  # px: a change no bigger than this square (caret, clock) or narrower than 24 px (a scrollbar) is no scrolling
+SCROLL_TREE = 1.0  # s: how long the accessibility tree gets to follow
+SCROLL_MORE = 0.8  # s: at the end, how long a page gets to load more
+
+
+def check_scroll(until: str = "", marks: bool = False, **_) -> None:
+    if until and not until.strip():
+        raise BackendError("scroll: until is empty")
+    if until and marks:
+        raise BackendError("scroll: until numbers what it finds, give it without marks")
+
+
+def scroll_until(x: int, y: int, direction: str, cap: int, text: str, look: Look):
+    """scroll(until=text), after before(). An error on the way says how far it got."""
+    turned = [0]
+
+    def way() -> str:
+        return f"scrolling {direction}×{turned[0]} at {x},{y}"
+    try:
+        t, msg = Scroller(*real(x, y), direction, cap, text, turned).run()
+    except STOP.Halt as e:
+        e.done = way()
+        raise
+    except BackendError as e:
+        raise type(e)(f"{e}; stopped after {way()}") from e
+    if t is None:
+        msg = f'"{text}" not found: ' + msg.replace("{way}", way())
+        if _state["batch"]:
+            raise BackendError(after(False, msg, judge=False))
+        JOURNAL.fail(BackendError(msg))
+        return after(look, msg, judge=False)
+    out = after(look, msg.replace("{way}", way()), judge=False)
+    found = "\n" + format_tree(t)
+    if not _state["batch"]:
+        _state["tree"] = t
+    return [out[0] + found, *out[1:]] if isinstance(out, list) else out + found
+
+
+class Scroller:
+    """Turns the wheel and looks, so that every part of the pane is in some look: two looks in a row must have
+    SCROLL_KEEP pixels in common, which the frames themselves prove (settle.shift). If they do not, it goes back and
+    turns less. The looks read the very frames that were compared."""
+
+    def __init__(self, x: int, y: int, direction: str, cap: int, text: str, turned: list[int]):
+        self.x, self.y, self.direction, self.cap, self.text, self.turned = x, y, direction, cap, text, turned
+        self.back = {"up": "down", "down": "up", "left": "right", "right": "left"}[direction]
+        self.sideways, self.reverse = direction in ("left", "right"), direction in ("up", "left")
+        here = backend().windows_at(x, y)
+        self.win = next((w for w in backend().windows() if here and w["id"] == here[0]["id"]), None)
+        v = view()
+        self.box = v["left"], v["top"], v["w"], v["h"]
+        if self.win:
+            RULES.check_window(self.win)
+            w = self.win
+            x0, y0 = max(v["left"], w["x"]), max(v["top"], w["y"])
+            x1, y1 = min(v["left"] + v["w"], w["x"] + w["w"]), min(v["top"] + v["h"], w["y"] + w["h"])
+            if x0 <= x < x1 and y0 <= y < y1:
+                self.box = x0, y0, x1 - x0, y1 - y0
+        self.box = clamp(*self.box)
+        self.ocr = OCR.available()
+        self.pane: S.Box | None = None  # the part of self.box that scrolls, once known
+        self.gaps = False  # some two looks could not be proved to overlap
+
+    def grab(self) -> PILImage.Image:
+        return backend().grab(*self.box)
+
+    def places(self, query: str = "") -> list | None:
+        """Where the tree says its elements are; None if it cannot be read."""
+        try:
+            return [(i.get("path"), i.get("x"), i.get("y")) for i in backend().a11y_tree(self.win, query)["items"]]
+        except BackendError:
+            return None
+
+    def tree_follows(self, was: list | None) -> None:
+        """Without OCR the tree is all there is, and a browser updates it a moment after the picture."""
+        end = _wait_clock() + SCROLL_TREE
+        while was and self.places() == was:
+            if _wait_clock() >= end:
+                self.gaps = True
+                return
+            rest(0.05)
+
+    def look(self, frame: PILImage.Image) -> dict | None:
+        """The text as an element list, or None."""
+        p = self.pane or (0, 0, self.box[2], self.box[3])
+        region = self.box[0] + p[0], self.box[1] + p[1], p[2] - p[0], p[3] - p[1]
+        error = "no window here"
+        if self.win:
+            try:
+                r = backend().a11y_tree(self.win, self.text)
+                items = [i for i in r["items"] if in_region(i, region)]
+                if items:
+                    return {"win": self.win, "items": items, "total": len(items), "window": r.get("window") or self.win["title"]}
+                error = ""
+            except BackendError as e:
+                error = str(e)
+        if not self.ocr:
+            if error:
+                raise BackendError(f"cannot look for the text: accessibility tree: {error}, and OCR is not installed")
+            return None
+        items, total = ocr_items(self.text, region, img=frame.crop(p))
+        win = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0}
+        return {"win": win, "items": items, "total": total, "window": "screen (OCR)"} if items else None
+
+    @unseen
+    def turn(self, direction: str, n: int) -> PILImage.Image:
+        """n notches; the frame once the pane is quiet."""
+        check_cancel()
+        guard()
+        start = self.grab()
+        backend().scroll(self.x, self.y, direction, n)
+        acted()
+        r = S.wait_for_settle(self.grab, start, S.PROFILES["scroll"], clock=_settle_clock, sleep=settle_sleep)
+        return r.frame or self.grab()
+
+    def moved(self, a: PILImage.Image, b: PILImage.Image) -> tuple[int, bool] | None:
+        """(how far the content went from look a to look b, whether they overlap enough); None: it stayed."""
+        d = ImageChops.difference(a, b).getbbox()
+        if d is None:
+            return None
+        w, h = d[2] - d[0], d[3] - d[1]
+        pair = (b, a) if self.reverse else (a, b)
+        way = S.shift(*pair, sideways=self.sideways)
+        if not way or not way[0]:  # judge by what scrolls alone: what stands around it proves nothing
+            pane = S.union([d, self.pane or d])
+            way = S.shift(*(i.crop(pane) for i in pair), sideways=self.sideways)
+            if (way and way[0] == 0) or w * h <= SCROLL_NOISE ** 2 or (h if self.sideways else w) < 24:
+                return None
+        self.pane = S.union([d, *([self.pane] if self.pane else [])])
+        if way is None:
+            return 0, False
+        length = w if self.sideways else h
+        keep = max(SCROLL_KEEP, 14 * len(self.text)) if self.sideways else SCROLL_KEEP
+        return way[0], max(way[1], length - way[0]) >= min(keep, length // 2)
+
+    def steady(self, frame: PILImage.Image) -> dict | None:
+        """The match, looked up again while the pane or the match itself still moves."""
+        t = self.look(frame)
+        for _ in range(5):
+            if t is None:
+                break
+            rest(0.1)
+            now = self.grab()
+            tree = t["win"]["id"]
+            if same_frame(now.crop(self.pane), frame.crop(self.pane)) and (
+                    not tree or self.places(self.text)[:1] == [(t["items"][0]["path"], t["items"][0].get("x"), t["items"][0].get("y"))]):
+                break
+            frame, t = now, self.look(now) or t
+        return t
+
+    def run(self) -> tuple[dict | None, str]:
+        """(the match or None, the reply with {way} for how far it went)."""
+        start = _wait_clock()
+        backend().move(self.x, self.y)  # a row lights up under the pointer: before the first look, not after it
+        acted()
+        rest(0.1)
+        frame = self.grab()
+        t = self.look(frame)
+        if t:
+            return t, f'"{self.text}" is already on the screen, nothing was scrolled'
+        n, why, notch = 1, "", 0.0
+        while not why:
+            if self.turned[0] >= self.cap:
+                why = "stopped at the amount after {way}"
+                break
+            if _wait_clock() - start >= SCROLL_TIME:
+                why = f"stopped after {SCROLL_TIME:g} s and {{way}}: call again to go on from here"
+                break
+            n = min(n, self.cap - self.turned[0])
+            was = None if self.ocr else self.places()
+            now = self.turn(self.direction, n)
+            went = self.moved(frame, now)
+            if went is None:  # the end, or a page that loads more
+                nap(SCROLL_MORE)
+                now = self.grab()
+                went = self.moved(frame, now)  # an app that was slow to react
+                if went is None:
+                    now = self.turn(self.direction, n)
+                    went = self.moved(frame, now)
+                if went is None:
+                    why = "reached the end after {way}" if self.turned[0] else f"nothing scrolls {self.direction} there"
+                    break
+            if not went[1] and n > 1:  # too far to be sure: back, and by less, compared with the same look again
+                self.turn(self.back, n)
+                n = max(1, n // 2)
+                continue
+            self.gaps = self.gaps or not went[1]
+            self.turned[0] += n
+            frame = now
+            self.tree_follows(was)
+            t = self.steady(frame)
+            if t:
+                return t, f'found "{self.text}" after {{way}}'
+            if went[0]:
+                notch = max(notch, went[0] / n)  # the last turn before the end is a short one
+                length = self.pane[2] - self.pane[0] if self.sideways else self.pane[3] - self.pane[1]
+                n = max(1, min(SCROLL_STEP, int(min(0.75 * length, length - SCROLL_KEEP) / notch)))
+        if self.gaps:
+            why += ". It may have been passed: the content moved too far or changed between two looks"
+        if not self.ocr:
+            why += ". Looked in only the accessibility tree: OCR is not installed"
+        return None, why
 
 
 # ================= tools: keyboard =================
@@ -2228,6 +2445,8 @@ def check_batch(actions) -> None:
                 W.check(*(args.get(k) for k in ("window", "action", "x", "y", "width", "height")))
             elif name == "wait_for":
                 check_wait_for(**args)
+            elif name == "scroll":
+                check_scroll(**args)
         except BackendError as e:
             raise BackendError(f"{where} ({name}): {e}: nothing was done")
 

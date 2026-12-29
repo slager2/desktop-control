@@ -370,3 +370,45 @@ class QuietWatch:
             self.moves = [*self.moves[-50:], (t, d)]
             self.since, self.t_since, d = frame, t, None
         return t - self.t_moved >= QUIET_S - 1e-6 or (d is None and t - self.t_since >= QUIET_S - 1e-6)
+
+
+# ---------------- scroll(until=...) ----------------
+
+STRIPS = 8  # a pane is compared in strips: a scrollbar or a video spoils only its own
+STRIP_W = 16  # ... each reduced to this many pixels per row
+SHIFT_ROWS = 12  # rows that must agree
+
+
+def shift(a: Image.Image, b: Image.Image, sideways: bool = False) -> tuple[int, int] | None:
+    """How far the content moved up (sideways: to the left) from frame a to frame b, as (pixels, rows from the first to
+    the last one found in both frames). (0, ...): nearly all of it stayed. None: nothing recognizable is in both frames.
+    Rows are matched as they are, and only those that occur once in each frame."""
+    if a.size != b.size:
+        return None
+    if sideways:
+        a, b = (i.transpose(Image.Transpose.TRANSPOSE) for i in (a, b))
+    votes: dict[int, list[int]] = {}  # way -> rows of b
+    rows = 0
+    w, h = a.size
+    for n in range(STRIPS):
+        box = (w * n // STRIPS, 0, w * (n + 1) // STRIPS, h)
+        if box[2] <= box[0]:
+            continue
+        found = []
+        for img in (a, b):
+            data = img.crop(box).convert("L").resize((STRIP_W, h), Image.Resampling.BOX).tobytes()
+            once: dict[bytes, int] = {}
+            for y in range(h):
+                row = data[y * STRIP_W:(y + 1) * STRIP_W]
+                if max(row) - min(row) > 8:  # an even row says nothing
+                    once[row] = -1 if row in once else y
+            found.append({r: y for r, y in once.items() if y >= 0})
+        rows += len(found[1])
+        for row, y in found[1].items():
+            if row in found[0]:
+                votes.setdefault(found[0][row] - y, []).append(y)
+    ways = sorted(((len(ys), d) for d, ys in votes.items() if d > 0), reverse=True)
+    if ways and ways[0][0] >= SHIFT_ROWS and (len(ways) == 1 or ways[0][0] >= 2 * ways[1][0]):
+        ys = votes[ways[0][1]]
+        return ways[0][1], max(ys) - min(ys) + 1
+    return (0, h) if len(votes.get(0, ())) >= max(SHIFT_ROWS, 0.8 * rows) else None
