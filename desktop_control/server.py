@@ -219,6 +219,8 @@ def tool(annotations: ToolAnnotations):
                 return run(*args, **kwargs)
 
         def run(*args, **kwargs):
+            if not READ_ONLY:
+                SCREEN.let_go()
             note_call()
             if CURSOR.on:  # it must know the display before the first action
                 with contextlib.suppress(Exception):  # the tool itself says what is wrong with the backend
@@ -2576,7 +2578,7 @@ def install_shutdown_handlers() -> None:
 
 
 def main() -> None:
-    if sys.argv[1:2] in (["stop"], ["unlock"], ["report"]):  # a console script installed before cli.py existed ends up here
+    if sys.argv[1:2] in (["stop"], ["unlock"], ["view"], ["report"]):  # a console script installed before cli.py existed ends up here
         command(sys.argv[1:])
     install_shutdown_handlers()
     mcp.run()

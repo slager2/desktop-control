@@ -184,6 +184,13 @@ class XDisplay:
         raw = bytes(buf)
         return {i * 8 + b for i in range(32) for b in range(8) if raw[i] >> b & 1}
 
+    def pressed_buttons(self) -> list[int]:
+        """Mouse buttons 1-5 down right now."""
+        w, i, mask = Window(), c_int(), c_uint()
+        with self.lock:
+            self.x11.XQueryPointer(self.dpy, self.root, byref(w), byref(w), byref(i), byref(i), byref(i), byref(i), byref(mask))
+        return [b for b in range(1, 6) if mask.value >> (7 + b) & 1]
+
     def modifier_keycodes(self) -> set[int]:
         out = set()
         for name in ALL_MOD_KEYSYMS:
