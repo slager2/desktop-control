@@ -1619,6 +1619,7 @@ class WaylandBackend(Backend):
                 ([["--", plan[0][1]]] if plan[0][0] == "text" else []) + ([["-k", "Return"]] if enter else []))
             for args in calls:
                 self.check_stop()
+                self.check_target()
                 tail = [] if "--" in args else WTYPE_FLUSH  # a call that ends with a key press
                 self._run("wtype", *args, *tail, timeout=max(10, len(text) / 20))
             return

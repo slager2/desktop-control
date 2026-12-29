@@ -245,6 +245,7 @@ class AppRules:
         self.attached = be
         raw = {name: getattr(be, name) for name in WRAPPED}
         self.raw_ids = raw["window_ids"]
+        be.check_target = self.check_active
 
         def windows():
             rows = raw["windows"]()

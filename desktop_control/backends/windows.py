@@ -538,6 +538,7 @@ class WindowsBackend(Backend):
             groups.append((("vk", VK_RETURN, False), ("vk", VK_RETURN, True)))
         for specs in batch_groups(groups):
             self.check_stop()
+            self.check_target()
             self._send_specs(specs)
             time.sleep(0.005)
 

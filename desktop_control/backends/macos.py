@@ -478,6 +478,7 @@ class MacBackend(Backend):
         shift = MOD_FLAG["shift"]
         for kind, chunk in text_plan(text):
             self.check_stop()
+            self.check_target()
             if kind == "text":
                 send(chunk)
             elif kind == "tab":

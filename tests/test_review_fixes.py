@@ -219,3 +219,39 @@ def test_the_focus_check_reads_no_text(monkeypatch):
         monkeypatch.setattr(b, "_atspi", lambda w, mode, *a: seen.append((mode, *a)) or {"states": ["focused"]}, raising=False)
         assert b.a11y_focused({}, {"path": "0.1", "role": "entry", "name": "Тема", "ref": "/r"})["states"] == ["focused"]
     assert seen == [("field", "0.1", "entry", "Тема", "/r", "brief")] * 2
+
+
+# ---------------- app rules between pieces of text ----------------
+
+def test_wtype_looks_at_the_target_between_pieces(monkeypatch):
+    ran, b = [], object.__new__(WaylandBackend)
+    monkeypatch.setattr(b, "_use_wtype", lambda: True, raising=False)
+    monkeypatch.setattr(b, "terminal_paste_combo", lambda: None, raising=False)
+    monkeypatch.setattr(b, "_has_data_control", lambda: False, raising=False)
+    monkeypatch.setattr(b, "_has", lambda t: False, raising=False)
+    monkeypatch.setattr(b, "_run", lambda *a, **k: ran.append(a), raising=False)
+
+    def check():
+        if ran:
+            raise BackendError("the window is closed to the agent")
+    b.check_target = check
+    with pytest.raises(BackendError, match="closed to the agent"):
+        b.type_text("one\ttwo\tthree")
+    assert len(ran) == 1
+
+
+def test_the_rules_set_that_check(fake, monkeypatch):
+    from desktop_control import app_rules
+    r = app_rules.AppRules({"DESKTOP_DENY_APPS": "keepassxc"})
+    r.attach(fake)
+    monkeypatch.setattr(r, "active_app", lambda: "keepassxc")
+    with pytest.raises(BackendError):
+        fake.check_target()
+    fake.wins[0]["app"] = "keepassxc"
+    fake.windows()
+    with pytest.raises(BackendError):
+        fake.window_maximized(fake.wins[0])
+
+
+def test_backends_have_a_harmless_default():
+    assert Backend.check_target() is None

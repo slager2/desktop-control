@@ -260,6 +260,10 @@ class Backend(ABC):
     # sequence that takes long (key combos, wheel notches, chunks of text).
     check_stop = staticmethod(lambda: None)
 
+    # Set by the app rules: raises when the active window is closed to the agent. Backends call it between the
+    # pieces of a long text, because a Tab or a popup may have moved the focus.
+    check_target = staticmethod(lambda: None)
+
     probe_allowed = True  # the server: doctor must not move the pointer now, whatever the environment says
 
     def may_probe(self) -> bool:
