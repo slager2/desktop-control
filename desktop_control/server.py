@@ -78,6 +78,8 @@ NO_GUARD_NOTE = " (note: on this system the pause on human takeover does not wor
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 
+Look = bool | typing.Literal["changed"]  # the look parameter of the actions
+
 READ_ONLY = read_only(sys.argv[1:], os.environ)  # the ACT tools do not exist, nothing presses or moves anything
 
 mcp = FastMCP(
@@ -91,7 +93,8 @@ mcp = FastMCP(
         "(marks=True numbers clickable elements, from the accessibility tree or OCR, so you can "
         "`ui_click` them). Every x/y is in pixels of the latest screenshot. Prefer accessibility "
         "actions (`ui_find`, `ui_click`, `ui_set_text`); for apps without a tree use `find_text` (OCR) "
-        "or pixel clicks; `zoom` reads small text; look=True returns a screenshot after an action; "
+        "or pixel clicks; `zoom` reads small text; look=True returns a screenshot after an action, "
+        "look=\"changed\" only the part that differs from your last picture (cheaper, same coordinates); "
         "`batch` chains sure steps. If a tool says the human took over, stop and ask before `resume`. "
         "Never type passwords, card numbers or one-time codes, never solve CAPTCHAs, and confirm "
         "before sending, posting, buying or deleting anything."
@@ -114,7 +117,7 @@ _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
 _FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "last_pos": None,
-          "kind": None, "before": None, "noise": None, "frame": None, "shot": None,
+          "kind": None, "before": None, "noise": None, "frame": None, "shot": None, "seen": None,
           "wins": None, "titles": {}, "late": "", "wins_slow": 0,
           "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None,
           "released": False}
@@ -198,7 +201,9 @@ def mcp_wrapper(call):
         fut = _worker.submit(job)
         try:
             return await asyncio.wrap_future(fut)
-        except BaseException:
+        except BaseException as e:
+            if not isinstance(e, Exception):  # cancelled: a picture on its way does not reach the model
+                _worker.submit(_state.update, seen=None)
             if not fut.done():
                 flag.set()
                 _worker.submit(release_input)
@@ -212,6 +217,7 @@ def tool(annotations: ToolAnnotations):
     takeover guard: the task counts as ongoing while tool calls keep coming."""
     def deco(fn):
         names = list(inspect.signature(fn).parameters)
+        fn.__doc__ = inspect.cleandoc(fn.__doc__)  # the client pays for the indentation in every session
 
         @functools.wraps(fn)
         def call(*args, **kwargs):
@@ -471,6 +477,76 @@ def crop_box(x0: int, y0: int, x1: int, y1: int, size: tuple[int, int]) -> tuple
     return ax, ay, bx, by
 
 
+# ---------------- only the changed part ----------------
+
+CROP_PAD = 24  # screenshot pixels around the changed part
+CROP_MIN = (240, 120)  # ... and its smallest size: less than this says little
+CROP_MAX_SHARE = 0.5  # a changed part above this share of the screenshot: the full picture
+
+
+def windows_now() -> tuple | None:
+    """(active window, all windows) as of the last window_news(), to compare; None: not known."""
+    w = _state["wins"]
+    return w and (w["active"], frozenset(w["ids"]) if w["ids"] is not None else None)
+
+
+def saw(img: PILImage.Image, crop: tuple[int, int, int, int] | None = None) -> None:
+    """The model gets a picture of frame img (crop: only this part of it, in screenshot coordinates).
+    _state["seen"] is the screen as its pictures show it, all together."""
+    v, old = view(), _state["seen"]
+    if crop is None:
+        _state["seen"] = {"view": v, "img": img, "wins": windows_now()}
+    elif old and old["view"] == v and old["img"].size == img.size:
+        box = [round(c / v["k"]) for c in crop]
+        known = old["img"].copy()
+        known.paste(img.crop(box), box[:2])
+        old["img"] = known
+
+
+def changed_part(img: PILImage.Image) -> tuple[tuple[int, int, int, int] | None, str]:
+    """What of frame img differs, by even one pixel, from what the model has seen: (the part in
+    screenshot coordinates, ""), (None, "") when nothing does, (None, why the full picture is needed)."""
+    v, old = view(), _state["seen"]
+    if not cheap_frames():
+        return None, "changes cannot be told on this system"
+    if not old:
+        return None, "no earlier one to compare with"
+    if old["view"] != v or old["img"].size != img.size:
+        return None, "the view is another one"
+    a, b = old["wins"], windows_now()
+    if a and b and (a[0] != b[0] or None not in (a[1], b[1]) and a[1] != b[1]):
+        return None, "the windows changed"
+    box = ImageChops.difference(old["img"], img).getbbox()
+    if box is None:
+        return None, ""
+    full, crop = shot_size(v), []
+    for lo, hi, least, end in zip(box[:2], box[2:], CROP_MIN, full):
+        lo, hi = math.floor(lo * v["k"]) - CROP_PAD, math.ceil(hi * v["k"]) + CROP_PAD
+        more = max(0, least - (hi - lo)) // 2
+        crop.append((max(0, lo - more), min(end, hi + more)))
+    (x0, x1), (y0, y1) = crop
+    if (x1 - x0) * (y1 - y0) > CROP_MAX_SHARE * full[0] * full[1]:
+        return None, "much of the screen changed"
+    return (x0, y0, x1, y1), ""
+
+
+def with_picture(msg: str, look: Look, img: PILImage.Image | None = None, marks: list[dict] | None = None,
+                 grid: bool = False):
+    """The reply msg with the current view (img: its frame, if there is one already). look="changed": only the
+    part the model has not seen, or no picture if there is none."""
+    img, crop = img or grab_view(), None
+    if look == "changed":
+        crop, why = changed_part(img)
+        if crop:
+            msg += "; picture: only the changed part ({},{})-({},{}), same coordinates, the rest is as you last saw it".format(*crop)
+        elif why:
+            msg += f"; full picture: {why}"
+        else:
+            return msg + "; no picture: the screen is as you last saw it"
+    saw(img)
+    return [msg, render(grid, marks, img=img, crop=crop)]
+
+
 # ---------------- human takeover guard ----------------
 
 def note_call() -> None:
@@ -691,6 +767,8 @@ def before(kind: str = "click", window: str = "", point: tuple[int, int] | None 
     guard()
     if not _state["batch"] or _state["wins"] is None:  # a batch looks once at its start, then after each step
         late_window_news()
+    if _state["seen"] and _state["seen"]["wins"] is None:
+        _state["seen"]["wins"] = windows_now()
     input_target(window)
     if JOURNAL.on:
         JOURNAL.begin(backend(), _state["wins"], point and real(*point))
@@ -779,10 +857,10 @@ def changed_area(r: S.Result) -> tuple[int, int, int, int] | None:
     return *to_shot(v, v["left"] + x0, v["top"] + y0), *to_shot(v, v["left"] + x1, v["top"] + y1)
 
 
-def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
+def after(look: Look, msg: str, marks: bool = False, judge: bool = True):
     """Finish an action: forget stale element numbers, wait for the screen to settle (see
     settle.py, profile by the action kind given to before()), note no-op actions, optionally
-    show the screen from the last settle frame (no extra screenshot). marks=True with look:
+    show the screen from the last settle frame (no extra screenshot), all of it or only what changed. marks=True with look:
     the picture carries fresh numbered marks and the reply their list, valid for ui_click.
     judge=False: say nothing about changes on the screen (the action happened on another monitor)."""
     _state["tree"] = None
@@ -821,8 +899,8 @@ def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
         return msg
     if marks:
         t, note, _ = load_marks(view())
-        return [msg + note, render(marks=t["items"] if t else None, img=img)]
-    return [msg, render(img=img)]
+        return with_picture(msg + note, True, img, t["items"] if t else None)
+    return with_picture(msg, look, img)
 
 
 # ---------------- windows ----------------
@@ -833,8 +911,8 @@ def find_window(query: str) -> dict:
     return w
 
 
-def match_window(query: str) -> dict:
-    ws = backend().windows()
+def match_window(query: str, ws: list[dict] | None = None) -> dict:
+    ws = backend().windows() if ws is None else ws
     if not query:
         for w in ws:
             if w["active"]:
@@ -875,8 +953,9 @@ def load_tree(window: str, query: str = "", role: str = "") -> dict:
     return _state["tree"]
 
 
-def ocr_items(query: str = "", region: tuple[int, int, int, int] | None = None, limit: int = 150) -> tuple[list[dict], int]:
-    """OCR the current view (or a real-pixel region) into tree-like items with real coordinates.
+def ocr_items(query: str = "", region: tuple[int, int, int, int] | None = None, limit: int = 150,
+              img: PILImage.Image | None = None) -> tuple[list[dict], int]:
+    """OCR the current view (or a real-pixel region; img: its picture, already taken) into tree-like items with real coordinates.
     Returns (items, total matches)."""
     v = view()
     if region:
@@ -884,7 +963,7 @@ def ocr_items(query: str = "", region: tuple[int, int, int, int] | None = None, 
     else:
         left, top, w, h = v["left"], v["top"], v["w"], v["h"]
     left, top, w, h = clamp(left, top, w, h)  # boxes are relative to what was actually grabbed
-    boxes = OCR.read(backend().grab(left, top, w, h))
+    boxes = OCR.read(img or backend().grab(left, top, w, h))
     if query:
         boxes = OCR.find(boxes, query)
     items = [{"path": "", "role": "text", "name": b["text"], "states": [], "ocr": True, "score": b["score"],
@@ -1093,7 +1172,7 @@ def window_on_screen(window: str) -> tuple[dict, str]:
 @tool(READ)
 def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = None,
                x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
-               window: str = "", skip_if_unchanged: bool = False):
+               window: str = "", skip_if_unchanged: bool = False, changed: bool = False):
     """Capture the screen. The red circle is the mouse cursor; every other tool takes pixels of
     this image. grid=True overlays a labeled 100px grid. marks=True numbers the clickable elements
     of the active window (accessibility tree; falls back to OCR text boxes, drawn green, when the
@@ -1104,8 +1183,11 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     screenshot (use zoom to read small text). window ("active", an id or part of the title) returns
     only that window in the same way, as it is on the screen: it is not brought forward.
     skip_if_unchanged=True answers with a line of text instead of the picture when it would be
-    exactly the previous screenshot; use it only while you still have that one."""
+    exactly the previous screenshot; use it only while you still have that one.
+    changed=True returns only the part that differs from your last picture, in the same coordinates."""
     win = None
+    if changed and (window or any(c is not None for c in (x0, y0, x1, y1))):
+        raise BackendError("changed=True finds the part itself: give it without window and x0,y0,x1,y1")
     if window:
         if any(c is not None for c in (x0, y0, x1, y1)):
             raise BackendError("give window or x0,y0,x1,y1, not both")
@@ -1144,7 +1226,7 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         at = f"; the cursor is now at {cursor_position()}" if getattr(backend(), "cursor_is_real", True) else ""
         return ("the screen has not changed since the previous screenshot: no picture sent, its coordinates"
                 + (" and numbers" if items else "") + " are still valid" + at)
-    if _state["wins"] is not None:
+    if changed or _state["wins"] is not None:
         late_window_news()
     info += take_late_news().replace("; ", "\n", 1)
     try:
@@ -1152,7 +1234,10 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         info += f"\nactive window: \"{active['title']}\""
     except BackendError:
         pass
-    return [info, render(grid, items, img, crop)]
+    if crop:
+        saw(img, crop)
+        return [info, render(grid, items, img, crop)]
+    return with_picture(info, "changed" if changed and not marks else True, img, items, grid)
 
 
 def window_monitor(w: dict) -> int | None:
@@ -1235,11 +1320,11 @@ def type_here(text: str, enter: bool = False) -> None:
 # ================= tools: mouse =================
 
 @tool(ACT)
-def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False,
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: Look = False,
           marks: bool = False):
     """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
-    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click; with
-    marks=True too it is numbered like screenshot(marks=True), ready for ui_click."""
+    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click, look="changed"
+    only what changed since your last picture; marks=True numbers a full one like screenshot(marks=True), ready for ui_click."""
     check_xy((x, y))
     if button not in BUTTONS:
         raise BackendError(f"button: left, right or middle, not {button}")
@@ -1255,7 +1340,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
 
 
 @tool(ACT)
-def move_mouse(x: int, y: int, look: bool = False):
+def move_mouse(x: int, y: int, look: Look = False):
     """Move the pointer to (x, y) without clicking, e.g. to open hover menus or tooltips."""
     check_xy((x, y))
     fly_to(*real(x, y))
@@ -1299,7 +1384,7 @@ def follow(be, way: list[tuple[int, int]]) -> None:
 
 
 @tool(ACT)
-def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False, path: list[list[int]] | None = None):
+def drag(x0: int, y0: int, x1: int, y1: int, look: Look = False, path: list[list[int]] | None = None):
     """Drag with the left button held from (x0, y0) to (x1, y1).
     path: points [x, y] to pass on the way (up to 500), to draw a curve or go around something."""
     if path and (len(path) > 500 or any(len(p) != 2 for p in path)):
@@ -1331,30 +1416,246 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False, path: list[list
 
 
 @tool(ACT)
-def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False, marks: bool = False):
-    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches.
-    look=True returns a screenshot after; marks=True numbers it for ui_click."""
+def scroll(x: int, y: int, direction: str = "down", amount: int | None = None, look: Look = False, marks: bool = False,
+           until: str = ""):
+    """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches (default 5).
+    look, marks: as in click.
+    until: scroll until this text is on the screen and number it for ui_click; amount is then the most to turn (default 100,
+    up to 200). If it is not found the reply says why it stopped: the end, the amount or 30 s."""
     check_xy((x, y))
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
+    check_scroll(until, marks)
+    if until and not cheap_frames():
+        raise BackendError("scroll: until is not possible on this system, a picture takes too long here: scroll and look")
     fly_to(*real(x, y))
     before("scroll", point=(x, y))
-    amount = max(1, min(amount, 30))
+    if until:
+        return scroll_until(x, y, direction, max(1, min(amount or SCROLL_CAP, SCROLL_MOST)), until, look)
+    amount = max(1, min(5 if amount is None else amount, 30))
     backend().scroll(*real(x, y), direction, amount)
     return after(look, f"scrolled {direction}×{amount} at {x},{y}", marks)
+
+
+SCROLL_CAP, SCROLL_MOST = 100, 200  # notches of scroll(until=...): default and limit
+SCROLL_TIME = 30.0  # s for one scroll(until=...)
+SCROLL_STEP = 30  # notches between two looks at most
+SCROLL_KEEP = 64  # real pixels that two looks must have in common: a line of text is whole in one of them
+SCROLL_NOISE = 64  # px: a change no bigger than this square (caret, clock) or narrower than 24 px (a scrollbar) is no scrolling
+SCROLL_TREE = 1.0  # s: how long the accessibility tree gets to follow
+SCROLL_MORE = 0.8  # s: at the end, how long a page gets to load more
+
+
+def check_scroll(until: str = "", marks: bool = False, **_) -> None:
+    if until and not until.strip():
+        raise BackendError("scroll: until is empty")
+    if until and marks:
+        raise BackendError("scroll: until numbers what it finds, give it without marks")
+
+
+def scroll_until(x: int, y: int, direction: str, cap: int, text: str, look: Look):
+    """scroll(until=text), after before(). An error on the way says how far it got."""
+    turned = [0]
+
+    def way() -> str:
+        return f"scrolling {direction}×{turned[0]} at {x},{y}"
+    try:
+        t, msg = Scroller(*real(x, y), direction, cap, text, turned).run()
+    except STOP.Halt as e:
+        e.done = way()
+        raise
+    except BackendError as e:
+        raise type(e)(f"{e}; stopped after {way()}") from e
+    if t is None:
+        msg = f'"{text}" not found: ' + msg.replace("{way}", way())
+        if _state["batch"]:
+            raise BackendError(after(False, msg, judge=False))
+        JOURNAL.fail(BackendError(msg))
+        return after(look, msg, judge=False)
+    out = after(look, msg.replace("{way}", way()), judge=False)
+    found = "\n" + format_tree(t)
+    if not _state["batch"]:
+        _state["tree"] = t
+    return [out[0] + found, *out[1:]] if isinstance(out, list) else out + found
+
+
+class Scroller:
+    """Turns the wheel and looks, so that every part of the pane is in some look: two looks in a row must have
+    SCROLL_KEEP pixels in common, which the frames themselves prove (settle.shift). If they do not, it goes back and
+    turns less. The looks read the very frames that were compared."""
+
+    def __init__(self, x: int, y: int, direction: str, cap: int, text: str, turned: list[int]):
+        self.x, self.y, self.direction, self.cap, self.text, self.turned = x, y, direction, cap, text, turned
+        self.back = {"up": "down", "down": "up", "left": "right", "right": "left"}[direction]
+        self.sideways, self.reverse = direction in ("left", "right"), direction in ("up", "left")
+        here = backend().windows_at(x, y)
+        self.win = next((w for w in backend().windows() if here and w["id"] == here[0]["id"]), None)
+        v = view()
+        self.box = v["left"], v["top"], v["w"], v["h"]
+        if self.win:
+            RULES.check_window(self.win)
+            w = self.win
+            x0, y0 = max(v["left"], w["x"]), max(v["top"], w["y"])
+            x1, y1 = min(v["left"] + v["w"], w["x"] + w["w"]), min(v["top"] + v["h"], w["y"] + w["h"])
+            if x0 <= x < x1 and y0 <= y < y1:
+                self.box = x0, y0, x1 - x0, y1 - y0
+        self.box = clamp(*self.box)
+        self.ocr = OCR.available()
+        self.pane: S.Box | None = None  # the part of self.box that scrolls, once known
+        self.gaps = False  # some two looks could not be proved to overlap
+
+    def grab(self) -> PILImage.Image:
+        return backend().grab(*self.box)
+
+    def places(self, query: str = "") -> list | None:
+        """Where the tree says its elements are; None if it cannot be read."""
+        try:
+            return [(i.get("path"), i.get("x"), i.get("y")) for i in backend().a11y_tree(self.win, query)["items"]]
+        except BackendError:
+            return None
+
+    def tree_follows(self, was: list | None) -> None:
+        """Without OCR the tree is all there is, and a browser updates it a moment after the picture."""
+        end = _wait_clock() + SCROLL_TREE
+        while was and self.places() == was:
+            if _wait_clock() >= end:
+                self.gaps = True
+                return
+            rest(0.05)
+
+    def look(self, frame: PILImage.Image) -> dict | None:
+        """The text as an element list, or None."""
+        p = self.pane or (0, 0, self.box[2], self.box[3])
+        region = self.box[0] + p[0], self.box[1] + p[1], p[2] - p[0], p[3] - p[1]
+        error = "no window here"
+        if self.win:
+            try:
+                r = backend().a11y_tree(self.win, self.text)
+                items = [i for i in r["items"] if in_region(i, region)]
+                if items:
+                    return {"win": self.win, "items": items, "total": len(items), "window": r.get("window") or self.win["title"]}
+                error = ""
+            except BackendError as e:
+                error = str(e)
+        if not self.ocr:
+            if error:
+                raise BackendError(f"cannot look for the text: accessibility tree: {error}, and OCR is not installed")
+            return None
+        items, total = ocr_items(self.text, region, img=frame.crop(p))
+        win = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0}
+        return {"win": win, "items": items, "total": total, "window": "screen (OCR)"} if items else None
+
+    @unseen
+    def turn(self, direction: str, n: int) -> PILImage.Image:
+        """n notches; the frame once the pane is quiet."""
+        check_cancel()
+        guard()
+        start = self.grab()
+        backend().scroll(self.x, self.y, direction, n)
+        acted()
+        r = S.wait_for_settle(self.grab, start, S.PROFILES["scroll"], clock=_settle_clock, sleep=settle_sleep)
+        return r.frame or self.grab()
+
+    def moved(self, a: PILImage.Image, b: PILImage.Image) -> tuple[int, bool] | None:
+        """(how far the content went from look a to look b, whether they overlap enough); None: it stayed."""
+        d = ImageChops.difference(a, b).getbbox()
+        if d is None:
+            return None
+        w, h = d[2] - d[0], d[3] - d[1]
+        pair = (b, a) if self.reverse else (a, b)
+        way = S.shift(*pair, sideways=self.sideways)
+        if not way or not way[0]:  # judge by what scrolls alone: what stands around it proves nothing
+            pane = S.union([d, self.pane or d])
+            way = S.shift(*(i.crop(pane) for i in pair), sideways=self.sideways)
+            if (way and way[0] == 0) or w * h <= SCROLL_NOISE ** 2 or (h if self.sideways else w) < 24:
+                return None
+        self.pane = S.union([d, *([self.pane] if self.pane else [])])
+        if way is None:
+            return 0, False
+        length = w if self.sideways else h
+        keep = max(SCROLL_KEEP, 14 * len(self.text)) if self.sideways else SCROLL_KEEP
+        return way[0], max(way[1], length - way[0]) >= min(keep, length // 2)
+
+    def steady(self, frame: PILImage.Image) -> dict | None:
+        """The match, looked up again while the pane or the match itself still moves."""
+        t = self.look(frame)
+        for _ in range(5):
+            if t is None:
+                break
+            rest(0.1)
+            now = self.grab()
+            tree = t["win"]["id"]
+            if same_frame(now.crop(self.pane), frame.crop(self.pane)) and (
+                    not tree or self.places(self.text)[:1] == [(t["items"][0]["path"], t["items"][0].get("x"), t["items"][0].get("y"))]):
+                break
+            frame, t = now, self.look(now) or t
+        return t
+
+    def run(self) -> tuple[dict | None, str]:
+        """(the match or None, the reply with {way} for how far it went)."""
+        start = _wait_clock()
+        backend().move(self.x, self.y)  # a row lights up under the pointer: before the first look, not after it
+        acted()
+        rest(0.1)
+        frame = self.grab()
+        t = self.look(frame)
+        if t:
+            return t, f'"{self.text}" is already on the screen, nothing was scrolled'
+        n, why, notch = 1, "", 0.0
+        while not why:
+            if self.turned[0] >= self.cap:
+                why = "stopped at the amount after {way}"
+                break
+            if _wait_clock() - start >= SCROLL_TIME:
+                why = f"stopped after {SCROLL_TIME:g} s and {{way}}: call again to go on from here"
+                break
+            n = min(n, self.cap - self.turned[0])
+            was = None if self.ocr else self.places()
+            now = self.turn(self.direction, n)
+            went = self.moved(frame, now)
+            if went is None:  # the end, or a page that loads more
+                nap(SCROLL_MORE)
+                now = self.grab()
+                went = self.moved(frame, now)  # an app that was slow to react
+                if went is None:
+                    now = self.turn(self.direction, n)
+                    went = self.moved(frame, now)
+                if went is None:
+                    why = "reached the end after {way}" if self.turned[0] else f"nothing scrolls {self.direction} there"
+                    break
+            if not went[1] and n > 1:  # too far to be sure: back, and by less, compared with the same look again
+                self.turn(self.back, n)
+                n = max(1, n // 2)
+                continue
+            self.gaps = self.gaps or not went[1]
+            self.turned[0] += n
+            frame = now
+            self.tree_follows(was)
+            t = self.steady(frame)
+            if t:
+                return t, f'found "{self.text}" after {{way}}'
+            if went[0]:
+                notch = max(notch, went[0] / n)  # the last turn before the end is a short one
+                length = self.pane[2] - self.pane[0] if self.sideways else self.pane[3] - self.pane[1]
+                n = max(1, min(SCROLL_STEP, int(min(0.9 * length, length - SCROLL_KEEP) / notch)))
+        if self.gaps:
+            why += ". It may have been passed: the content moved too far or changed between two looks"
+        if not self.ocr:
+            why += ". Looked in only the accessibility tree: OCR is not installed"
+        return None, why
 
 
 # ================= tools: keyboard =================
 
 @tool(ACT)
-def type_text(text: str, enter: bool = False, look: bool = False, window: str = "", marks: bool = False,
+def type_text(text: str, enter: bool = False, look: Look = False, window: str = "", marks: bool = False,
               html: str = ""):
     """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
     clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
     enter=True presses Enter after. window: id or part of title/app name; when given, that window
     is brought forward first and nothing is typed if it does not become active (empty = type into
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
-    it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click.
+    it reads the value back. look, marks: as in click.
     html: paste this HTML (a table, formatted text) into the focused rich editor as one action; `text`
     is then its plain-text form (empty = made from the HTML). The reply says what was verified; Enter
     is pressed only if the text was. To replace a field's content use ui_set_text(html=...). Linux only,
@@ -1639,13 +1940,12 @@ def check_hold(hold_ms: int, repeat: int, combo: str) -> None:
 
 
 @tool(ACT)
-def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks: bool = False, hold_ms: int = 0):
+def key(combo: str, repeat: int = 1, look: Look = False, window: str = "", marks: bool = False, hold_ms: int = 0):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
     pgdn, cmd, win work. repeat (1-50) repeats the whole sequence. Unknown names raise an error.
     window: id or part of title/app name; when given, that window is brought forward first and no
-    key is pressed if it does not become active (empty = the focused window). look=True returns a
-    screenshot after; marks=True numbers it for ui_click.
+    key is pressed if it does not become active (empty = the focused window). look, marks: as in click.
     hold_ms: keep one key or combo down for that long, up to 5000 ms (not with repeat; a letter then repeats itself
     as on a real keyboard). It is released also on an error, a cancellation or a human takeover. Linux only."""
     check_hold(hold_ms, repeat, combo)
@@ -1742,9 +2042,9 @@ def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
 
 
 @tool(ACT)
-def focus_window(window: str, look: bool = False, marks: bool = False):
+def focus_window(window: str, look: Look = False, marks: bool = False):
     """Bring a window to the front (also un-minimizes). window: id or part of title/app name.
-    look=True returns a screenshot after; marks=True numbers it for ui_click."""
+    look, marks: as in click."""
     before("focus_window")
     w = find_window(window)
     be = backend()
@@ -1763,15 +2063,15 @@ def focus_window(window: str, look: bool = False, marks: bool = False):
             r = after(False, msg, judge=False)
             _state["view"], _state["next_monitor"] = pick_view(mon), None
             t, note, _ = load_marks(view())
-            return [r + f", the window is on monitor {mon}: this picture and all coordinates are now of monitor {mon}"
-                    + note, render(marks=t["items"] if t else None)]
+            return with_picture(r + f", the window is on monitor {mon}: this picture and all coordinates are now of monitor {mon}"
+                                + note, True, marks=t["items"] if t else None)
         msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
     return after(look, msg, marks, judge=mon is None)
 
 
 @tool(ACT)
 def window_action(window: str, action: str, x: int | None = None, y: int | None = None, width: int | None = None,
-                  height: int | None = None, look: bool = False):
+                  height: int | None = None, look: Look = False):
     """Do something to a window itself. action: close, minimize, maximize, restore (back from minimized, else from
     maximized), move (x, y: the new top-left corner), resize (width, height), all in screenshot pixels, as list_windows
     gives them. window: id or part of title/app name ("active" = the active one); it must fit one window only.
@@ -1860,13 +2160,13 @@ def ui_find(query: str = "", role: str = "", window: str = "") -> str:
 
 
 @tool(ACT)
-def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, look: bool = False, marks: bool = False,
+def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, look: Look = False, marks: bool = False,
              query: str = "", role: str = "", window: str = "", ocr: bool = False):
     """Activate element number `index` from the last ui_find / find_text / screenshot(marks=True):
     the element's own accessible action, or a mouse click at its center (always for OCR text).
     button: left|right|middle, clicks: 1-3. Anything but a single left click (e.g. a context menu
     with button="right", or clicks=2 to open) is done with the mouse at the element's center.
-    look=True returns a screenshot after; marks=True numbers it for the next ui_click.
+    look, marks: as in click.
     Instead of index: query (the name, or a part of it), role, window, as in ui_find; exactly one element
     must match. ocr=True also looks for query in the text on the screen."""
     if button not in BUTTONS:
@@ -1937,7 +2237,7 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
 
 
 @tool(ACT)
-def ui_set_text(index: int | None = None, text: str | None = None, enter: bool = False, look: bool = False, html: str = "",
+def ui_set_text(index: int | None = None, text: str | None = None, enter: bool = False, look: Look = False, html: str = "",
                 query: str = "", role: str = "", window: str = ""):
     """Replace the text of field number `index` (from ui_find) through the accessibility API and
     read it back. Works with any language. Refuses password fields. A browser field that cannot be
@@ -2145,13 +2445,15 @@ def check_batch(actions) -> None:
             elif name == "window_action":
                 W.check(*(args.get(k) for k in ("window", "action", "x", "y", "width", "height")))
             elif name == "wait_for":
-                check_wait_for(args.get("text", ""), args.get("role", ""), args.get("timeout", 5.0))
+                check_wait_for(**args)
+            elif name == "scroll":
+                check_scroll(**args)
         except BackendError as e:
             raise BackendError(f"{where} ({name}): {e}: nothing was done")
 
 
 @tool(ACT)
-def batch(actions: list[dict], look: bool = True):
+def batch(actions: list[dict], look: Look = True):
     """Run several actions in one call, stopping at the first error or human takeover.
     actions: [{"tool": "click", "x": 10, "y": 20}, {"tool": "wait", "seconds": 0.5},
     {"tool": "type_text", "text": "привет", "enter": true}]. Allowed tools: click, move_mouse, drag,
@@ -2219,7 +2521,7 @@ def batch(actions: list[dict], look: bool = True):
     if look:  # one picture once the screen is quiet (the last step waited at most 250 ms)
         _state["before"] = _state["noise"] = None
         r = settle(BATCH_LOOK)
-        return [finish(), render(img=r.frame if r is not None else None)]
+        return with_picture(finish(), look, r.frame if r is not None else None)
     return finish()
 
 
@@ -2240,36 +2542,58 @@ def in_region(it: dict, region: tuple[int, int, int, int] | None) -> bool:
 @tool(READ)
 def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
              x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
-             gone: bool = False) -> str:
+             gone: bool = False, until: str = "") -> str:
     """Wait until an element appears, instead of guessing with wait + screenshot. Looks in the
     accessibility tree like ui_find (text: part of the name, role: e.g. "push button"); when text
     is given and the tree has no match, also reads the screen (or the region x0,y0,x1,y1) with OCR (role is ignored there).
     window: id or title/app part, empty = active window. timeout: 0-30 s. Returns the numbered
     matches, ready for ui_click, or "not found". gone=True waits until it disappears instead (a
     spinner, a "Saving..." label); "was not present" means it was never seen. Stops if the human
-    takes over."""
-    ok, reply = wait_look(text, role, window, timeout, x0, y0, x1, y1, gone)
+    takes over. until, instead of text and role: "changed" (the screen, or only that window or region, changes; caret,
+    small spinner and a clock with seconds do not count), "quiet" (nothing moves for 1 s), "window" (a window titled `window` opens; gone=True: closes)."""
+    ok, reply = wait_look(text, role, window, timeout, x0, y0, x1, y1, gone, until)
     if not ok:
         JOURNAL.fail(BackendError(reply))
     return reply
 
 
-def check_wait_for(text: str, role: str, timeout: float) -> None:
+def check_wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 5.0, x0: int | None = None,
+                   y0: int | None = None, x1: int | None = None, y1: int | None = None, gone: bool = False,
+                   until: str = "") -> None:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_WAIT:
         raise BackendError(f"wait_for: timeout must be 0 to {MAX_WAIT:g} s, not {timeout!r}")
-    if not text and not role:
-        raise BackendError("wait_for: give text or role (or both)")
+    if not until:
+        if not text and not role:
+            raise BackendError("wait_for: give text or role (or both), or until")
+        return
+    corners = [c is not None for c in (x0, y0, x1, y1)]
+    if until not in ("changed", "quiet", "window"):
+        raise BackendError(f'wait_for: until is changed, quiet or window, not "{until}"')
+    if text or role:
+        raise BackendError("wait_for: give until or text or role, not both")
+    if until == "window":
+        if not window or any(corners):
+            raise BackendError('wait_for: until="window" needs window (a part of its title) and no x0,y0,x1,y1')
+        return
+    if gone:
+        raise BackendError(f'wait_for: gone does not go with until="{until}"')
+    if any(corners) and (window or not all(corners)):
+        raise BackendError("wait_for: give window or all of x0,y0,x1,y1, not both")
 
 
 def wait_look(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
               x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
-              gone: bool = False) -> tuple[bool, str]:
+              gone: bool = False, until: str = "") -> tuple[bool, str]:
     """wait_for as (whether it got what it waited for, the reply)."""
-    check_wait_for(text, role, timeout)
+    check_wait_for(text, role, window, timeout, x0, y0, x1, y1, gone, until)
+    if until == "window":
+        return wait_window(window, gone, timeout)
     region = None
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
         region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    if until:
+        return wait_screen(until, window, region, timeout)
     if RULES.on:
         try:
             target = find_window(window)
@@ -2382,6 +2706,106 @@ def wait_gone(text: str, role: str, window: str, timeout: float, region: tuple[i
     shown = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0} if ocr else win
     _state["tree"] = {"win": shown, "items": items, "total": len(items), "window": shown["title"]}
     return False, f"{what} is still there after {timeout:g} s\n" + format_tree(_state["tree"])
+
+
+def polls(timeout: float, step: float):
+    """The looks of a wait: the seconds since its start, the last one at the timeout. Between two of them it
+    sleeps and minds the client's cancel and the human."""
+    t0, napped = _wait_clock(), 0.0
+    while True:
+        check_cancel()
+        elapsed = max(_wait_clock() - t0, napped)
+        yield elapsed
+        elapsed = max(_wait_clock() - t0, napped)
+        if elapsed >= timeout:
+            return
+        n = min(step, timeout - elapsed)
+        nap(n)
+        napped += n
+
+
+SCREEN_POLL = 0.1  # how often wait_for(until="changed" | "quiet") takes a frame
+
+
+@unseen
+def wait_screen(until: str, window: str, region: tuple[int, int, int, int] | None, timeout: float) -> tuple[bool, str]:
+    """wait_for(until="changed" | "quiet") in a region, a window (where it is now) or the current view."""
+    guard(waiting=True)
+    if not cheap_frames():
+        raise BackendError(f'wait_for: until="{until}" is not possible on this system, a picture takes too long here: '
+                           "use text, or wait and screenshot")
+    note, v = "", view()
+    if window:
+        w, note = window_on_screen(window)
+        region = w["x"], w["y"], w["w"], w["h"]
+    box = clamp(*(region or (v["left"], v["top"], v["w"], v["h"])))
+    first = backend().grab(*box)
+    watch = (S.ChangeWatch if until == "changed" else S.QuietWatch)(first)
+
+    def at(b: tuple[int, int, int, int]) -> str:
+        return "({},{})-({},{})".format(*shot(box[0] + b[0], box[1] + b[1]), *shot(box[0] + b[2], box[1] + b[3]))
+    _state["tree"] = None
+    late = changed_before(first, box) if until == "changed" else ""
+    for elapsed in polls(timeout, SCREEN_POLL):
+        if watch.feed(backend().grab(*box), elapsed):
+            if until == "quiet":
+                return True, f"quiet after {elapsed:.1f} s: nothing moved for {S.QUIET_S:g} s{note}"
+            return True, f"changed after {elapsed:.1f} s, area {at(watch.box)}{note}"
+    if until == "quiet":
+        moving = watch.moving(elapsed)
+        return False, (f"not quiet within {timeout:g} s" + (f": still moving at {at(moving)}. If that is a clock or a video, "
+                       "watch another part (x0,y0,x1,y1 or window)" if moving else "") + note)
+    small = ", ".join(at(b) for b in watch.ignored()[:3])
+    return False, (f"no change within {timeout:g} s" + (f", but something small keeps moving or has just changed at {small}"
+                                                       if small else "") + late + note)
+
+
+def changed_before(img: PILImage.Image, box: tuple[int, int, int, int]) -> str:
+    """The note that frame img of real-pixel box was another one already when the wait began."""
+    old, v = _state["seen"], view()
+    if not old or old["view"] != v:
+        return ""
+    x, y = box[0] - v["left"], box[1] - v["top"]
+    if same_frame(old["img"].crop((x, y, x + box[2], y + box[3])), img):
+        return ""
+    return "; it had changed before this wait, since your last picture: look"
+
+
+def wait_window(window: str, gone: bool, timeout: float) -> tuple[bool, str]:
+    """wait_for(until="window"). For gone the window is fixed at the start, by id."""
+    guard(waiting=True)
+    _state["tree"] = None
+    win, error, missing = None, "", 0
+    if gone:
+        rows = backend().windows()  # a list that cannot be read is an error, not a closed window
+        try:
+            win = match_window(window, rows)
+        except BackendError:
+            return False, f'window "{window}" was not there when the wait began: call list_windows'
+        RULES.check_window(win)
+    for elapsed in polls(timeout, WAIT_FOR_POLL):
+        try:
+            rows, error = backend().windows(), ""
+        except BackendError as e:
+            missing, error = 0, str(e)
+            continue
+        if gone:
+            missing = 0 if any(w["id"] == win["id"] for w in rows) else missing + 1
+            if missing >= GONE_LOOKS:
+                return True, f'window "{win["title"]}" closed after {elapsed:.1f} s'
+            continue
+        try:
+            w = match_window(window, rows)
+        except BackendError:
+            continue
+        RULES.check_window(w)
+        how = "is already open" if elapsed < WAIT_FOR_POLL else f"is open after {elapsed:.1f} s"
+        return True, f'window "{w["title"]}" {how} (id {w["id"]}{", active" if w["active"] else ""})'
+    if error or missing:
+        return False, f'window "{window}": NOT confirmed within {timeout:g} s' + (f", the last look failed ({error})" if error else "")
+    if gone:
+        return False, f'window "{win["title"]}" is still open after {timeout:g} s'
+    return False, f'no window "{window}" within {timeout:g} s: call list_windows'
 
 
 @tool(READ)
@@ -2535,6 +2959,20 @@ def ocr_rows() -> list[tuple[str, bool | None, str]]:
     return rows
 
 
+def warm_ocr() -> threading.Thread | None:
+    """With DESKTOP_DENY_BUTTONS the first click may need OCR: load the model now, in the background. Only a model that
+    is on the disk (nothing is downloaded unasked), and a failure shows up in the click."""
+    def load():
+        with contextlib.suppress(Exception):
+            if ocr_rows()[-1][1] is True:
+                OCR.warm()
+    if not DENY.on or READ_ONLY:
+        return None
+    t = threading.Thread(target=load, name="ocr-warm-up", daemon=True)
+    t.start()
+    return t
+
+
 def doctor_mark(ok: bool | None) -> str:
     """✓ works, ? not verified, ✗ broken. Only None means "not verified": any other falsy value is
     a failure, so a backend can never pass off a missing check as fine."""
@@ -2581,6 +3019,7 @@ def main() -> None:
     if sys.argv[1:2] in (["stop"], ["unlock"], ["view"], ["report"]):  # a console script installed before cli.py existed ends up here
         command(sys.argv[1:])
     install_shutdown_handlers()
+    warm_ocr()
     mcp.run()
 
 

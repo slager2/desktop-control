@@ -12,15 +12,22 @@ It opens its own GTK test window (a button that changes a label, an entry, a lar
 drives it through the server's tool functions exactly as the MCP client would, and prints the
 median and p90 of each tool in milliseconds. It refuses DISPLAY=:0 (your real screen: it would
 click and type there) unless --i-know is given.
+
+--tokens measures something else: how many calls and how many picture tokens (width * height / 750, the rule of thumb
+for Claude) the same small jobs take with full screenshots and with look="changed", wait_for(until=...) and
+scroll(until=...). It needs Google Chrome too, which it starts with a throwaway profile.
 """
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 WINDOW = r'''
@@ -63,6 +70,118 @@ Gtk.main()
 '''
 
 
+PAGE = """<!doctype html><html lang=en><meta charset=utf-8><title>dc-tokens</title><style>body{font:18px sans-serif;margin:20px}
+#menu,#late{display:none;border:1px solid;width:260px;padding:10px;position:absolute;background:#eee}</style>
+<button id=go onclick="this.textContent='Pressed '+(++n)">Press</button>
+<button id=more onclick="menu.style.display='block'">Menu</button>
+<button id=slow onclick="setTimeout(()=>late.style.display='block',4000)">Load</button>
+<div id=menu>Open<br>Save<br>Print<br>Close</div><div id=late>Report is ready</div><div id=text></div><script>
+history.scrollRestoration = 'manual'
+let n = 0
+const w = 'amber birch cedar delta ember fjord grove hazel ivory jumbo koala lemon mango noble ocean pearl'.split(' ')
+text.innerHTML = Array.from({length: 120}, (_, i) => '<p>' + (i == 60 ? 'Walrus chapter ' : '') + i + '. '
+  + Array.from({length: 9}, (_, j) => w[(i * 7 + j * j * 3 + i * i * j) % 16]).join(' ')).join('')
+const p = document.querySelectorAll('p')[60]
+setInterval(() => { const y = p.getBoundingClientRect(); document.title = 'dc-tokens' + (late.style.display ? ' ready' : '')
+  + (y.top >= 0 && y.bottom <= innerHeight ? ' seen' : '') }, 50)
+</script>"""
+
+
+def tokens(server) -> list[tuple]:
+    """[(job, way, calls, picture tokens, characters of text, seconds)]"""
+    from PIL import Image
+
+    from desktop_control import ocr as OCR
+    folder, rows = tempfile.mkdtemp(prefix="dc-tokens-"), []
+    page = os.path.join(folder, "page.html")
+    with open(page, "w", encoding="utf-8") as f:
+        f.write(PAGE)
+    os.makedirs(f"{folder}/profile/Default")
+    with open(f"{folder}/profile/Default/Preferences", "w") as f:
+        json.dump({"translate": {"enabled": False}}, f)  # its bubble would be the change that is waited for
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    p = subprocess.Popen([chrome, f"--user-data-dir={folder}/profile", "--no-first-run", "--no-default-browser-check",
+                          "--password-store=basic", "--force-renderer-accessibility", "--window-size=1200,900",
+                          "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT", f"--app=file://{page}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def job(name, way, steps):
+        """steps(call) does the job; call(tool, ...) counts what a model would get back."""
+        got = [0, 0.0, 0]
+
+        def call(tool, *a, **k):
+            out = tool(*a, **k)
+            got[0] += 1
+            for part in out if isinstance(out, list) else [out]:
+                if isinstance(part, str):
+                    got[2] += len(part)
+                else:
+                    w, h = Image.open(io.BytesIO(part.data)).size
+                    got[1] += w * h / 750
+            return out
+        t = time.perf_counter()
+        steps(call)
+        rows.append((name, way, got[0], round(got[1]), got[2], round(time.perf_counter() - t, 1)))
+
+    def title():
+        return next((w["title"] for w in server.backend().windows() if w["title"].startswith("dc-tokens")), "")
+
+    def button(name):
+        i = server.load_tree("dc-tokens", name, "push button")["items"][0]
+        return server.shot(i["x"] + i["w"] // 2, i["y"] + i["h"] // 2)
+
+    def ready():
+        end = time.monotonic() + 30
+        while not title() or not server.load_tree("dc-tokens", "Load", "push button")["items"]:
+            if time.monotonic() > end:
+                raise SystemExit("Chrome did not show the page")
+            time.sleep(0.3)
+
+    def fresh():
+        server.key("F5", window="dc-tokens")
+        time.sleep(1)
+        ready()
+        OCR._cache.clear()
+        server.screenshot()
+
+    def poll(call):
+        call(server.click, *button("Load"), look=True)
+        while "ready" not in title():
+            call(server.wait, 2)
+            call(server.screenshot)
+
+    def scroll_and_look(call):
+        x, y = button("Press")
+        while "seen" not in title():
+            call(server.scroll, x, y + 500, look=True)
+    try:
+        ready()
+        for name, b in (("press a button", "Press"), ("open a menu in the page", "Menu")):
+            for look in (True, "changed"):
+                fresh()
+                job(name, f"look={look!r}", lambda call, b=b, look=look: call(server.click, *button(b), look=look))
+        fresh()
+        job("wait for a page that takes 4 s", "wait(2) + screenshot, repeated", poll)
+        fresh()
+        job("wait for a page that takes 4 s", "batch: click, wait_for(until='changed')", lambda call: call(
+            server.batch, [dict(zip("xy", button("Load")), tool="click"), {"tool": "wait_for", "until": "changed", "timeout": 10}],
+            look="changed"))
+        fresh()
+        job("find a text far down the page", "scroll(look=True), repeated", scroll_and_look)
+        fresh()
+        x, y = button("Press")
+        job("find a text far down the page", "scroll(until=...)", lambda call: call(server.scroll, x, y + 500, until="Walrus chapter"))
+        if "seen" not in title():
+            raise SystemExit("scroll(until=...) did not get there")
+        fresh()
+        job("... and see it", "scroll(until=..., look=True)", lambda call: call(server.scroll, x, y + 500, until="Walrus chapter", look=True))
+    finally:
+        p.terminate()
+        p.wait()
+        shutil.rmtree(folder, ignore_errors=True)
+    return rows
+
+
 def pct(xs: list[float], p: float) -> float:
     xs = sorted(xs)
     i = min(len(xs) - 1, max(0, round(p * (len(xs) - 1))))
@@ -86,6 +205,7 @@ def main(argv=None) -> int:
     ap.add_argument("-n", "--runs", type=int, default=20, help="runs per tool (default 20)")
     ap.add_argument("--no-ocr", action="store_true", help="skip find_text")
     ap.add_argument("--json", action="store_true", help="print the results as JSON")
+    ap.add_argument("--tokens", action="store_true", help="count calls and picture tokens instead of milliseconds")
     ap.add_argument("--i-know", action="store_true", help="allow DISPLAY :0 (clicks and types on your real screen)")
     a = ap.parse_args(argv)
     disp = a.display.strip()
@@ -105,6 +225,16 @@ def main(argv=None) -> int:
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     from desktop_control import ocr as OCR
     from desktop_control import server
+
+    if a.tokens:
+        rows = tokens(server)
+        if a.json:
+            print(json.dumps([dict(zip(("job", "way", "calls", "tokens", "text", "seconds"), r)) for r in rows], indent=1))
+        else:
+            print(f"{'job':32} {'way':42} {'calls':>5} {'tokens':>7} {'text':>5} {'s':>5}")
+            for r in rows:
+                print("{:32} {:42} {:5} {:7} {:5} {:5}".format(*r))
+        return 0
 
     proc = subprocess.Popen([sys.executable, "-c", WINDOW], stdout=subprocess.PIPE, text=True)
     try:

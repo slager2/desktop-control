@@ -254,3 +254,161 @@ def wait_for_settle(grab: Callable[[], Image.Image], before: Image.Image, profil
     if not changed:
         changed = bbox is not None or final.changed()
     return Result(changed, settled, ms(), bbox, frame)
+
+
+# ---------------- wait_for(until="changed" | "quiet"): longer than one action ----------------
+
+NEAR_PX = 48  # movements this close belong together (the dots of a spinner, the digits of a clock)
+BIG_PX = 150 * 150  # changed cells above this area are news at once: no clock or spinner
+AGAIN_S = 0.5  # a small place that moves again after this long is noise: caret, clock, spinner
+CONFIRM_S = 1.3  # ... and one that does not until then has changed (a clock ticks every second)
+STOPPED_S = 1.5  # noise that stops for this long is news too: the spinner is done
+QUIET_S = 1.0  # no movement for this long is quiet
+CARET_PX = (4, 100)  # a blinking caret is at most this wide and high (full-frame pixels)
+
+Box = tuple[int, int, int, int]
+
+
+def union(boxes: list[Box]) -> Box | None:
+    if not boxes:
+        return None
+    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+
+class _Spot:
+    """A small place where something moved."""
+
+    def __init__(self, cells: set[int], t: float):
+        self.cells, self.first, self.last, self.noise, self.thin = cells, t, t, False, True
+
+
+class ChangeWatch:
+    """Has the screen changed since `first`? feed() frames with their time (seconds); it returns True once something
+    changed that is not a caret, a clock or a spinner, and box is where. ignored() is what was taken for those."""
+
+    def __init__(self, first: Image.Image):
+        self.full, self.box = first.size, None
+        self.base = self.prev = small(first)
+        fx, fy = factors(first.size)
+        self.cw = -(-self.base.width // CELL)
+        self.cell = CELL * fx, CELL * fy
+        self.near = -(-NEAR_PX // self.cell[0]), -(-NEAR_PX // self.cell[1])
+        self.spots: list[_Spot] = []
+
+    def _area(self, cells) -> Box | None:
+        (w, h), xs, ys = self.cell, [i % self.cw for i in cells], [i // self.cw for i in cells]
+        return union([(x * w, y * h, min(self.full[0], (x + 1) * w), min(self.full[1], (y + 1) * h)) for x, y in zip(xs, ys)])
+
+    def _touches(self, cells: set[int], i: int) -> bool:
+        x, y, (nx, ny) = i % self.cw, i // self.cw, self.near
+        return any(abs(c % self.cw - x) <= nx and abs(c // self.cw - y) <= ny for c in cells)
+
+    def _spot(self, i: int, t: float) -> _Spot:
+        spot = next((s for s in self.spots if self._touches(s.cells, i)), None)
+        if spot is None:
+            spot = _Spot({i}, t)
+            self.spots.append(spot)
+        return spot
+
+    def ignored(self) -> list[Box]:
+        return [self._area(s.cells) for s in self.spots]
+
+    def feed(self, frame: Image.Image, t: float) -> bool:
+        if frame.size != self.full:
+            self.box = (0, 0, *self.full)
+            return True
+        cur = small(frame)
+        step, whole = _Diff(self.prev, cur, None), _Diff(self.base, cur, None)
+        self.prev = cur
+        moved, differs = step.cells(), whole.cells()
+        noise = set().union(*(s.cells for s in self.spots if s.noise))
+        big = BIG_PX / (self.cell[0] * self.cell[1])
+        fresh = {i for i in (*moved, *differs) if i not in noise}
+        if len(fresh) > big:
+            fresh = {i for i in fresh if not self._touches(noise, i)} if noise else fresh
+            if len(fresh) > big:
+                self.box = self._area(fresh)
+                return True
+        for i in moved:
+            s = self._spot(i, t)
+            s.cells.add(i)
+            s.last = t
+            s.thin = s.thin and _is_caret(step, i)
+            s.noise = s.noise or t - s.first >= AGAIN_S
+        for i in differs:  # too slow for a movement between two frames
+            self._spot(i, t).cells.add(i)
+        for s in self.spots:  # len: a log that grows line by line is no spinner
+            if len(s.cells) > big or ((t - s.last >= STOPPED_S and not s.thin) if s.noise else t - s.first >= CONFIRM_S):
+                self.box = self._area(s.cells)
+                return True
+        return False
+
+
+class QuietWatch:
+    """Has nothing moved for QUIET_S? feed() frames with their time; every pixel counts, only a caret that blinks in
+    its place does not (a thin bar that comes and goes: one that grows, like a progress bar, is a movement)."""
+
+    def __init__(self, first: Image.Image):
+        self.since = self.prev = first  # the frame quiet is measured from; the last one
+        self.t_since = self.t_moved = 0.0
+        self.moves: list[tuple[float, Box]] = []
+
+    @staticmethod
+    def _diff(a: Image.Image, b: Image.Image) -> Box | None:
+        return ImageChops.difference(a, b).getbbox() if a.size == b.size else (0, 0, *b.size)
+
+    def moving(self, now: float) -> Box | None:
+        """Where something moved in the last seconds."""
+        return union([b for t, b in self.moves if now - t <= 2 * QUIET_S])
+
+    def feed(self, frame: Image.Image, t: float) -> bool:
+        if self._diff(self.prev, frame):
+            self.t_moved = t
+        self.prev = frame
+        d = self._diff(self.since, frame)
+        if d and not (d[2] - d[0] <= CARET_PX[0] and d[2] - d[0] < d[3] - d[1] <= CARET_PX[1]):
+            self.moves = [*self.moves[-50:], (t, d)]
+            self.since, self.t_since, d = frame, t, None
+        return t - self.t_moved >= QUIET_S - 1e-6 or (d is None and t - self.t_since >= QUIET_S - 1e-6)
+
+
+# ---------------- scroll(until=...) ----------------
+
+STRIPS = 8  # a pane is compared in strips: a scrollbar or a video spoils only its own
+STRIP_W = 16  # ... each reduced to this many pixels per row
+SHIFT_ROWS = 12  # rows that must agree
+
+
+def shift(a: Image.Image, b: Image.Image, sideways: bool = False) -> tuple[int, int] | None:
+    """How far the content moved up (sideways: to the left) from frame a to frame b, as (pixels, rows from the first to
+    the last one found in both frames). (0, ...): nearly all of it stayed. None: nothing recognizable is in both frames.
+    Rows are matched as they are, and only those that occur once in each frame."""
+    if a.size != b.size:
+        return None
+    if sideways:
+        a, b = (i.transpose(Image.Transpose.TRANSPOSE) for i in (a, b))
+    votes: dict[int, list[int]] = {}  # way -> rows of b
+    rows = 0
+    w, h = a.size
+    for n in range(STRIPS):
+        box = (w * n // STRIPS, 0, w * (n + 1) // STRIPS, h)
+        if box[2] <= box[0]:
+            continue
+        found = []
+        for img in (a, b):
+            data = img.crop(box).convert("L").resize((STRIP_W, h), Image.Resampling.BOX).tobytes()
+            once: dict[bytes, int] = {}
+            for y in range(h):
+                row = data[y * STRIP_W:(y + 1) * STRIP_W]
+                if max(row) - min(row) > 8:  # an even row says nothing
+                    once[row] = -1 if row in once else y
+            found.append({r: y for r, y in once.items() if y >= 0})
+        rows += len(found[1])
+        for row, y in found[1].items():
+            if row in found[0]:
+                votes.setdefault(found[0][row] - y, []).append(y)
+    ways = sorted(((len(ys), d) for d, ys in votes.items() if d > 0), reverse=True)
+    if ways and ways[0][0] >= SHIFT_ROWS and (len(ways) == 1 or ways[0][0] >= 2 * ways[1][0]):
+        ys = votes[ways[0][1]]
+        return ways[0][1], max(ys) - min(ys) + 1
+    return (0, h) if len(votes.get(0, ())) >= max(SHIFT_ROWS, 0.8 * rows) else None

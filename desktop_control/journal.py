@@ -38,6 +38,8 @@ WORDS = {  # the values that may be written as they are; any other string gives 
     "button": {"left", "right", "middle"},
     "direction": {"up", "down", "left", "right"},
     "action": {"close", "minimize", "maximize", "restore", "move", "resize", "read", "write"},
+    "look": {"changed"},
+    "until": {"changed", "quiet", "window"},
 }
 # Error text -> code. The text itself is never written. First match wins.
 CODES = [(code, re.compile(rx, re.I)) for code, rx in (
@@ -53,8 +55,8 @@ CODES = [(code, re.compile(rx, re.I)) for code, rx in (
     ("no_focus", r"did not confirm keyboard focus|the focus moved"),
     ("still_open", r"^still open"),
     ("no_effect", r"did not \w+: the system or the app ignored"),
-    ("still_there", r"^.{0,300}? is still there after"),
-    ("not_found", r"^window .* not found|^no active window|^no .* in window|not found within|was not present"),
+    ("still_there", r"^.{0,300}? is still (there|open) after|^not quiet within"),
+    ("not_found", r"^window .* not found|^no active window|^no .* in window|not found within|was not (present|there)|^no (change|window .*) within"),
     ("unsupported", r"not supported"),
     ("missing_tool", r"is not installed"),
     ("not_confirmed", r"not confirmed|could not confirm"),

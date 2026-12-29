@@ -37,17 +37,17 @@ are welcome.
 
 | Tool | What it does |
 |---|---|
-| `screenshot(grid, marks, monitor, x0, y0, x1, y1, window, skip_if_unchanged)` | Screenshot, 1366 px wide by default, with the cursor marked; if the backend can't read the real pointer, no crosshair is drawn and the reply says so. `marks=True` numbers the buttons and fields of the active window, from the accessibility tree or, if the app has none, from OCR (green marks, 120 at most). `grid=True` adds an aiming grid. `x0..y1` return only that crop to save tokens; coordinates stay those of the full screenshot. `window=` crops to one window without bringing it forward and says when it is covered (on X11; elsewhere that the order is unknown). `skip_if_unchanged=True` returns one line of text if the picture would be exactly the previous one |
+| `screenshot(grid, marks, monitor, x0, y0, x1, y1, window, skip_if_unchanged, changed)` | Screenshot, 1366 px wide by default, with the cursor marked; if the backend can't read the real pointer, no crosshair is drawn and the reply says so. `marks=True` numbers the buttons and fields of the active window, from the accessibility tree or, if the app has none, from OCR (green marks, 120 at most). `grid=True` adds an aiming grid. `x0..y1` return only that crop to save tokens; coordinates stay those of the full screenshot. `window=` crops to one window without bringing it forward and says when it is covered (on X11; elsewhere that the order is unknown). `skip_if_unchanged=True` returns one line of text if the picture would be exactly the previous one. `changed=True` returns only the part that differs from the last picture, see [below](#fewer-tokens) |
 | `find_text(query, region)` | OCR: finds text anywhere (browser pages, Electron, games, images) so `ui_click` can press it. Reads Russian and Latin, ignores Latin/Cyrillic lookalike letters, and joins phrases split into adjacent boxes |
 | `zoom` | Shows a region at full resolution |
-| `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. `drag(path=...)` follows a curve. Points outside the latest screenshot are an error. Every action also names the windows it opened, closed or made active (not where only AT-SPI lists windows; on KDE not checked live) |
+| `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. `drag(path=...)` follows a curve. `scroll(until="text")` turns the wheel until the text is on the screen. Points outside the latest screenshot are an error. Every action also names the windows it opened, closed or made active (not where only AT-SPI lists windows; on KDE not checked live) |
 | `type_text(text, enter, window)` | Types any text, including Cyrillic and emoji. `\n` is a line break without submitting (Shift+Enter in chats). In terminals, multi-line text is refused because a pasted newline would run it. `window=` brings that window forward first and types nothing if it can't. `html=` pastes a table or formatted text at the caret (Linux) |
 | `key(combo, repeat, window, hold_ms)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text`. `hold_ms=` keeps one key or combo down for up to 5000 ms (Linux) and releases it also on an error, a cancellation or a moved mouse; your keyboard is not watched during the hold |
 | `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus. `ui_set_text(n, "", html="<table>...")` replaces a rich-text field's content, tables included (Linux), and reads it back. Browsers don't let a field be written through the tree: there it is focused, selected and typed into once the field itself confirmed the focus (Linux), and the reply says `typed via keyboard`. Rich editors without a role (`contenteditable`) are listed as `editor`, named by the text right before them: `editor "Lesson goals" (label from nearby text)` |
 | `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
 | `window_action(window, action, x, y, width, height)` | `close`, `minimize`, `maximize`, `restore`, `move`, `resize`, and a look at whether it happened. `close` asks the program and never kills it; a window that asks about unsaved changes gives `still open` and the name of the new dialog. If the name fits several windows, it asks for an id. X11 live; sway live for `close` and, on floating windows, `move` and `resize` (the rest is an error there); KDE through kdotool, **not tried on a real KDE**; not on Hyprland, GNOME Wayland, Windows and macOS |
 | `clipboard(action, text)` | `write` puts text on the clipboard and reads it back to check. `read` returns its text, up to 20,000 characters, **only with `DESKTOP_ALLOW_CLIPBOARD_READ=1`**. Linux (X11 and sway live) |
-| `wait_for(text, role, window, timeout, region, gone)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click`. `gone=True` waits until it disappears (two looks in a row without it; a failed read does not count) |
+| `wait_for(text, role, window, timeout, region, gone, until)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click`. `gone=True` waits until it disappears (two looks in a row without it; a failed read does not count). Without text: `until="changed"`, `"quiet"` or `"window"` |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; `ui_click` and `ui_set_text` can name the element (`query`, `role`, `window`) instead of using a number, and exactly one must match; `wait_for` works as a step (60 s of waiting in all); the batch stops at the first error and can be cancelled from the client |
 | `doctor` | Checks what works on this machine. The first line is the version, the commit and the number of tools |
 
@@ -72,6 +72,36 @@ Actions wait for the screen to react and go quiet instead of sleeping a fixed ti
 | `ui_find` | 112 | 6 |
 
 OCR (`find_text`) is not faster: about 0.7-0.8 s for a small region.
+
+## Fewer tokens
+
+A full screenshot costs the model about 1400 tokens (width × height / 750), and every call is one more turn. The same small
+jobs in a Chrome page, 1920x1080 Xvfb, `scripts/bench.py --tokens`:
+
+| Job | Before | Calls, picture tokens | Now | Calls, picture tokens |
+|---|---|---|---|---|
+| Press a button and see the result | `click(look=True)` | 1, 1399 | `click(look="changed")` | 1, 30 |
+| Open a menu in the page | `click(look=True)` | 1, 1399 | `click(look="changed")` | 1, 46 |
+| Load something that takes 4 s | `click`, then `wait(2)` and `screenshot` until it is there | 5-7, 4196-5595 | `batch`: `click`, `wait_for(until="changed")`, `look="changed"` | 1, 73 |
+| Find a text three screens down | `scroll(look=True)` until it is there | 3-4, 4196-5595 | `scroll(until="...")` | 1, 0 |
+
+These are the best cases: little changes on the screen. If much does, `look="changed"` returns the full picture.
+
+- **`look="changed"`** (every action and `batch`) and `screenshot(changed=True)` compare with what the model's last pictures
+  showed, not with the moment before the action, and every pixel counts: a change that no picture has shown yet is in the next
+  one. Coordinates stay those of the full screenshot. Changes far apart give one rectangle around them. The full picture comes
+  when that is more than half of the screen, when a window opened, closed or became active, when the monitor is another one,
+  with `marks=True`, without an earlier picture, and where a capture is slow (GNOME portal, spectacle).
+- **`wait_for(until="changed")`** ignores a caret, a small spinner and a clock with seconds, and says where they are. A small
+  change is reported about 1.3 s late: until then it could be one of those. A clock without seconds counts as a change when it
+  ticks. **`until="quiet"`** means that no pixel but a caret moved for 1 s, so a clock or a video needs `window` or `x0..y1`.
+  **`until="window"`** waits for a window by title, with `gone=True` until it closes.
+- **`scroll(until="...")`** looks after every turn, in the accessibility tree and with OCR. Two looks in a row must share a part
+  of the page, which it checks in the pictures; if they don't, it goes back and turns less, and if that does not help the
+  answer says that the text may have been passed. It saves turns, not seconds: OCR of a 1200x900 window takes about 3 s per
+  look (12-13 s for the job above, up to 24 s on a busy machine, against 2 s of plain scrolling plus the model's extra turns). After 30 s
+  it stops and says so. Text that is already in the window, for example in a side menu, stops it at once.
+- `wait_for(until="changed" | "quiet")` and `scroll(until=...)` are refused where a capture is slow. All of this was run on X11 only.
 
 ## Safety: what is protected and what is not
 
@@ -380,8 +410,9 @@ site (`ctrl+Enter` in a multi-line editor, access keys) or autosave gets around 
   browser's address bar. A line break in `type_text` that goes out as a key counts as Return.
 - In browsers and Electron apps `F12` and `ctrl+shift+I/J/C/K` are refused: code in the console can press any button.
 - The list is read at the start; no tool can change it. `doctor` shows it.
-- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, 0.5-0.8 s for the first click that
-  needs OCR. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
+- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, 0.7-0.9 s more for a click that needs OCR
+  (about 1.1 s on a busy machine). The first of those took 1.5-2.0 s; now the server loads the OCR model in the background when it
+  starts with this list, if the model is already downloaded. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
 - Checked in Chrome and GTK 3 on X11. On Wayland, Windows and macOS it is tested with mocks only.
 
 ### Journal of actions
