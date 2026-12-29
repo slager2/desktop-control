@@ -539,10 +539,10 @@ Before and after the token savings of 0.3.0, 2026-12-29: 15 of these tasks, one 
 | before (`51cb97d`) | 15 of 15 | 78 | 76,000 | $1.05 | 235 s |
 | after | 15 of 15 | 65 | 61,000 | $0.96 | 215 s |
 | with replies in words | 15 of 15 | 50 | 58,000 | $0.81 | 190 s |
+| with fewer invitations to take pictures, and a longer wait after a drag | 15 of 15 | 56 | 43,000 | $0.75 | 174 s |
 
-One run per task is little: take it as a direction, not as a measurement to the percent. The third row was run later the same day.
-Moving a file got worse in it (44 s instead of 22 s): the picture after the drop came too early. That is fixed since, and the tool
-descriptions no longer invite full pictures; neither has been measured with a model yet (`benchmarks/results-2026-12-29-*.jsonl`).
+One run per task is little: take it as a direction, not as a measurement to the percent. The last two rows were run later the same
+day. The last one has more calls than the one before, but fewer pictures (`benchmarks/results-2026-12-29-*.jsonl`).
 
 ```bash
 python benchmarks/run.py --out results.jsonl            # hidden displays; uses your Claude login, 100 runs
