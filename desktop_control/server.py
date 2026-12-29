@@ -133,6 +133,7 @@ class Cancelled(BackendError):
 # to read notifications/cancelled, and backends that keep per-thread state (COM on Windows) always
 # see the same thread. The tool logic itself stays synchronous.
 _worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="desktop-tool")
+RELEASE_AFTER = 5.0  # s: a cancelled step that still runs then hangs (sooner would cut a long drag short)
 _NEVER = threading.Event()  # the cancel flag of direct (non-MCP) calls: never set
 _cancel = _NEVER  # the cancel flag of the call running on the worker now
 
@@ -208,6 +209,13 @@ def mcp_wrapper(call):
             if not fut.done():
                 flag.set()
                 _worker.submit(release_input)
+
+                def let_go() -> None:  # the step hangs, and the release waits in the queue behind it
+                    if not fut.done():
+                        release_input()
+                t = threading.Timer(RELEASE_AFTER, let_go)
+                t.daemon = True
+                t.start()
             raise
     return run
 
@@ -3051,18 +3059,21 @@ def shutdown_release() -> None:
     SCREEN.close()
 
 
-def exit_soon(code: int, grace: float = 1.0) -> None:
+def exit_soon(code: int, grace: float = 1.0) -> threading.Timer:
     """End the process after `grace` seconds even if a normal exit hangs: the MCP stdin reader
-    thread blocks until the client closes the pipe. Input is already released by then."""
+    thread blocks until the client closes the pipe."""
     t = threading.Timer(grace, os._exit, (code,))
     t.daemon = True
     t.start()
+    return t
 
 
 def install_shutdown_handlers() -> None:
     """SIGTERM/SIGINT/atexit release held input (a drag or ctrl held when the client kills us)."""
     def on_signal(signum, frame):
+        watchdog = exit_soon(128 + signum, 15.0)  # the release itself may hang; closing our own screen takes a few seconds
         shutdown_release()
+        watchdog.cancel()
         if signum == signal.SIGINT:
             signal.default_int_handler(signum, frame)  # KeyboardInterrupt, as without the handler
         exit_soon(128 + signum)

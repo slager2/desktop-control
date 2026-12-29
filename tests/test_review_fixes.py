@@ -132,3 +132,79 @@ def test_only_a_missing_action_leads_to_the_next(monkeypatch):
 def test_a_disabled_button_is_an_error():
     r, pressed = windows_press({"Invoke": 0x80040200})
     assert "disabled" in r["error"] and pressed == ["Invoke"]
+
+
+# ---------------- letting go while something hangs ----------------
+
+def test_a_hanging_tool_does_not_keep_the_button_down(fake, monkeypatch):
+    monkeypatch.setattr(server, "RELEASE_AFTER", 0.1)
+    end, started = threading.Event(), threading.Event()
+
+    def hang():
+        started.set()
+        end.wait(5)
+
+    async def go():
+        t = asyncio.create_task(server.mcp_wrapper(hang)())
+        await asyncio.to_thread(started.wait, 5)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        for _ in range(100):
+            if ("release_all",) in fake.calls:
+                return True
+            await asyncio.sleep(0.02)
+        return False
+    try:
+        assert asyncio.run(go())
+    finally:
+        end.set()
+
+
+def test_the_watchdog_is_armed_before_the_release(fake, monkeypatch):
+    order, got = [], {}
+    monkeypatch.setattr(signal, "signal", lambda sig, h: got.__setitem__(sig, h))
+    monkeypatch.setattr(server.atexit, "register", lambda f, *a, **k: None)
+    monkeypatch.setattr(server, "exit_soon", lambda *a, **k: order.append("watchdog") or threading.Timer(0, lambda: None))
+    monkeypatch.setattr(server, "shutdown_release", lambda: order.append("release"))
+    server.install_shutdown_handlers()
+    with pytest.raises(SystemExit):
+        got[signal.SIGTERM](signal.SIGTERM, None)
+    assert order[:2] == ["watchdog", "release"]
+
+
+class Stuck:
+    """An X connection whose lock another thread holds."""
+    alive = True
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        t = threading.Thread(target=self.lock.acquire)
+        t.start()
+        t.join()
+
+    def __getattr__(self, name):
+        pytest.fail(f"{name} would wait for ever")
+
+
+def test_x11_lets_go_through_xdotool_when_the_connection_is_stuck(monkeypatch):
+    sent = []
+    b = X11Backend.__new__(X11Backend)
+    b._xl = Stuck()
+    monkeypatch.setattr(x11, "RELEASE_LOCK_WAIT", 0.05)
+    monkeypatch.setattr(x11.subprocess, "run", lambda cmd, **k: sent.append(tuple(cmd)))
+    b.release_all()
+    assert ("xdotool", "mouseup", "1") in sent
+
+
+def test_x11_a_key_held_by_xdotool_is_let_go(monkeypatch):
+    sent = []
+    b = X11Backend.__new__(X11Backend)
+    monkeypatch.setattr(b, "_x", lambda: None)
+    monkeypatch.setattr(x11, "xdo", lambda *a: None)
+    monkeypatch.setattr(x11.subprocess, "run", lambda cmd, **k: sent.append(tuple(cmd)))
+    b.hold("Right", 100, b.release_all)
+    assert ("xdotool", "keyup", "Right") in sent
+    sent.clear()
+    b.release_all()
+    assert ("xdotool", "keyup", "Right") not in sent

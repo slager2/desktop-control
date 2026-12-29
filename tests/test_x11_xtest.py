@@ -19,7 +19,7 @@ class FakeX:
     alive = True
 
     def __init__(self, held=()):
-        self.ev = []
+        self.ev, self.lock = [], threading.RLock()
         self.held = set(held)
         self.active, self.hint = 0x42, ("gnome-terminal-server", "Gnome-terminal")
 

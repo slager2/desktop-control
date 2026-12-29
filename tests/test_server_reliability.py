@@ -508,7 +508,7 @@ def hooks(monkeypatch):
     monkeypatch.setattr(signal, "signal", lambda sig, h: got["signals"].__setitem__(sig, h))
     monkeypatch.setattr(atexit, "register", lambda f, *a, **k: got["atexit"].append(f))
     monkeypatch.setattr(server.mcp, "run", lambda *a, **k: None)
-    monkeypatch.setattr(server, "exit_soon", lambda code: got.__setitem__("exit_soon", code), raising=False)
+    monkeypatch.setattr(server, "exit_soon", lambda code, grace=1.0: got.__setitem__("exit_soon", code) or threading.Timer(grace, print), raising=False)
     return got
 
 

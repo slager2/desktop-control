@@ -341,6 +341,9 @@ def _common_idle_reader(display: str):
         return None
 
 
+RELEASE_LOCK_WAIT = 1.0  # s
+
+
 class X11Backend(Backend):
     name = "x11"
     types_newlines = False  # the clipboard, in one paste
@@ -511,17 +514,20 @@ class X11Backend(Backend):
             check_key(k)
 
     _down: tuple[int, ...] = ()  # keycodes that hold() keeps down right now
+    _down_combo = ""  # ... or the combo, when xdotool holds it
 
     def hold(self, combo: str, ms: int, wait) -> None:
         self._check_combos([combo])
         xl = self._x()
         codes = xl and self._resolve(xl, combo)
         if not codes:
+            self._down_combo = combo
             try:
                 xdo("keydown", combo)
                 wait()
             finally:
                 xdo("keyup", combo)
+                self._down_combo = ""
             return
         for kc in xl.pressed_keycodes() & xl.modifier_keycodes():  # as in _xtest_keys
             xl.key(kc, False)
@@ -1154,8 +1160,9 @@ class X11Backend(Backend):
     # ---------------- misc ----------------
     def release_all(self) -> None:
         """Release mouse buttons 1-3 and every modifier; each step on its own, errors ignored."""
+        held = [("keyup", self._down_combo)] if self._down_combo else []
         xl = self._x()
-        if xl:
+        if xl and xl.lock.acquire(timeout=RELEASE_LOCK_WAIT):  # else another thread hangs in Xlib
             try:
                 for b in (1, 2, 3):
                     xl.button(b, False)  # the server drops releases of buttons/keys that are not down
@@ -1166,7 +1173,9 @@ class X11Backend(Backend):
                     return
             except Exception:
                 pass
-        for cmd in [("mouseup", b) for b in "123"] + [("keyup", k) for k in ("ctrl", "alt", "shift", "super")]:
+            finally:
+                xl.lock.release()
+        for cmd in held + [("mouseup", b) for b in "123"] + [("keyup", k) for k in ("ctrl", "alt", "shift", "super")]:
             try:
                 subprocess.run(["xdotool", *cmd], capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
             except Exception:
