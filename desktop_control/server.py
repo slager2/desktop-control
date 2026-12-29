@@ -1189,7 +1189,7 @@ def find_text(query: str = "", x0: int | None = None, y0: int | None = None, x1:
     the search to a region (faster). Results are numbered for ui_click (clicks the text's center).
     Full screen takes a few seconds; a region well under a second."""
     if not OCR.available():
-        raise BackendError('OCR is not installed: pip install "desktop-control[ocr]"')
+        raise BackendError(f"OCR: {OCR.problem()}")
     region = None
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
@@ -2517,15 +2517,19 @@ def ocr_rows() -> list[tuple[str, bool | None, str]]:
     """Doctor rows for OCR: the package and the model files, separately. Models are only looked
     for on disk, never loaded: rapidocr downloads a missing one on first use."""
     if not OCR.available():
-        return [("OCR package", False, 'not installed: pip install "desktop-control[ocr]"')]
+        return [("OCR package", False, OCR.problem() or "not installed")]
     lang = os.environ.get("DESKTOP_OCR_LANG", "ESLAV").lower()
     rows: list[tuple[str, bool | None, str]] = [("OCR package", True, "rapidocr and onnxruntime are installed")]
     d = ocr_models_dir()
     rec = sorted(d.glob(f"{lang}_*rec*.onnx")) if d and d.is_dir() else []
     det = sorted(d.glob("*det*.onnx")) if d and d.is_dir() else []
-    ver = re.search(r"PP-OCRv\d+", rec[0].name) if rec else None
-    if ver:  # the detector of the same PP-OCR generation as the recognizer
-        det = [f for f in det if ver.group(0) in f.name]
+    try:  # which generation finds the text is a setting of rapidocr's, and not always that of the recognizer
+        own = re.search(r"^Det:\n(?:[ \t].*\n|\n)*?[ \t]+ocr_version:\W*(PP-OCRv\d+)", (d.parent / "config.yaml").read_text("utf-8"), re.M)
+    except (OSError, AttributeError):
+        own = None
+    ver = own or (re.search(r"(PP-OCRv\d+)", rec[0].name) if rec else None)
+    if ver:
+        det = [f for f in det if ver.group(1) in f.name]
     if rec and det:
         rows.append(("OCR model", True, f"{rec[0].name}, {det[0].name}"))
     else:

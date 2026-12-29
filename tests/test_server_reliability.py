@@ -576,3 +576,44 @@ def test_shutdown_without_backend_is_quiet(hooks, monkeypatch):
     server.main()
     for f in hooks["atexit"]:
         f()  # no backend was ever created: nothing to release, no detect()
+
+
+# ---------- a server without a screen ----------
+
+def test_doctor_ocr_reads_the_detector_rapidocr_really_uses(fake, monkeypatch, tmp_path):
+    """rapidocr 3.10 finds text with PP-OCRv6 whatever reads it: the row said "not downloaded" for ever."""
+    monkeypatch.setattr(server.OCR, "available", lambda: True)
+    monkeypatch.delenv("DESKTOP_OCR_LANG", raising=False)
+    models = tmp_path / "models"
+    models.mkdir()
+    ocr_dir(models, "eslav_PP-OCRv5_rec_mobile.onnx", "PP-OCRv6_det_small.onnx")
+    monkeypatch.setattr(server, "ocr_models_dir", lambda: models)
+    (tmp_path / "config.yaml").write_text('Det:\n    engine_type: "onnxruntime"\n    ocr_version: "PP-OCRv6"\n\nCls:\n    ocr_version: "PP-OCRv4"\n')
+    assert "✓ OCR model" in server.doctor()
+    (tmp_path / "config.yaml").write_text('Det:\n    ocr_version: "PP-OCRv4"\n')
+    assert "✓ OCR model" not in server.doctor()
+
+
+def test_ocr_that_does_not_load_is_not_called_not_installed(fake, monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def broken(name, *a, **k):
+        if name == "rapidocr":
+            raise ImportError("libGL.so.1: cannot open shared object file")
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", broken)
+    line = next(ln for ln in server.doctor().splitlines() if "OCR package" in ln)
+    assert line.startswith("✗") and "libGL.so.1" in line and "pip install" not in line
+
+
+def test_ocr_model_that_cannot_be_downloaded_says_what_to_do(monkeypatch):
+    class DownloadFileException(Exception):
+        pass
+
+    def no_net(*a, **k):
+        raise DownloadFileException("Failed to download https://host/x/eslav_rec.onnx")
+    from PIL import Image
+    monkeypatch.setattr(server.OCR, "_get", lambda: no_net)
+    with pytest.raises(RuntimeError, match="https://host/x/eslav_rec.onnx.*internet.*models"):
+        server.OCR.read(Image.new("RGB", (31, 17), "white"))

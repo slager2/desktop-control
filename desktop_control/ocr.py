@@ -36,12 +36,19 @@ def lang_type(lang_enum, name: str):
 
 
 def available() -> bool:
+    return not problem()
+
+
+def problem() -> str:
+    """Why OCR cannot run; "" if it can. A system library that opencv lacks is not a missing package."""
     try:
         import onnxruntime  # noqa: F401
         import rapidocr  # noqa: F401
-        return True
-    except ImportError:
-        return False
+        return ""
+    except ModuleNotFoundError:
+        return 'not installed: pip install "desktop-control[ocr]"'
+    except ImportError as e:
+        return f"installed, but does not load: {e}"
 
 
 def _get():
@@ -49,7 +56,7 @@ def _get():
     with _lock:
         if _engine is None:
             if not available():
-                raise RuntimeError('OCR is not installed: pip install "desktop-control[ocr]"')
+                raise RuntimeError(f"OCR: {problem()}")
             logging.getLogger("RapidOCR").setLevel(logging.ERROR)
             from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
             lang = os.environ.get("DESKTOP_OCR_LANG", "ESLAV").upper()
@@ -80,7 +87,13 @@ def read(img: Image.Image) -> list[dict]:
     with _cache_lock:
         if key in _cache:
             return [dict(b) for b in _cache[key] if b["score"] >= floor]
-    r = _get()(arr)
+    try:
+        r = _get()(arr)
+    except Exception as e:
+        if type(e).__name__ != "DownloadFileException":
+            raise
+        raise RuntimeError(f"OCR needs a model that is not here yet: {e}. It is downloaded once, so this machine needs internet "
+                           "the first time; or put that file into the folder rapidocr/models that doctor names") from e
     out = []
     if r.txts is None:
         with _cache_lock:
