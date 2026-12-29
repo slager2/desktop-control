@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-30)
 
 The first tagged release. Before it, everybody installed whatever was in `main`.
 
