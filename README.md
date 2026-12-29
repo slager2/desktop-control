@@ -44,15 +44,18 @@ are welcome.
 | `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. `drag(path=...)` follows a curve. `scroll(until="text")` turns the wheel until the text is on the screen. Points outside the latest screenshot are an error. Every action also names the windows it opened, closed or made active (not where only AT-SPI lists windows; on KDE not checked live) |
 | `type_text(text, enter, window)` | Types any text, including Cyrillic and emoji. `\n` is a line break without submitting (Shift+Enter in chats). In terminals, multi-line text is refused because a pasted newline would run it. `window=` brings that window forward first and types nothing if it can't. `html=` pastes a table or formatted text at the caret (Linux) |
 | `key(combo, repeat, window, hold_ms)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text`. `hold_ms=` keeps one key or combo down for up to 5000 ms (Linux) and releases it also on an error, a cancellation or a moved mouse; your keyboard is not watched during the hold |
-| `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus. `ui_set_text(n, "", html="<table>...")` replaces a rich-text field's content, tables included (Linux), and reads it back. Browsers don't let a field be written through the tree: there it is focused, selected and typed into once the field itself confirmed the focus (Linux), and the reply says `typed via keyboard`. Rich editors without a role (`contenteditable`) are listed as `editor`, named by the text right before them: `editor "Lesson goals" (label from nearby text)` |
-| `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
+| `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus. `ui_set_text(n, "", html="<table>...")` replaces a rich-text field's content, tables included (Linux), and reads it back. Browsers don't let a field be written through the tree: there it is focused, selected and typed into once the field itself confirmed the focus (Linux), and the reply says `typed via keyboard`. Rich editors without a role (`contenteditable`) are listed as `editor`, named by the text right before them: `editor "Lesson goals"`. An element out of sight is scrolled to first, and `ui_set_text` picks an option of a drop-down list by its text (Linux) |
+| `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running. It waits up to 8 s (`timeout=`) for the window and says what is in it |
 | `window_action(window, action, x, y, width, height)` | `close`, `minimize`, `maximize`, `restore`, `move`, `resize`, and a look at whether it happened. `close` asks the program and never kills it; a window that asks about unsaved changes gives `still open` and the name of the new dialog. If the name fits several windows, it asks for an id. X11 live; sway live for `close` and, on floating windows, `move` and `resize` (the rest is an error there); KDE through kdotool, **not tried on a real KDE**; not on Hyprland, GNOME Wayland, Windows and macOS |
 | `clipboard(action, text)` | `write` puts text on the clipboard and reads it back to check. `read` returns its text, up to 20,000 characters, **only with `DESKTOP_ALLOW_CLIPBOARD_READ=1`**. Linux (X11 and sway live) |
 | `wait_for(text, role, window, timeout, region, gone, until)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click`. `gone=True` waits until it disappears (two looks in a row without it; a failed read does not count). Without text: `until="changed"`, `"quiet"` or `"window"` |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; `ui_click` and `ui_set_text` can name the element (`query`, `role`, `window`) instead of using a number, and exactly one must match; `wait_for` works as a step (60 s of waiting in all); the batch stops at the first error and can be cancelled from the client |
+| `recipe(action, name, ...)` | Saves the last steps that worked under a name and runs them again with other values, without the model thinking through each step. Refuses `launch` and clicks by coordinates. From a terminal: `desktop-control recipe NAME KEY=TEXT` |
 | `doctor` | Checks what works on this machine. The first line is the version, the commit and the number of tools |
 
-Every action can return a screenshot right away (`look=True`); clicks, typing, keys, scrolling and
+On Linux every action says in words what appeared, changed or went away in the window, and a dialog that opened is listed with its
+buttons (tried on X11; Wayland uses the same code but was not tried live). `batch` adds a picture by itself when words cannot tell or a step failed. `look="full"` returns a screenshot after any
+action, `look="changed"` only the changed part; clicks, typing, keys, scrolling and
 window switches can also number its elements for the next `ui_click` (`marks=True`). If the screen
 didn't change, the reply says so, which makes misses easy to catch; if it did, the reply names the
 changed area. Where a capture is slow or may show a dialog (the portal, spectacle), this check is
@@ -86,7 +89,7 @@ jobs in a Chrome page, 1920x1080 Xvfb, `scripts/bench.py --tokens`:
 | Load something that takes 4 s | `click`, then `wait(2)` and `screenshot` until it is there | 5-7, 4196-5595 | `batch`: `click`, `wait_for(until="changed")`, `look="changed"` | 1, 73 |
 | Find a text three screens down | `scroll(look=True)` until it is there | 3-4, 4196-5595 | `scroll(until="...")` | 1, 0 |
 
-These are the best cases: little changes on the screen. If much does, `look="changed"` returns the full picture.
+These are the best cases, measured before replies in words, which often need no picture at all: little changes on the screen. If much does, `look="changed"` returns the full picture.
 
 - **`look="changed"`** (every action and `batch`) and `screenshot(changed=True)` compare with what the model's last pictures
   showed, not with the moment before the action, and every pixel counts: a change that no picture has shown yet is in the next
@@ -535,9 +538,11 @@ Before and after the token savings of 0.3.0, 2026-12-29: 15 of these tasks, one 
 |---|---|---|---|---|---|
 | before (`51cb97d`) | 15 of 15 | 78 | 76,000 | $1.05 | 235 s |
 | after | 15 of 15 | 65 | 61,000 | $0.96 | 215 s |
+| with replies in words | 15 of 15 | 50 | 58,000 | $0.81 | 190 s |
 
-One run per task is little: take it as a direction, not as a measurement to the percent. The model still asked for the full
-picture in about two looks of three (`benchmarks/results-2026-12-29-*.jsonl`).
+One run per task is little: take it as a direction, not as a measurement to the percent. The third row was run later the same day.
+Moving a file got worse in it (44 s instead of 22 s): the picture after the drop came too early. That is fixed since, and the tool
+descriptions no longer invite full pictures; neither has been measured with a model yet (`benchmarks/results-2026-12-29-*.jsonl`).
 
 ```bash
 python benchmarks/run.py --out results.jsonl            # hidden displays; uses your Claude login, 100 runs

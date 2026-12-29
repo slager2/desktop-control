@@ -17,6 +17,11 @@ What is in it, for those who took an early copy:
 - **GNOME on Wayland** without permission dialogs, GNOME 46 and 50. Checked in containers only, not yet on a real desktop. Windows
   need our shell extension: `desktop-control gnome-extension`.
 - **Fewer tokens and turns**: `look="changed"`, `wait_for(until=...)`, `scroll(until="text")`, shorter tool descriptions.
+- **Replies in words** (Linux): after an action the agent is told what appeared, changed or went away, and what a new dialog asks, so
+  it seldom needs a picture. `launch` waits for the window and says what is in it.
+- **Lists and elements out of sight** in one step: `ui_set_text` picks an option by its text, `ui_click` scrolls to its element (Linux).
+- **Recipes**: a task that worked can be saved and run again with other values, by the agent or with `desktop-control recipe`.
+- After a drag the reply waits until the file has really left its old place.
 - Reading the screen (OCR) is about twice as fast.
 - The plugin now updates with releases, not with every commit.
 - Keys and drags wait longer for slow programs, and "no visible change" no longer sounds like a failure: file managers answered late,
