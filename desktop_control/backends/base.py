@@ -208,6 +208,10 @@ class Backend(ABC):
         "stale"|"no focused field"|text}. The value of a secret field is never returned."""
         raise BackendError(f"{self.name}: reading a field is not supported")
 
+    def a11y_focused(self, window: dict, item: dict) -> dict:
+        """a11y_field for one look at "states": a backend that can leaves the text out."""
+        return self.a11y_field(window, item)
+
     # ---- DESKTOP_DENY_BUTTONS (deny_buttons.py); not used while the list is empty ----
     types_newlines: bool = True
     """type_text sends line breaks, tabs and maybe spaces as keys (False: it pastes the text whole,

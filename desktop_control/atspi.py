@@ -848,7 +848,7 @@ def field(w, a):
         states.append("disabled")
     out = {"role": role, "name": sanitize(node.name, 80), "path": path, "ref": ref_of(node), "states": states,
            "secret": secret, "multiline": st.contains(pyatspi.STATE_MULTI_LINE), "value": "", "rows": [], "truncated": False}
-    if secret or role == "terminal":
+    if secret or role == "terminal" or a[4:5] == ["brief"]:
         return out
     if _hide_text(role, st):
         return {**out, "truncated": True}  # GTK 4: cannot be told from a password, never read

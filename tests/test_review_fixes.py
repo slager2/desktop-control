@@ -208,3 +208,14 @@ def test_x11_a_key_held_by_xdotool_is_let_go(monkeypatch):
     sent.clear()
     b.release_all()
     assert ("xdotool", "keyup", "Right") not in sent
+
+
+# ---------------- the focus check does not read the field ----------------
+
+def test_the_focus_check_reads_no_text(monkeypatch):
+    seen = []
+    for cls in (X11Backend, WaylandBackend):
+        b = object.__new__(cls)
+        monkeypatch.setattr(b, "_atspi", lambda w, mode, *a: seen.append((mode, *a)) or {"states": ["focused"]}, raising=False)
+        assert b.a11y_focused({}, {"path": "0.1", "role": "entry", "name": "Тема", "ref": "/r"})["states"] == ["focused"]
+    assert seen == [("field", "0.1", "entry", "Тема", "/r", "brief")] * 2

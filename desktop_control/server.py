@@ -1764,6 +1764,14 @@ def read_field(w: dict, it: dict | None = None) -> dict:
         return {"error": str(e)}
 
 
+def focus_of(w: dict, it: dict) -> dict:
+    """read_field without the text: asked several times around every key, and the text may be long."""
+    try:
+        return backend().a11y_focused(w, it)
+    except BackendError as e:
+        return {"error": str(e)}
+
+
 TERMINAL_HTML = "a terminal does not take HTML: nothing pasted, use type_text without html"
 TERMINAL_FIELD = "a terminal is not a text field: nothing typed, use type_text"
 
@@ -1826,7 +1834,7 @@ def paste_html_here(html: str, text: str) -> tuple[str, bool]:
         if not is_active(w):
             raise BackendError(f'window "{w["title"]}" is no longer active: nothing pasted')
         if known:
-            now = read_field(w, f)
+            now = focus_of(w, f)
             if now.get("error") or "focused" not in now.get("states", []):
                 raise BackendError("the focus moved to another element: nothing pasted")
     with clip_notes() as notes:
@@ -1875,11 +1883,11 @@ def take_field(w: dict, it: dict, nothing: str, terminal: str, multiline: bool =
         acted()
         for _ in range(10):  # the tree learns about the click a moment later
             rest(0.05)
-            if "focused" in read_field(w, it).get("states", []):
+            if "focused" in focus_of(w, it).get("states", []):
                 break
 
     def confirm():
-        now = read_field(w, it)
+        now = focus_of(w, it)
         if now.get("error") or "focused" not in now.get("states", []):
             raise BackendError(f'field "{name_of(it)}" did not confirm keyboard focus: {nothing}')
         if not is_active(w):
