@@ -14,7 +14,7 @@ PLUGIN = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="ut
 def test_manifests_agree_and_name_real_files():
     entry, = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"]
     assert entry["name"] == PLUGIN["name"] and entry["source"] == "./"
-    assert "version" not in PLUGIN  # without one every commit is an update
+    assert PLUGIN["version"]  # users get an update with a release, not with every commit; test_release.py compares it
     assert all((ROOT / d / "SKILL.md").is_file() for d in PLUGIN["skills"])
     server = PLUGIN["mcpServers"]["desktop"]
     assert (ROOT / server["args"][0].removeprefix("${CLAUDE_PLUGIN_ROOT}/")).is_file()

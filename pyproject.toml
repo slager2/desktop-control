@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "desktop-control"
-version = "0.2.0"
+dynamic = ["version"]
 description = "MCP server that lets Claude see and drive a desktop: screenshots, mouse, keyboard, windows, accessibility tree, OCR"
 readme = "README.md"
 license = "MIT"
@@ -43,6 +43,9 @@ desktop-control = "desktop_control.cli:main"
 Homepage = "https://github.com/slager2/desktop-control"
 Issues = "https://github.com/slager2/desktop-control/issues"
 
+[tool.hatch.version]
+path = "desktop_control/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["desktop_control"]
 
@@ -59,6 +62,7 @@ include = [
     "install.sh",
     "install.ps1",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
 ]
 

@@ -1,5 +1,6 @@
 {
   "name": "desktop-control",
+  "version": "0.3.0",
   "description": "Computer use for Claude Code on Linux: screenshots, mouse, keyboard, windows, buttons and fields by name, OCR. On your screen or on a screen of its own that you can watch.",
   "author": { "name": "slager2" },
   "homepage": "https://github.com/slager2/desktop-control",

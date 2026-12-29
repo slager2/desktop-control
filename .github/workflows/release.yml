@@ -1,0 +1,28 @@
+name: Release
+
+# A tag v1.2.3 makes a GitHub release with the wheel, the sdist and the text of CHANGELOG.md.
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python scripts/release_notes.py "$TAG" > "$RUNNER_TEMP/notes.md"
+      - run: pip install build && python -m build
+      - name: The wheel installs and starts
+        run: |
+          python -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q dist/*.whl
+          cd "$RUNNER_TEMP" && test "v$(v/bin/python -c 'import desktop_control; print(desktop_control.__version__)')" = "$TAG"
+      - run: gh release create "$TAG" dist/* --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
