@@ -159,7 +159,7 @@ def test_profiles_table():
     assert S.PROFILES["type_text"] == S.Profile(100, 50, 250)
     assert S.PROFILES["scroll"] == S.Profile(120, 75, 550)
     assert S.PROFILES["focus_window"] == S.Profile(250, 80, 800)
-    assert S.PROFILES["drag"] == S.Profile(400, 75, 1000)
+    assert S.PROFILES["drag"] == S.Profile(400, 400, 2000)
     b = S.in_batch(S.PROFILES["click"], "click")
     assert b.quiet_ms == 50 and b.max_ms == 250 and b.skip_first
     k = S.in_batch(S.PROFILES["key"], "key")

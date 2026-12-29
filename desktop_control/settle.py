@@ -56,7 +56,8 @@ class Profile:
 
 
 # key and drag start work in the program: Nemo shows a new folder 210-236 ms after the key on an idle machine, and an
-# answer "nothing happened" that comes too early makes the model do it twice.
+# answer "nothing happened" that comes too early makes the model do it twice. After a drop the screen stands still
+# before the file leaves its old place: with 75 ms of quiet 5 pictures of 5 showed it unmoved, with 400 ms none did.
 PROFILES = {
     "click": Profile(180, 70, 600),
     "ui_click": Profile(180, 70, 600),
@@ -64,7 +65,7 @@ PROFILES = {
     "type_text": Profile(100, 50, 250),
     "scroll": Profile(120, 75, 550),
     "focus_window": Profile(250, 80, 800),
-    "drag": Profile(400, 75, 1000),
+    "drag": Profile(400, 400, 2000),
 }
 BATCH_QUIET_MS, BATCH_MAX_MS = 50, 250
 SKIP_FIRST_IN_BATCH = {"click", "ui_click"}
