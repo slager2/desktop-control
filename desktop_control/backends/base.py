@@ -33,6 +33,8 @@ from PIL import Image
 
 from ..a11y import deny_item, deny_match, plain_name
 
+UNKNOWN_RESULT_MSG = "result unknown: the press may have worked, check a screenshot"
+
 
 class BackendError(RuntimeError):
     """A readable failure to report to the model (Russian or English text is fine)."""

@@ -28,7 +28,7 @@ from PIL import Image
 from ..a11y import matcher
 from ..apps import is_chromium_like
 from ..keys import PUNCT_CHAR, canon_key, split
-from .base import Backend, BackendError
+from .base import UNKNOWN_RESULT_MSG, Backend, BackendError
 
 # ---- keys (Carbon kVK_* virtual keycodes, ANSI layout) ----
 ANSI = {
@@ -116,7 +116,6 @@ TEXT_ROLES = {"entry", "password text", "text"}
 AX_ERR_INVALID_ELEMENT = -25202
 AX_ERR_CANNOT_COMPLETE = -25204  # also what a messaging timeout returns: the action may have run
 AX_ERR_ACTION_UNSUPPORTED = -25206
-UNKNOWN_RESULT_MSG = "result unknown: the press may have worked, check a screenshot"
 PASSWORD_MSG = "password field: the human must fill it"  # a11y_act; a11y_set_text uses the contract's "password"
 CHILD_NAMED = {"push button", "link", "list item", "table cell", "tree item", "menu item", "page tab", "check box",
                "radio button"}

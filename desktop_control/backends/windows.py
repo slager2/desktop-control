@@ -23,7 +23,7 @@ from PIL import Image
 from ..a11y import matcher
 from ..apps import is_chromium_like
 from ..keys import MODIFIERS, PUNCT_CHAR
-from .base import Backend, BackendError, terminal_line
+from .base import UNKNOWN_RESULT_MSG, Backend, BackendError, terminal_line
 
 # Fixed-width types so the struct layouts are right on Windows and checkable on Linux.
 DWORD, LONG, WORD, UINT = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint32
@@ -104,6 +104,8 @@ TEXT_ROLES = {"entry", "password text", "text"}
 MODIFIER_VKS = {0x10, 0x11, 0x12, 0x5B}
 PASSWORD_MSG = "password field: the human must fill it"  # a11y_act; a11y_set_text uses the contract's "password"
 LIMIT, BUDGET, SEARCH_BUDGET, TEXT_LIMIT = 80, 4000, 20000, 6000
+NO_ACTION = {0x80040204, 0x80004001}  # UIA_E_NOTSUPPORTED, E_NOTIMPL
+ELEMENT_DISABLED = 0x80040200  # UIA_E_ELEMENTNOTENABLED
 
 
 # ---- pure helpers (no Windows API; unit-tested on any OS) ----
@@ -865,33 +867,27 @@ class WindowsBackend(Backend):
             if it["_password"] or it["role"] == "password text":
                 return {"error": PASSWORD_MSG}
             if it["role"] not in TEXT_ROLES:  # invoking an entry could submit it; a click just focuses
-                if p := self._pattern(UIA, el, PAT_INVOKE, UIA.IUIAutomationInvokePattern):
+                def expand(p):
+                    if p.CurrentExpandCollapseState == 1:
+                        p.Collapse()
+                        return "collapse"
+                    p.Expand()
+                    return "expand"
+                for pid, iface, act in ((PAT_INVOKE, UIA.IUIAutomationInvokePattern, lambda p: p.Invoke() or "invoke"),
+                                        (PAT_TOGGLE, UIA.IUIAutomationTogglePattern, lambda p: p.Toggle() or "toggle"),
+                                        (PAT_SELITEM, UIA.IUIAutomationSelectionItemPattern, lambda p: p.Select() or "select"),
+                                        (PAT_EXPAND, UIA.IUIAutomationExpandCollapsePattern, expand)):
+                    if not (p := self._pattern(UIA, el, pid, iface)):
+                        continue
                     try:
-                        p.Invoke()
-                        return {"ok": True, "action": "invoke"}
-                    except Exception:
-                        pass
-                if p := self._pattern(UIA, el, PAT_TOGGLE, UIA.IUIAutomationTogglePattern):
-                    try:
-                        p.Toggle()
-                        return {"ok": True, "action": "toggle"}
-                    except Exception:
-                        pass
-                if p := self._pattern(UIA, el, PAT_SELITEM, UIA.IUIAutomationSelectionItemPattern):
-                    try:
-                        p.Select()
-                        return {"ok": True, "action": "select"}
-                    except Exception:
-                        pass
-                if p := self._pattern(UIA, el, PAT_EXPAND, UIA.IUIAutomationExpandCollapsePattern):
-                    try:
-                        if p.CurrentExpandCollapseState == 1:
-                            p.Collapse()
-                            return {"ok": True, "action": "collapse"}
-                        p.Expand()
-                        return {"ok": True, "action": "expand"}
-                    except Exception:
-                        pass
+                        return {"ok": True, "action": act(p)}
+                    except Exception as e:
+                        code = (getattr(e, "hresult", None) or 0) & 0xFFFFFFFF
+                        if code in NO_ACTION:
+                            continue  # nothing happened: try the next
+                        if code == ELEMENT_DISABLED:
+                            return {"error": "the element is disabled: nothing was pressed"}
+                        return {"error": UNKNOWN_RESULT_MSG}  # another pattern or a click could press it twice
             out = {"ok": False}
             try:  # fresh position for the mouse fallback
                 r = el.CurrentBoundingRectangle

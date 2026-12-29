@@ -88,3 +88,47 @@ def test_the_helper_reads_as_much_as_asked(monkeypatch):
         out = []
         atspi.text(Node("ж" * 50000), out, set(), [100, 0], limit)
         assert limit <= len("\n".join(out)) <= limit + 1
+
+
+# ---------------- Windows: one press ----------------
+
+class ComError(Exception):
+    def __init__(self, code):
+        self.hresult = code - (1 << 32)
+
+
+def windows_press(errors, role="push button"):
+    """a11y_act on an element all of whose patterns exist; errors: pattern method -> HRESULT."""
+    pressed = []
+
+    class Pattern:
+        CurrentExpandCollapseState = 0
+
+        def __getattr__(self, name):
+            def run():
+                pressed.append(name)
+                if name in errors:
+                    raise ComError(errors[name])
+            return run
+    b = object.__new__(win.WindowsBackend)
+    b._run_uia = lambda fn, timeout=30: fn()
+    b._uia = lambda: (type("U", (), {"__getattr__": lambda s, n: n})(), None, None)
+    b._resolve = lambda window, item: (object(), {"role": role, "name": "Удалить", "_password": False, "x": 1, "y": 1, "w": 9, "h": 9})
+    b._pattern = lambda UIA, el, pid, iface: Pattern()
+    return b.a11y_act({}, {"path": "1", "role": role}), pressed
+
+
+@pytest.mark.parametrize("code", [0x80131505, 0x80004005, 0x80040201])  # timeout, E_FAIL, element gone
+def test_a_press_that_may_have_worked_is_not_repeated(code):
+    r, pressed = windows_press({"Invoke": code})
+    assert "result unknown" in r["error"] and pressed == ["Invoke"]
+
+
+def test_only_a_missing_action_leads_to_the_next(monkeypatch):
+    r, pressed = windows_press({"Invoke": 0x80040204})  # UIA_E_NOTSUPPORTED
+    assert r == {"ok": True, "action": "toggle"} and pressed == ["Invoke", "Toggle"]
+
+
+def test_a_disabled_button_is_an_error():
+    r, pressed = windows_press({"Invoke": 0x80040200})
+    assert "disabled" in r["error"] and pressed == ["Invoke"]
