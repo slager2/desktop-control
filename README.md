@@ -137,16 +137,16 @@ Not protected:
 /plugin install desktop-control@desktop-control
 ```
 
-Restart Claude Code and run `/desktop-control:setup`. It installs the Python packages into the plugin's own folder, says which
-system packages are missing, and asks whether Claude should work on your screen or on
-[a screen of its own](#a-screen-of-the-agents-own). Restart once more, then ask for something: "open the calculator and
+Then run `/desktop-control:setup`. It asks whether Claude should work on your screen or on
+[a screen of its own](#a-screen-of-the-agents-own), installs the Python packages into the plugin's own folder, and gives one command
+for the system packages that are missing. Reconnect the server in `/mcp`, then ask for something: "open the calculator and
 work out 17 × 23". In the plugin the tools are named `mcp__plugin_desktop-control_desktop__*`, which matters for permission rules.
 
 **With the installer**, Linux / macOS:
 
 ```bash
 git clone https://github.com/slager2/desktop-control ~/desktop-control
-~/desktop-control/install.sh
+~/desktop-control/install.sh                    # --screen window or hidden: a screen of its own for Claude
 ```
 
 Windows:
@@ -158,7 +158,7 @@ powershell -ExecutionPolicy Bypass -File $HOME\desktop-control\install.ps1
 
 The installer does the following:
 1. creates a venv and installs the package with OCR;
-2. registers the MCP server `desktop` in Claude Code (user scope);
+2. registers the MCP server `desktop` in Claude Code (user scope); run again, it keeps the settings you gave that server;
 3. links the skill into `~/.claude/skills/desktop-control`;
 4. runs `doctor`.
 
@@ -166,7 +166,7 @@ After an update (`git pull` and the installer again) reconnect the server (`/mcp
 a new chat: until then the old process keeps running and the client may keep the old tool descriptions.
 `doctor` shows which commit is running.
 
-On Linux it prints the apt/dnf/pacman packages if any are missing. On macOS it reminds you to
+On Linux it prints one apt, dnf or pacman command if packages are missing; `doctor` shows the same one. On macOS it reminds you to
 grant Screen Recording and Accessibility.
 
 **KDE Plasma (Wayland)** needs `dotool` for the mouse. ydotool's "absolute" moves always end at
@@ -200,6 +200,29 @@ pip install "desktop-control[all] @ git+https://github.com/slager2/desktop-contr
 claude mcp add desktop -s user -- desktop-control
 ```
 
+### On a server without a screen
+
+For an agent that lives on a server and has to look at the desktop programs it builds. On Ubuntu 24.04 or Debian 13:
+
+```bash
+sudo apt update && sudo apt install python3 python3-venv xvfb metacity dbus at-spi2-core fonts-dejavu-core xdotool xclip wmctrl x11-utils libglib2.0-bin libgtk-3-bin xdg-utils python3-pyatspi libxss1 libgl1 -y --no-install-recommends
+git clone https://github.com/slager2/desktop-control ~/desktop-control
+~/desktop-control/install.sh --screen hidden
+```
+
+As root leave out `sudo`; `git` is needed too. On another distro run `install.sh` first: it prints that command for apt, dnf or pacman. With the plugin
+the same is `/desktop-control:setup hidden`. The screen is an invisible one of 1366x768 ([more about it](#a-screen-of-the-agents-own),
+[how to watch it](#watching-it-from-another-computer)).
+
+- **Containers:** start them with `docker run --init`. Without it nobody collects dead processes, and an agent that works for
+  weeks leaves some with every text it types.
+- **Chrome** does not run as root, nor in a container that forbids its sandbox (Docker's default). `launch` says so then. Use Firefox,
+  or, if the container itself is protection enough for you, set `DESKTOP_BROWSER_SANDBOX=off`: then a bad web page is held back by the
+  container alone.
+- The first `find_text` downloads the OCR model (8 MB), so it needs internet once.
+
+`scripts/clean_install.sh [IMAGE]` does all this in a clean Docker container and lets an MCP client start a program, type and click there.
+
 ### Settings (environment variables)
 
 | Variable | Default | Meaning |
@@ -219,6 +242,7 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_DENY_BUTTONS` | empty | Buttons the agent must not press, see [below](#buttons-the-agent-must-not-press) |
 | `DESKTOP_SCREEN` | off | `window` or `hidden`: the agent works on a screen of its own, see [below](#a-screen-of-the-agents-own) (Linux) |
 | `DESKTOP_SCREEN_SIZE` | `1366x768` | Size of that screen |
+| `DESKTOP_BROWSER_SANDBOX` | on | `off`: Chrome and Electron apps on that screen run without their sandbox, see [above](#on-a-server-without-a-screen) |
 | `DESKTOP_VIEW` | off | `watch` or `control`: see that screen over VNC, see [below](#watching-it-from-another-computer) |
 | `DESKTOP_VIEW_PASSWORD_FILE` | random | File with the VNC password, yours and `chmod 600`. Unset: a new random password each time |
 | `DESKTOP_VIEW_LISTEN` | `127.0.0.1` | IPv4 address the VNC server listens on. Anything else opens it to the network |
@@ -236,7 +260,8 @@ accept larger images, so there you can raise the caps for sharper screenshots, f
 ### A screen of the agent's own
 
 With `DESKTOP_SCREEN` the agent gets a separate screen, and your mouse, keyboard, windows and clipboard stay yours (Linux).
-In the plugin `/desktop-control:setup` switches it on; otherwise:
+In the plugin `/desktop-control:setup` switches it on, with the installer `install.sh --screen window` (or `hidden`). To have it next to
+the server that works on your screen:
 
 ```bash
 claude mcp add desktop-own -s user -e DESKTOP_SCREEN=window -- /path/to/desktop-control/.venv/bin/python -m desktop_control.server
@@ -247,7 +272,8 @@ claude mcp add desktop-own -s user -e DESKTOP_SCREEN=window -- /path/to/desktop-
 | `window` | An ordinary window, "Claude's screen": watch it, minimize it, or do something in it yourself | `sudo apt install xserver-xephyr` |
 | `hidden` | Nothing, unless you [watch it over VNC](#watching-it-from-another-computer). Works on a server without a screen too | `sudo apt install xvfb` |
 
-Both also need a window manager: metacity, marco, xfwm4, openbox, muffin or icewm, whichever is installed.
+Both also need a window manager: metacity, marco, xfwm4, openbox, muffin or icewm, whichever is installed. If something is missing,
+the error gives the whole command.
 
 - The screen starts with the first tool call, empty, and closes with the session. **Programs on it close too**, so files must be
   saved before that.
@@ -507,6 +533,7 @@ your working desktop.
 CI runs:
 - unit tests on Linux, Windows and macOS;
 - live tests under Xvfb on Linux and on the Windows runner;
-- live tests under a nested sway (Wayland).
+- live tests under a nested sway (Wayland);
+- the installation from zero in a clean Ubuntu container (`scripts/clean_install.sh`).
 
 MIT

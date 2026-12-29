@@ -124,3 +124,9 @@ def test_doctor_row(machine):
     machine(["icewm", *deps.PACKAGES], parts=True)
     (_, ok, text), = deps.doctor({"DESKTOP_SCREEN": "hidden"})
     assert ok is True
+
+
+def test_readme_shows_the_very_command(machine):
+    machine(["sudo"], lists=False)
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    assert deps.command(["python", "venv", *deps.missing("hidden")], fresh=True) in readme
