@@ -32,7 +32,7 @@ def registered():
     return {t.name: t for t in server.mcp._tool_manager.list_tools()}
 
 
-def test_tools_stay_plain_functions_with_unchanged_schemas():
+def test_tools_stay_plain_functions_with_unchanged_schemas_but_for_titles():
     tools = registered()
     assert sorted(tools) == sorted(TOOLS)
     for name in TOOLS:
@@ -40,10 +40,15 @@ def test_tools_stay_plain_functions_with_unchanged_schemas():
         assert callable(fn) and fn.__name__ == name
         plain = Tool.from_function(fn, name=name)
         t = tools[name]
-        assert t.parameters == plain.parameters, name
-        assert t.output_schema == plain.output_schema, name
+        assert t.parameters == server.untitled(plain.parameters), name
+        assert t.output_schema is None, name  # it would only send every reply twice
         assert t.description == plain.description, name
         assert t.is_async, f"{name}: must not block the event loop"
+
+
+def test_untitled_keeps_a_parameter_that_is_called_title():
+    schema = {"title": "clickArguments", "properties": {"title": {"title": "Title", "type": "string"}}, "type": "object"}
+    assert server.untitled(schema) == {"properties": {"title": {"type": "string"}}, "type": "object"}
 
 
 async def call_in_background(client, tg, name, args, out):

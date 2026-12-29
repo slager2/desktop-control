@@ -211,6 +211,13 @@ def mcp_wrapper(call):
     return run
 
 
+def untitled(schema, names: bool = False):
+    """A JSON schema without the titles pydantic adds ("title": "Look" for look): the client pays for them in every session."""
+    if isinstance(schema, dict):
+        return {k: untitled(v, k == "properties" and not names) for k, v in schema.items() if names or k != "title"}
+    return [untitled(v) for v in schema] if isinstance(schema, list) else schema
+
+
 def tool(annotations: ToolAnnotations):
     """Register a tool with FastMCP and return a plain callable with the same name, signature and
     docstring (tests and batch call it directly). Every call, read-only ones too, is noted for the
@@ -235,7 +242,9 @@ def tool(annotations: ToolAnnotations):
                 return unless_stopped(fn, args, kwargs)
 
         if annotations.readOnlyHint or not READ_ONLY:
-            mcp.tool(annotations=annotations)(mcp_wrapper(call))
+            mcp.tool(annotations=annotations, structured_output=False)(mcp_wrapper(call))
+            t = mcp._tool_manager.get_tool(fn.__name__)
+            t.parameters = untitled(t.parameters)
         return call
     return deco
 

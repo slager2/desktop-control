@@ -72,7 +72,7 @@ Actions wait for the screen to react and go quiet instead of sleeping a fixed ti
 | `screenshot` | 82 | 37 |
 | `ui_find` | 112 | 6 |
 
-OCR (`find_text`) is not faster: about 0.7-0.8 s for a small region.
+OCR (`find_text`) is not in the table. Reading a 1200x900 window full of text takes about 1.5 s (3 s before 0.3.0).
 
 ## Fewer tokens
 
@@ -99,9 +99,8 @@ These are the best cases: little changes on the screen. If much does, `look="cha
   **`until="window"`** waits for a window by title, with `gone=True` until it closes.
 - **`scroll(until="...")`** looks after every turn, in the accessibility tree and with OCR. Two looks in a row must share a part
   of the page, which it checks in the pictures; if they don't, it goes back and turns less, and if that does not help the
-  answer says that the text may have been passed. It saves turns, not seconds: OCR of a 1200x900 window takes about 3 s per
-  look (12-13 s for the job above, up to 24 s on a busy machine, against 2 s of plain scrolling plus the model's extra turns). After 30 s
-  it stops and says so. Text that is already in the window, for example in a side menu, stops it at once.
+  answer says that the text may have been passed. It saves turns rather than seconds: about 7 s for the job
+  above, most of it OCR, against 2 s of plain scrolling plus the model's extra turns. After 30 s it stops and says so. Text that is already in the window, for example in a side menu, stops it at once.
 - `wait_for(until="changed" | "quiet")` and `scroll(until=...)` are refused where a capture is slow. All of this was run on X11 only.
 
 ## Safety: what is protected and what is not
