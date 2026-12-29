@@ -37,8 +37,8 @@ with a human, so be precise and brief, and stop when they take over.
    | Find something further down a page or list | `scroll(x, y, until="Chapter 9")` → `ui_click(n)`, one call. Text that is on the screen already (a menu at the side) stops it at once. "stopped after 30 s": call it again |
    | Read a window without a screenshot | `read_text(window)`, and `read_text(window, offset=N)` for the rest |
 3. **Verify** with `look="changed"`; when the reply itself proves the result (a value read back, a window opened), no picture
-   is needed. `look=True` returns the whole screenshot, `marks=True` numbers it for the next `ui_click`. "screen did not
-   change": the action probably missed, look instead of repeating it. "still changing": loading or animation. "screen change
+   is needed. `look=True` returns the whole screenshot, `marks=True` numbers it for the next `ui_click`. "no visible
+   change": the app may be slow or the action missed, look again before repeating it. "still changing": loading or animation. "screen change
    not checked": look yourself.
    `new window: "Save changes?" (active)` means the next key or text goes there: deal with it first.
 4. **Chain** steps you are sure of with `batch([...])`. Element numbers inside a batch refer to
