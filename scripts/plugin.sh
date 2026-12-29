@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The Claude Code plugin: `setup DATA` puts the Python packages into DATA, `serve DATA` runs the MCP server from there,
+# The Claude Code plugin: `setup DATA [--screen hidden|window|mine]` puts the Python packages into DATA and remembers where the
+# agent works, `serve DATA` runs the MCP server from there (a DESKTOP_SCREEN in the environment wins over what is remembered),
 # `run DATA ...` any other desktop-control command. DATA is the plugin's own folder, it survives updates.
 # serve never installs: that takes longer than Claude Code waits for a server.
 set -euo pipefail
@@ -12,20 +13,34 @@ py="$data/venv/bin/python"
 want="$(cksum < "$root/pyproject.toml")"  # the packages it asks for may change with an update
 
 ready() { [ -x "$py" ] && [ "$(cat "$data/installed" 2>/dev/null)" = "$want" ]; }
+screen() {
+  local kept; kept="$(cat "$data/screen" 2>/dev/null || true)"
+  if [ -z "${DESKTOP_SCREEN:-}" ] && [ -n "$kept" ]; then export DESKTOP_SCREEN="$kept"; fi
+}
 # The plugin's code, not the copy in the venv, and never a module of the folder Claude Code was started in.
 start() { exec "$py" -c 'import sys; sys.path[0] = sys.argv.pop(1); from desktop_control.cli import main; main()' "$root" "$@"; }
 
 case "$mode" in
   setup)
+    want_screen="${1:-}"
+    if [ "$want_screen" = --screen ]; then
+      case "${2:-}" in
+        hidden|window|mine) ;;
+        *) echo "--screen must be hidden, window or mine" >&2; exit 2 ;;
+      esac
+      mkdir -p "$data"
+      if [ "$2" = mine ]; then rm -f "$data/screen"; else printf '%s' "$2" > "$data/screen"; fi
+    elif [ -n "$want_screen" ]; then
+      echo "unknown argument $want_screen" >&2; exit 2
+    fi
+    screen
+    . "$root/scripts/venv.sh"
     if ! ready; then
-      sys=""
-      for p in python3 python3.13 python3.12 python3.11 python3.10; do
-        if command -v "$p" >/dev/null && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then sys="$p"; break; fi
-      done
-      [ -n "$sys" ] || { echo "Python 3.10 or newer is needed" >&2; exit 1; }
+      find_python
+      [ "$(uname -s)" != Linux ] || "$PY" -I "$root/desktop_control/deps.py" || true
       mkdir -p "$data"
       rm -f "$data/installed"
-      [ -x "$py" ] || "$sys" -m venv "$data/venv" || { echo "venv failed: sudo apt install python3-venv" >&2; exit 1; }
+      make_venv "$data/venv"
       "$py" -m pip install -q --disable-pip-version-check "$root[all]"
       printf '%s' "$want" > "$data/installed"
     fi
@@ -33,6 +48,7 @@ case "$mode" in
     ;;
   serve)
     ready || { echo "desktop-control is not set up yet: run /desktop-control:setup, then reconnect it in /mcp" >&2; exit 1; }
+    screen
     start "$@"
     ;;
   run)

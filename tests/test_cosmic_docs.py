@@ -102,8 +102,10 @@ def test_hotkeys_do_not_take_a_default_of_cosmic():
 def run_installer(tmp_path, tools=(), uinput=False, desktop="COSMIC"):
     """Run a copy of install.sh; PATH has only stubs and four harmless coreutils. No command can install anything."""
     repo, bin_, home = tmp_path / "repo", tmp_path / "bin", tmp_path / "home"
-    for d in (repo / ".venv" / "bin", repo / "skill", bin_, home):
+    for d in (repo / ".venv" / "bin", repo / "skill", repo / "scripts", repo / "desktop_control", bin_, home):
         d.mkdir(parents=True)
+    shutil.copy(ROOT / "scripts/venv.sh", repo / "scripts")
+    shutil.copy(ROOT / "desktop_control/deps.py", repo / "desktop_control")
     dev = tmp_path / "uinput"
     if uinput:
         dev.touch()
@@ -112,14 +114,20 @@ def run_installer(tmp_path, tools=(), uinput=False, desktop="COSMIC"):
     def stub(path, body="exit 0"):
         path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
         path.chmod(0o755)
-    for name in ("python3", "claude", *tools):
+    for name in ("claude", *tools):
         stub(bin_ / name)
+    stub(bin_ / "python3", f'case "$*" in *deps.py*) exec {sys.executable} "$@";; esac')
+    release = tmp_path / "os-release"
+    release.write_text("ID=ubuntu\n")
+    deps_py = repo / "desktop_control/deps.py"
+    deps_py.write_text(deps_py.read_text(encoding="utf-8").replace("/etc/os-release", str(release)), encoding="utf-8")
     stub(bin_ / "uname", "echo Linux")
     stub(repo / ".venv" / "bin" / "python")
     for name in ("dirname", "mkdir", "ln", "cat"):
         os.symlink(shutil.which(name), bin_ / name)
     p = subprocess.run([shutil.which("bash"), str(repo / "install.sh")], capture_output=True, text=True, timeout=30,
                        env={"PATH": str(bin_), "HOME": str(home), "XDG_SESSION_TYPE": "wayland",
+                            "DESKTOP_SYSTEM_PYTHON": str(bin_ / "python3"),
                             "XDG_CURRENT_DESKTOP": desktop})
     assert p.returncode == 0, p.stderr
     return p.stdout
