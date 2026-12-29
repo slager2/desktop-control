@@ -175,7 +175,7 @@ def ask_model(w: World, prompt: str, model: str, keep: Path | None, root: Path =
     if keep:
         keep.write_text(out)
     r = {"seconds": round(time.monotonic() - t0, 1), "calls": 0, "tools": Counter(), "answer": "", "model": model, "usd": None,
-         "pictures": 0, "picture_tokens": 0, "turns": None, "tokens_in": None, "tokens_out": None}
+         "pictures": 0, "picture_tokens": 0, "turns": None, "tokens_in": None, "tokens_out": None, "tokens_new": None, "tokens_written": None, "tokens_cached": None}
     for line in out.splitlines():
         try:
             m = json.loads(line)
@@ -193,6 +193,8 @@ def ask_model(w: World, prompt: str, model: str, keep: Path | None, root: Path =
             r["picture_tokens"] += sum(sizes)
         elif m.get("type") == "result":
             r["answer"], r["usd"], r["turns"], u = m.get("result") or "", m.get("total_cost_usd"), m.get("num_turns"), m.get("usage") or {}
+            r["tokens_new"], r["tokens_written"], r["tokens_cached"] = (
+                u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
             r["tokens_in"] = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
             r["tokens_out"] = u.get("output_tokens")
     if late:

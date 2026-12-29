@@ -11,6 +11,7 @@ USAGE = """usage: desktop-control [--read-only]   run the MCP server (stdio); --
        desktop-control unlock          let the agent work again
        desktop-control view            how to watch the agent's own screen (DESKTOP_VIEW); --password prints the password
        desktop-control report LOG      sum up a journal of actions
+       desktop-control recipe [NAME [KEY=TEXT ...]]   list the recipes, or run one without a model
        desktop-control gnome-extension GNOME only: install the shell extension for windows and the pointer position"""
 
 
@@ -31,6 +32,8 @@ def command(args: list[str]) -> None:
     if args[:1] == ["report"]:
         from .journal import report
         raise SystemExit(report(args[1:]))
+    if args[:1] == ["recipe"]:
+        raise SystemExit(recipe_command(args[1:]))
     if args == ["gnome-extension"]:
         from .gnome import install_extension
         raise SystemExit(install_extension())
@@ -40,6 +43,26 @@ def command(args: list[str]) -> None:
     if args and args != ["--read-only"]:
         print(f"unknown arguments: {' '.join(args)}\n{USAGE}", file=sys.stderr)
         raise SystemExit(2)
+
+
+def recipe_command(args: list[str]) -> int:
+    from . import recipes
+    if not args:
+        print(recipes.listing())
+        return 0
+    if any("=" not in a for a in args[1:]):
+        print(USAGE, file=sys.stderr)
+        return 2
+    from . import server
+    try:
+        out = server.recipe("run", args[0], dict(a.split("=", 1) for a in args[1:]), look=False)
+    except server.BackendError as e:
+        print(e, file=sys.stderr)
+        return 1
+    finally:
+        server.shutdown_release()
+    print(out)
+    return 0 if ": all " in out.partition("\n")[0] else 1
 
 
 def main() -> None:
