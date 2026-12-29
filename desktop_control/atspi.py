@@ -667,6 +667,10 @@ def _handle(argv, stdin, env, find):
         return {"window": sanitize(w.name), "items": out, "total": count[0], **tag}
     if mode == "field":
         return field(w, list(argv[3:]))
+    if mode == "glance":
+        return glance(w)
+    if mode == "reveal":
+        return reveal(w, *(list(argv[3:]) + ["", ""])[:2])
     if mode == "deny":
         return {**deny(w, stdin() if callable(stdin) else stdin or {}), **tag}
     a = list(argv[3:])
@@ -691,6 +695,8 @@ def _handle(argv, stdin, env, find):
         return {"error": "password"}
     if mode == "focus":
         return focus(node)
+    if mode == "choose":
+        return choose(node, str(req.get("option", "")))
     if mode == "set":
         want = req["text"]
         try:
@@ -864,6 +870,187 @@ def field(w, a):
     out["value"] = "\n".join(parts)
     out["truncated"] = min(left) < 0
     return out
+
+
+# ---------------- glance: what a window shows, for a comparison before and after an action ----------------
+
+GLANCE_NODES, GLANCE_TIME = 3000, 0.35  # a bigger window is not compared: the reply is a picture then
+GLANCE_TEXT = 4000  # characters of one text
+SAYS = {"label", "static", "heading", "paragraph", "text", "status bar", "alert", "notification", "info bar", "dialog",
+        "tool tip", "terminal", "document text", "list item", "progress bar"}
+GLANCE_STATES = [s for s in STATES if s[0] in ("checked", "selected", "expanded")]
+
+
+def glance(w):
+    """{"items": [{"r", "k", "n", "v", "s"}], "focus": the entry with the focus or None, "whole"}, or {"error"} when the window
+    is too big. whole: what a web page has out of sight is there too, marked "h"."""
+    return _glance(w, True) or _glance(w, False) or {"error": "too much in this window"}
+
+
+def _glance(w, whole):
+    out, end, stack, left = [], time.monotonic() + GLANCE_TIME, [(w, False)], GLANCE_NODES
+    focused = None
+    while stack:
+        node, page = stack.pop()
+        left -= 1
+        if left < 0 or time.monotonic() > end:
+            return None
+        try:
+            st = node.getState()
+            hidden = node is not w and not st.contains(pyatspi.STATE_SHOWING)
+            if hidden and not (page and whole and st.contains(pyatspi.STATE_VISIBLE)):
+                continue
+            role = role_of(node)
+            page = page or role == "document web"
+            if role in ROLES or role in SAYS or _takes_text(st):
+                shown = secret_role(node, role, st)
+                e = {"r": ref_of(node), "k": "editor" if _is_editor(role, st) else shown, "n": sanitize(node.name, 300), "v": "",
+                     "s": [n for n, s in GLANCE_STATES if st.contains(s)]}
+                if role in ROLES and not st.contains(pyatspi.STATE_SENSITIVE):
+                    e["s"].append("disabled")
+                if shown != "password text" and not _hide_text(role, st) and (role in SAYS or _takes_text(st)):
+                    try:
+                        t = node.queryText()
+                        n = t.characterCount
+                        if role == "terminal":
+                            v = t.getText(max(0, n - GLANCE_TEXT), n).rstrip()
+                        else:
+                            v = t.getText(0, min(n, GLANCE_TEXT))
+                        v = "\n".join(sanitize(x, GLANCE_TEXT).rstrip() for x in v.split("\n"))
+                        if OBJ not in v and v.strip() != e["n"].strip():
+                            e["v"] = v
+                    except Exception:
+                        pass
+                if e["v"] and _takes_text(st) and (any(SECRET.search(t) for t in _labels(node) if t) or (
+                        e["k"] == "editor" and _secret_editor(node, st, nearby_label(node)))):
+                    e["v"] = ""  # as in field(): never read back
+                if hidden:
+                    e["h"] = 1
+                if st.contains(pyatspi.STATE_FOCUSED) and node is not w:
+                    focused = e
+                out.append(e)
+            for i in range(min(node.childCount, 500) - 1, -1, -1):
+                child = node.getChildAtIndex(i)
+                if child is not None:
+                    stack.append((child, page))
+        except Exception:
+            continue  # it went away meanwhile
+    return {"items": out, "focus": focused, "whole": whole}
+
+
+def reveal(w, query, role):
+    """Scroll the only element that fits query and role, and is there but out of sight, into view.
+    {"found": how many there are, "shown": whether it is on the screen now}."""
+    match, found, stack, left = matcher(query, role), [], [w], SEARCH_BUDGET
+    while stack and left > 0:
+        node = stack.pop()
+        left -= 1
+        try:
+            st = node.getState()
+            if node is not w and not st.contains(pyatspi.STATE_VISIBLE):
+                continue  # an item of a closed list, a hidden panel
+            r = role_of(node)
+            hidden = not st.contains(pyatspi.STATE_SHOWING)
+            if hidden and (r in ROLES or r == "text" or _takes_text(st)):
+                item = {"name": sanitize(node.name, 80), "role": secret_role(node, r, st), "states": []}
+                if _is_editor(r, st):
+                    item.update(kind="editor", label="" if item["name"] else nearby_label(node))
+                if match(item) is not None:
+                    found.append((node, item["name"] or item.get("label", "")))
+            for i in range(min(node.childCount, 500)):
+                child = node.getChildAtIndex(i)
+                if child is not None:
+                    stack.append(child)
+        except Exception:
+            continue
+    exact = [f for f in found if f[1].casefold() == query.casefold()]
+    found = exact or found
+    if len(found) != 1 or left <= 0:
+        return {"found": len(found), "shown": False}
+    node = found[0][0]
+    try:
+        node.queryComponent().scrollTo(getattr(pyatspi, "SCROLL_ANYWHERE", 6))
+    except Exception:
+        return {"found": 1, "shown": False}
+    for _ in range(20):
+        if node.getState().contains(pyatspi.STATE_SHOWING):
+            time.sleep(0.05)  # a page that scrolls smoothly
+            return {"found": 1, "shown": True}
+        time.sleep(0.05)
+    return {"found": 1, "shown": False}
+
+
+OPTION_ROLES = {"menu item", "check menu item", "radio menu item", "list item", "table cell"}
+
+
+def choose(box, want):
+    """Choose an option of a drop-down list by its text, without opening it. {"ok", "value"}, or {"error"}; code
+    "unsupported": nothing was touched, "options" says what there is to choose from."""
+    options, stack = [], [(box, 0)]
+    while stack and len(options) < 2000:
+        node, depth = stack.pop()
+        try:
+            if depth and role_of(node) in OPTION_ROLES:
+                options.append((node, " ".join((node.name or _own_text(node)).split())))
+                continue
+            if depth < 4:
+                stack += [(c, depth + 1) for c in (node.getChildAtIndex(i) for i in range(min(node.childCount, 2000) - 1, -1, -1)) if c is not None]
+        except Exception:
+            continue
+    names = [sanitize(n, 80) for _, n in options]
+    fold = " ".join(want.split()).casefold()
+    hits = [o for o in options if o[1].casefold() == fold] or [o for o in options if fold and fold in o[1].casefold()]
+    if not options:
+        return {"error": "the list does not tell its options while it is closed", "code": "unsupported", "options": []}
+    if len(hits) != 1:
+        return {"error": f"{len(hits) or 'no'} options fit", "code": "option", "options": names[:40], "total": len(names)}
+    node, name = hits[0]
+
+    def taken():
+        try:
+            if node.getState().contains(pyatspi.STATE_SELECTED) or " ".join((box.name or "").split()) == name:
+                return True
+            if " ".join(_own_text(box).split()) == name:
+                return True
+        except Exception:
+            pass
+        try:  # GTK says it only here
+            sel = box.querySelection()
+            return sel.nSelectedChildren == 1 and " ".join((sel.getSelectedChild(0).name or "").split()) == name
+        except Exception:
+            return False
+    if taken():
+        return {"ok": True, "value": sanitize(name, 80)}
+    try:
+        a = node.queryAction()
+        acts = [a.getName(i).lower() for i in range(a.nActions)]
+        act = next(i for want_ in ("select", "click", "press", "activate") for i, n in enumerate(acts) if n == want_)
+    except Exception:
+        return {"error": "its options cannot be chosen directly", "code": "unsupported", "options": names[:40]}
+    def pick(looks):
+        try:
+            a.doAction(act)
+        except Exception:
+            pass  # what counts is read below
+        for _ in range(looks):
+            if taken():
+                return True
+            time.sleep(0.05)
+        return False
+    if pick(8):
+        return {"ok": True, "value": sanitize(name, 80)}
+    try:  # GTK: an item can be pressed only while the list is open
+        opener = box.queryAction()
+        opener.doAction(0)
+        for _ in range(20):
+            if node.getState().contains(pyatspi.STATE_SHOWING):
+                break
+            time.sleep(0.05)
+    except Exception:
+        pass
+    if pick(20):
+        return {"ok": True, "value": sanitize(name, 80)}
+    return {"error": "the choice is NOT confirmed, and the list may be open: look"}
 
 
 # ---------------- deny: what DESKTOP_DENY_BUTTONS asks about a window ----------------

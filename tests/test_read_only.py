@@ -60,7 +60,7 @@ def test_only_the_looking_tools_exist(monkeypatch, env, argv):
 @pytest.mark.parametrize("env", [None, "", "0", "false", "no", "off"])
 def test_without_the_setting_nothing_changes(monkeypatch, env):
     m = load(monkeypatch, env)
-    assert names(m) == names(server) and len(names(m)) == 24
+    assert names(m) == names(server) and len(names(m)) == 25
     assert m.mcp.instructions == server.mcp.instructions
 
 

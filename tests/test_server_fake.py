@@ -172,12 +172,13 @@ def test_launch(fake):
 
 # ---------- accessibility ----------
 
-def test_ui_find_lists_items_with_shot_positions(fake):
+def test_ui_find_gives_the_place_only_of_twins(fake):
     out = server.ui_find("сохр")
-    assert "Сохранить" in out
-    cx, cy = server.to_shot(view_for_fake(), 200 + 40, 100 + 15)
-    assert f"{cx},{cy}" in out
+    assert "Сохранить" in out and "@" not in out
     assert calls(fake, "a11y_tree")[-1][1] == "0x1"  # active window by default
+    fake.items.append({**fake.items[0], "x": 600, "path": "0/9"})
+    cx, cy = server.to_shot(view_for_fake(), 600 + 40, 100 + 15)
+    assert f"@{cx},{cy}" in server.ui_find("сохр")
 
 
 def test_ui_click_uses_accessible_action(fake):

@@ -53,6 +53,7 @@ packages = ["desktop_control"]
 # importlib.resources.files("desktop_control") / "skill" / "SKILL.md"
 [tool.hatch.build.targets.wheel.force-include]
 "skill/SKILL.md" = "desktop_control/skill/SKILL.md"
+"skill/reference.md" = "desktop_control/skill/reference.md"
 
 [tool.hatch.build.targets.sdist]
 include = [

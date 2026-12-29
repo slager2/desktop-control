@@ -212,6 +212,19 @@ class Backend(ABC):
         """a11y_field for one look at "states": a backend that can leaves the text out."""
         return self.a11y_field(window, item)
 
+    # ---- optional: None or "unsupported" and the server does without ----
+    def a11y_glance(self, window: dict) -> dict | None:
+        """What the window shows, for report.py: {"items": [...], "focus": item or None}. None: not possible here."""
+        return None
+
+    def a11y_reveal(self, window: dict, query: str, role: str) -> dict:
+        """Scroll the only matching element that is out of sight into view: {"found": n, "shown": bool}."""
+        return {"found": 0, "shown": False}
+
+    def a11y_choose(self, window: dict, item: dict, option: str) -> dict:
+        """Choose an option of drop-down list `item` by its text: {"ok": True, "value"} or {"error", "code", "options"}."""
+        return {"error": "choosing from a list is not supported here", "code": "unsupported", "options": []}
+
     # ---- DESKTOP_DENY_BUTTONS (deny_buttons.py); not used while the list is empty ----
     types_newlines: bool = True
     """type_text sends line breaks, tabs and maybe spaces as keys (False: it pastes the text whole,

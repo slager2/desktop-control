@@ -276,7 +276,7 @@ def atspi_window(cls):
 def test_editor_is_shown_and_filled_by_its_label(wb):
     wb.items[0].update(name="", role="section", label="Цели обучения", kind="editor")
     out = server.ui_find()
-    assert '1. editor "Цели обучения" (label from nearby text) [editable]' in out
+    assert '1. editor "Цели обучения" [editable]' in out
     seen = []
     real = wb.a11y_field
 

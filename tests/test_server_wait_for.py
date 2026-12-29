@@ -36,7 +36,7 @@ def test_waits_until_the_element_appears(fake):
     count = appear_after(fake, 4, OK)
     out = server.wait_for("Готово", role="push button", timeout=5)
     assert '1. push button "Готово"' in out and count["n"] == 4
-    assert "@325,210" in out  # center in screenshot coordinates (k = 0.5)
+    assert "@" not in out  # its name is enough
 
 
 def test_a_loaded_machine_does_not_eat_the_timeout(fake, monkeypatch):
@@ -92,7 +92,7 @@ def test_region_filters_tree_matches(fake):
     fake.items.append(dict(OK, name="Сохранить", path="0/7", ref="/r/7", x=2000, y=1000))
     out = server.wait_for("Сохранить", x0=900, y0=400, x1=1300, y1=700)  # around real 2000,1000
     assert "found 1" in out or out.count("Сохранить") == 1
-    assert "@1025,510" in out
+    assert "@" not in out
 
 
 def test_ocr_fallback_when_tree_has_no_match(fake, monkeypatch):

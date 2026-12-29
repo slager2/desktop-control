@@ -16,7 +16,7 @@ import desktop_control.server as server
 
 TOOLS = ["screenshot", "zoom", "find_text", "cursor_position", "click", "move_mouse", "drag", "scroll",
          "type_text", "key", "list_windows", "focus_window", "window_action", "clipboard", "launch", "ui_find", "ui_click", "ui_set_text",
-         "read_text", "batch", "wait", "wait_for", "resume", "doctor"]
+         "read_text", "batch", "recipe", "wait", "wait_for", "resume", "doctor"]
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def registered():
     return {t.name: t for t in server.mcp._tool_manager.list_tools()}
 
 
-def test_tools_stay_plain_functions_with_unchanged_schemas_but_for_titles():
+def test_tools_stay_plain_functions_with_schemas_only_slimmed():
     tools = registered()
     assert sorted(tools) == sorted(TOOLS)
     for name in TOOLS:
@@ -40,15 +40,15 @@ def test_tools_stay_plain_functions_with_unchanged_schemas_but_for_titles():
         assert callable(fn) and fn.__name__ == name
         plain = Tool.from_function(fn, name=name)
         t = tools[name]
-        assert t.parameters == server.untitled(plain.parameters), name
+        assert t.parameters == server.slim(plain.parameters), name
         assert t.output_schema is None, name  # it would only send every reply twice
         assert t.description == plain.description, name
         assert t.is_async, f"{name}: must not block the event loop"
 
 
-def test_untitled_keeps_a_parameter_that_is_called_title():
+def test_slim_keeps_a_parameter_that_is_called_title():
     schema = {"title": "clickArguments", "properties": {"title": {"title": "Title", "type": "string"}}, "type": "object"}
-    assert server.untitled(schema) == {"properties": {"title": {"type": "string"}}, "type": "object"}
+    assert server.slim(schema) == {"properties": {"title": {"type": "string"}}, "type": "object"}
 
 
 async def call_in_background(client, tg, name, args, out):
