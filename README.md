@@ -26,7 +26,8 @@ Each row says only what has actually been checked.
 | Linux Wayland, KDE Plasma 6 | dotool (mouse), kdotool (cursor, windows), ydotool (keys), spectacle, AT-SPI | **unit tests only** for the dotool/kdotool mouse path. A field test on KDE showed the old ydotool path always landed at (0, 0), and a manual dotool click hit the target exactly. Acceptance on real KDE is pending |
 | Linux Wayland, sway | virtual pointer (`zwlr_virtual_pointer_v1`), wtype, grim, swaymsg, AT-SPI | **live** in a nested sway 1.9: clicks, drag, scroll in 4 directions, Cyrillic typing, HTML clipboard. On a compositor without that protocol drag is refused, and so is scroll without dotool |
 | Linux Wayland, Pop!_OS COSMIC | native `ext-image-copy-capture-v1` (screen + cursor), `zcosmic-toplevel-info/manager`, `ext-data-control-v1` clipboard, `ext-idle-notifier-v1` v2, direct `/dev/uinput` (or `dotool`/`wtype`), `cosmic-randr --kdl`, AT-SPI | **tested by the contributor** on Pop!_OS 24.04, not by the maintainers; CI has only unit tests. Reported working: screenshots, cursor position, window list, focus, maximize, minimize, restore and close, mouse and keys through `/dev/uinput`, typing in `cosmic-term`, noticing the human's mouse and keyboard. With several monitors the mouse refuses when its position cannot be verified. On a non-US layout letter shortcuts need `wtype`. COSMIC gives no way to move or resize a window or to read the stacking order |
-| Linux Wayland, Hyprland, GNOME | hyprctl / portal, dotool or ydotool | not checked |
+| Linux Wayland, GNOME | Mutter's own D-Bus interfaces (`RemoteDesktop`, `ScreenCast`, `IdleMonitor`), a small shell extension for windows, AT-SPI | **live** in a headless GNOME Shell 46 and 50 in Docker: screenshots without a dialog, clicks, drag, scroll, typing under a Russian and a French layout, the clipboard, noticing the human, two monitors, scaling of 125 to 200 %, windows with the extension. Not tried on a real desktop with a graphics card, a real mouse and keyboard, or on GNOME 47-49. See [GNOME](#gnome-on-wayland) |
+| Linux Wayland, Hyprland | hyprctl, grim, dotool or ydotool | not checked |
 | Windows 10/11 | SendInput, UI Automation | **experimental**: CI live tests on a Windows runner (mouse, click, Cyrillic typing) |
 | macOS 12+ | Quartz events, AX API | **experimental**: CI live tests pass for the mouse; window titles need Screen Recording, which CI lacks |
 
@@ -54,7 +55,7 @@ are welcome.
 Every action can return a screenshot right away (`look=True`); clicks, typing, keys, scrolling and
 window switches can also number its elements for the next `ui_click` (`marks=True`). If the screen
 didn't change, the reply says so, which makes misses easy to catch; if it did, the reply names the
-changed area. Where a capture is slow or may show a dialog (GNOME portal, spectacle), this check is
+changed area. Where a capture is slow or may show a dialog (the portal, spectacle), this check is
 skipped and the reply says that too.
 
 ## Speed
@@ -111,8 +112,9 @@ Protected:
   the last 3 seconds.
   - Keyboard and mouse on X11, Windows and macOS.
   - Keyboard and mouse on Pop!_OS COSMIC, through its idle notifier (tested by the contributor).
+  - Keyboard and mouse on GNOME, through its idle monitor (tested with virtual devices only).
   - Mouse only on KDE (via kdotool) and Hyprland.
-  - Not detected on sway and GNOME; `doctor` says so.
+  - Not detected on sway; `doctor` says so.
 - **No input into the wrong place.** `focus_window`, `type_text(window=)`, `key(window=)`, clicks on
   elements of background windows and Enter after `ui_set_text` all verify the target first and
   do nothing if verification fails.
@@ -203,6 +205,35 @@ grant Screen Recording and Accessibility.
 (0, 0) on KWin. It also needs `kdotool` to read the cursor and windows. Install both from
 pacman or the AUR, add yourself to the `input` group, and load `uinput`. Running
 `systemctl --user start dotoold` makes mouse actions instant.
+
+<a id="gnome-on-wayland"></a>
+**GNOME (Wayland)** needs no dotool and no `/dev/uinput`. It needs GStreamer's PipeWire plugin for the system Python,
+which may already be there:
+
+```bash
+sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
+```
+
+On Fedora: `sudo dnf install python3-gobject gstreamer1 pipewire-gstreamer gstreamer1-plugins-base` (not tried).
+
+GNOME tells other programs nothing about its windows. For the window list, focus, close, move and resize, and to check
+that the pointer arrived where it was sent, install our small shell extension, then log out and in:
+
+```bash
+desktop-control gnome-extension
+```
+
+- While it is on, **any program of your session** can list and control your windows through it.
+- Without it the window list comes from AT-SPI and may lack windows. With `DESKTOP_DENY_APPS` or `DESKTOP_ALLOW_APPS`
+  set, pictures, clicks and keys are then refused. "Window Calls" works too, but tells neither the window order nor
+  the pointer position.
+- GNOME shows its orange screen-sharing mark while the server uses the screen. Pressing it ends the session: the next
+  action is refused with a note to ask you; the one after that starts a new session.
+- GNOME asks nobody before it lets a program of your session do all this. That is how GNOME is made, with or without
+  this project.
+- A letter the current layout lacks is refused, not typed as another one. Shortcuts such as `ctrl+c` work under a
+  Russian layout.
+- When the server ends, GNOME keeps the text of the clipboard, but not its other forms (HTML, pictures).
 
 **Pop!_OS COSMIC** needs write access to `/dev/uinput` for the mouse; the keyboard can also go through `wtype`.
 On Ubuntu 24.04 and its relatives only root has that access. These commands give it to the user logged in at the
@@ -382,9 +413,10 @@ Window titles never count, because a web page picks its own title. For an app th
   `alt+F3`, `ctrl+Escape`, `ctrl+alt+` anything; on macOS `cmd+Tab` and `cmd+space`. Such a list is never complete, and
   keys can be reassigned. So after every `key` the active window is checked: if it is closed to the agent, `batch` stops.
 
-Black covers only the visible part of a window where the window order is known: X11, and KDE if KWin tells it.
-Elsewhere the whole rectangle is black, also where an allowed window lies on top. Tried on X11 (metacity) and sway,
-**not on KDE, GNOME, Hyprland, Windows or macOS**.
+Black covers only the visible part of a window where the window order is known: X11, GNOME with our extension, and KDE
+if KWin tells it. Elsewhere the whole rectangle is black, also where an allowed window lies on top. On GNOME everything
+is black while the overview or `alt+Tab` shows window previews. Tried on X11 (metacity), sway and GNOME,
+**not on KDE, Hyprland, Windows or macOS**.
 
 What this does not protect:
 
@@ -514,8 +546,8 @@ python benchmarks/run.py --report results.jsonl
 - [agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux) (Rust) is the
   closest MCP server. It is Linux-only and has stronger Wayland support.
 - [linux-use](https://github.com/StivenKN/linux-use) (Go) is a Claude Code plugin that mirrors Claude's
-  own computer use. By its README it works on GNOME and KDE under Wayland, where this project is weak or
-  untested, and has a headless desktop with VNC.
+  own computer use. By its README it works on GNOME and KDE under Wayland (this project is untested on a
+  real KDE), and has a headless desktop with VNC.
 - What this one adds:
   - OCR for apps without an accessibility tree;
   - number overlays on screenshots;
@@ -538,6 +570,7 @@ your working desktop.
 CI runs:
 - unit tests on Linux, Windows and macOS;
 - live tests under Xvfb on Linux and on the Windows runner;
-- live tests under a nested sway (Wayland).
+- live tests under a nested sway (Wayland);
+- live tests on a headless GNOME Shell in Docker (`scripts/gnome/run.sh` runs the same at home).
 
 MIT

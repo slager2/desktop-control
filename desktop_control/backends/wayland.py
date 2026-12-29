@@ -1592,6 +1592,9 @@ class WaylandBackend(Backend):
             self._down = ()
             self._ydo_checked("key", *[f"{c}:0" for c in reversed(codes)])
 
+    def _can_paste(self) -> bool:
+        return self._has_data_control() or (self._has("wl-copy") and self._has("wl-paste"))
+
     def type_text(self, text: str) -> None:
         """Newline contract (as on Windows/macOS): "\n" is Shift+Enter, "\t" is Tab, "\r\n"/"\r" are
         one "\n". In a terminal (wtype and paste paths alike) only one trailing "\n" is allowed and
@@ -1599,7 +1602,7 @@ class WaylandBackend(Backend):
         if not text:
             return
         wtype = self._use_wtype()
-        if not wtype and not self._has_data_control() and not (self._has("wl-copy") and self._has("wl-paste")):
+        if not wtype and not self._can_paste():
             raise BackendError(f"typing text needs wl-clipboard ({INSTALL['wl-clipboard']}) or wtype")
         terminal = self.terminal_paste_combo()
         combo = terminal or "ctrl+v"
@@ -2210,7 +2213,7 @@ class WaylandBackend(Backend):
             others = {o["app"] for o in self.windows() if o["title"] == w.get("title") and o["app"] != w["app"]}
             if others:
                 env["ATSPI_NAMESAKES"] = "\n".join(sorted(others))
-        if self.compositor == "sway" and "cx" in w:
+        if self.compositor in ("sway", "gnome") and "cx" in w:
             # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
             # A helper that honours it answers with "coords": "window"; an older one ignores it.
             env["ATSPI_COORDS"] = "window"
@@ -2265,7 +2268,7 @@ class WaylandBackend(Backend):
         may be found twice, never missed."""
         ox, oy = window.get("cx", window["x"]), window.get("cy", window["y"])
         points = [[point[0] - ox, point[1] - oy], list(point)] if point else []
-        if self.compositor == "sway" and "cx" in window:
+        if self.compositor in ("sway", "gnome") and "cx" in window:
             points = points[:1]
         r = self._atspi(window, "deny", stdin={"names": list(names), "points": points, "hidden": hidden})
         if r.get("error"):
@@ -2594,13 +2597,7 @@ class WaylandBackend(Backend):
                              "install the GNOME extension Window Calls (extensions.gnome.org/extension/4724)"))
         if win:
             rows.append(("windows", True, win))
-        try:
-            p = subprocess.run([SYS_PY, "-I", "-c", "import pyatspi"], capture_output=True, timeout=10)
-            ok = p.returncode == 0 and _atspi_path().exists()
-            rows.append(("AT-SPI", ok, f"{SYS_PY}; window-relative coordinates are fixed by a heuristic "
-                         "(DESKTOP_ATSPI_COORDS=absolute|window to set it explicitly)" if ok else INSTALL["pyatspi"]))
-        except (OSError, subprocess.TimeoutExpired) as e:
-            rows.append(("AT-SPI", False, str(e)))
+        rows.append(self._doctor_atspi())
         idle_obj = self._ensure_idle() if self.compositor == "cosmic" else None
         if idle_obj is not None:
             rows.append(("human detector", True, "ext-idle-notifier-v1 v2 (mouse and keyboard, ignores video inhibitors)"))
@@ -2612,6 +2609,18 @@ class WaylandBackend(Backend):
             rows.append(("human detector", False, f"does not work on {self.compositor}: no idle counter and no "
                          "cursor position (works only on Hyprland and on KDE with kdotool, and only for the mouse; "
                          "the keyboard is not noticed anywhere)" + (f"; {self._idle_why}" if self._idle_why else "")))
-        rows.append(("app launch", self._has("gtk-launch") and self._has("xdg-open"),
-                     "gtk-launch + xdg-open" if self._has("gtk-launch") else "no gtk-launch (package libgtk-3-bin / gtk3)"))
+        rows.append(self._doctor_launch())
         return rows
+
+    def _doctor_atspi(self) -> tuple[str, bool, str]:
+        try:
+            p = subprocess.run([SYS_PY, "-I", "-c", "import pyatspi"], capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return "AT-SPI", False, str(e)
+        ok = p.returncode == 0 and _atspi_path().exists()
+        return ("AT-SPI", ok, f"{SYS_PY}; window-relative coordinates are fixed by a heuristic "
+                "(DESKTOP_ATSPI_COORDS=absolute|window to set it explicitly)" if ok else INSTALL["pyatspi"])
+
+    def _doctor_launch(self) -> tuple[str, bool, str]:
+        return ("app launch", self._has("gtk-launch") and self._has("xdg-open"),
+                "gtk-launch + xdg-open" if self._has("gtk-launch") else "no gtk-launch (package libgtk-3-bin / gtk3)")

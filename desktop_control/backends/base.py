@@ -60,6 +60,8 @@ class Backend(ABC):
     cursor_is_real: bool = True
     # windows() reliably marks the active window (False: "active" may be stale or unknown).
     active_is_known: bool = True
+    # windows() lists every window (False: some may be missing, so the app rules refuse what they cannot judge).
+    lists_all_windows: bool = True
 
     # ---- screen ----
     @abstractmethod

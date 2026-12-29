@@ -3016,7 +3016,7 @@ def install_shutdown_handlers() -> None:
 
 
 def main() -> None:
-    if sys.argv[1:2] in (["stop"], ["unlock"], ["view"], ["report"]):  # a console script installed before cli.py existed ends up here
+    if sys.argv[1:2] in (["stop"], ["unlock"], ["view"], ["gnome-extension"], ["report"]):  # a console script installed before cli.py existed ends up here
         command(sys.argv[1:])
     install_shutdown_handlers()
     warm_ocr()

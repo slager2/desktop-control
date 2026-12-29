@@ -45,7 +45,11 @@ def detect() -> Backend:
         return MacBackend()
     if name == "wayland":
         from .wayland import WaylandBackend
-        return WaylandBackend()
+        be = WaylandBackend()
+        if getattr(be, "compositor", "") == "gnome":
+            from .gnome import GnomeBackend
+            return GnomeBackend()
+        return be
     if name == "x11":
         from .x11 import X11Backend
         return X11Backend()

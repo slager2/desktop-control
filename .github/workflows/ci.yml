@@ -150,6 +150,17 @@ jobs:
             pytest -v -m "live and wayland" -rs --timeout=120 || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
           ' "$cfg"
 
+  live-gnome:
+    # A headless GNOME Shell 46 in a container (tests/test_gnome_live.py): without our shell extension, with it and
+    # two monitors, and with scaled monitors.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/gnome/run.sh -v
+        env:
+          SHOW_LOG: "1"
+
   live-windows:
     # GitHub Windows runners run as an interactive session: screenshots and SendInput work.
     runs-on: windows-latest
