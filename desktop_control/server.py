@@ -217,6 +217,7 @@ def tool(annotations: ToolAnnotations):
     takeover guard: the task counts as ongoing while tool calls keep coming."""
     def deco(fn):
         names = list(inspect.signature(fn).parameters)
+        fn.__doc__ = inspect.cleandoc(fn.__doc__)  # the client pays for the indentation in every session
 
         @functools.wraps(fn)
         def call(*args, **kwargs):
@@ -535,8 +536,7 @@ def with_picture(msg: str, look: Look, img: PILImage.Image | None = None, marks:
     if look == "changed":
         crop, why = changed_part(img)
         if crop:
-            msg += ("; the picture is only the changed part ({},{})-({},{}) of the full screenshot, in its coordinates: "
-                    "the rest is as you last saw it").format(*crop)
+            msg += "; picture: only the changed part ({},{})-({},{}), same coordinates, the rest is as you last saw it".format(*crop)
         elif why:
             msg += f"; full picture: {why}"
         else:
@@ -1321,8 +1321,8 @@ def type_here(text: str, enter: bool = False) -> None:
 def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: Look = False,
           marks: bool = False):
     """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
-    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click; with
-    marks=True too it is numbered like screenshot(marks=True), ready for ui_click."""
+    modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click, look="changed"
+    only what changed since your last picture; marks=True numbers a full one like screenshot(marks=True), ready for ui_click."""
     check_xy((x, y))
     if button not in BUTTONS:
         raise BackendError(f"button: left, right or middle, not {button}")
@@ -1417,7 +1417,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: Look = False, path: list[list
 def scroll(x: int, y: int, direction: str = "down", amount: int | None = None, look: Look = False, marks: bool = False,
            until: str = ""):
     """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches (default 5).
-    look=True returns a screenshot after; marks=True numbers it for ui_click.
+    look, marks: as in click.
     until: scroll until this text is on the screen and number it for ui_click; amount is then the most to turn (default 100,
     up to 200). If it is not found the reply says why it stopped: the end, the amount or 30 s."""
     check_xy((x, y))
@@ -1635,7 +1635,7 @@ class Scroller:
             if went[0]:
                 notch = max(notch, went[0] / n)  # the last turn before the end is a short one
                 length = self.pane[2] - self.pane[0] if self.sideways else self.pane[3] - self.pane[1]
-                n = max(1, min(SCROLL_STEP, int(min(0.75 * length, length - SCROLL_KEEP) / notch)))
+                n = max(1, min(SCROLL_STEP, int(min(0.9 * length, length - SCROLL_KEEP) / notch)))
         if self.gaps:
             why += ". It may have been passed: the content moved too far or changed between two looks"
         if not self.ocr:
@@ -1653,7 +1653,7 @@ def type_text(text: str, enter: bool = False, look: Look = False, window: str = 
     enter=True presses Enter after. window: id or part of title/app name; when given, that window
     is brought forward first and nothing is typed if it does not become active (empty = type into
     whatever has focus now). For accessible text fields ui_set_text is more reliable because
-    it reads the value back. look=True returns a screenshot after; marks=True numbers it for ui_click.
+    it reads the value back. look, marks: as in click.
     html: paste this HTML (a table, formatted text) into the focused rich editor as one action; `text`
     is then its plain-text form (empty = made from the HTML). The reply says what was verified; Enter
     is pressed only if the text was. To replace a field's content use ui_set_text(html=...). Linux only,
@@ -1943,8 +1943,7 @@ def key(combo: str, repeat: int = 1, look: Look = False, window: str = "", marks
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
     pgdn, cmd, win work. repeat (1-50) repeats the whole sequence. Unknown names raise an error.
     window: id or part of title/app name; when given, that window is brought forward first and no
-    key is pressed if it does not become active (empty = the focused window). look=True returns a
-    screenshot after; marks=True numbers it for ui_click.
+    key is pressed if it does not become active (empty = the focused window). look, marks: as in click.
     hold_ms: keep one key or combo down for that long, up to 5000 ms (not with repeat; a letter then repeats itself
     as on a real keyboard). It is released also on an error, a cancellation or a human takeover. Linux only."""
     check_hold(hold_ms, repeat, combo)
@@ -2043,7 +2042,7 @@ def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
 @tool(ACT)
 def focus_window(window: str, look: Look = False, marks: bool = False):
     """Bring a window to the front (also un-minimizes). window: id or part of title/app name.
-    look=True returns a screenshot after; marks=True numbers it for ui_click."""
+    look, marks: as in click."""
     before("focus_window")
     w = find_window(window)
     be = backend()
@@ -2165,7 +2164,7 @@ def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, lo
     the element's own accessible action, or a mouse click at its center (always for OCR text).
     button: left|right|middle, clicks: 1-3. Anything but a single left click (e.g. a context menu
     with button="right", or clicks=2 to open) is done with the mouse at the element's center.
-    look=True returns a screenshot after; marks=True numbers it for the next ui_click.
+    look, marks: as in click.
     Instead of index: query (the name, or a part of it), role, window, as in ui_find; exactly one element
     must match. ocr=True also looks for query in the text on the screen."""
     if button not in BUTTONS:
@@ -2549,7 +2548,7 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
     matches, ready for ui_click, or "not found". gone=True waits until it disappears instead (a
     spinner, a "Saving..." label); "was not present" means it was never seen. Stops if the human
     takes over. until, instead of text and role: "changed" (the screen, or only that window or region, changes; caret,
-    clock and spinner do not count), "quiet" (nothing moves for 1 s), "window" (a window titled `window` opens; gone=True: closes)."""
+    small spinner and a clock with seconds do not count), "quiet" (nothing moves for 1 s), "window" (a window titled `window` opens; gone=True: closes)."""
     ok, reply = wait_look(text, role, window, timeout, x0, y0, x1, y1, gone, until)
     if not ok:
         JOURNAL.fail(BackendError(reply))
@@ -2957,6 +2956,7 @@ def ocr_rows() -> list[tuple[str, bool | None, str]]:
                      "find_text, needs internet"))
     return rows
 
+
 def warm_ocr() -> threading.Thread | None:
     """With DESKTOP_DENY_BUTTONS the first click may need OCR: load the model now, in the background. Only a model that
     is on the disk (nothing is downloaded unasked), and a failure shows up in the click."""
@@ -2969,7 +2969,6 @@ def warm_ocr() -> threading.Thread | None:
     t = threading.Thread(target=load, name="ocr-warm-up", daemon=True)
     t.start()
     return t
-
 
 
 def doctor_mark(ok: bool | None) -> str:
@@ -3017,8 +3016,8 @@ def install_shutdown_handlers() -> None:
 def main() -> None:
     if sys.argv[1:2] in (["stop"], ["unlock"], ["report"]):  # a console script installed before cli.py existed ends up here
         command(sys.argv[1:])
-    warm_ocr()
     install_shutdown_handlers()
+    warm_ocr()
     mcp.run()
 
 
