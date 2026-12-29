@@ -28,13 +28,12 @@ from pathlib import Path
 
 from PIL import Image
 
-from .. import bg_screen, clipboard, desktop_entry
+from .. import bg_screen, clipboard, deps, desktop_entry
 from ..a11y import sanitize
 from ..apps import LEGACY_TERMINALS, TERMINALS, chromium_running, is_chromium_like
 from ..apps import list_procs as _procs
 from ..atspi_client import call as atspi_call
 from ..atspi_client import sys_py
-from ..clip_owner import INSTALL as CLIP_OWNER_INSTALL
 from ..clip_owner import ClipOwner, ClipOwnerError
 from ..keys import NAMED, PUNCT_NAMES, split
 from . import xlib
@@ -88,7 +87,7 @@ def xdo(*args: str) -> None:
     except subprocess.TimeoutExpired:
         raise BackendError("xdotool did not respond")
     except FileNotFoundError:
-        raise BackendError("xdotool is not installed: sudo apt install xdotool")
+        raise BackendError(f"xdotool is not installed: {deps.advice(['xdotool'])}")
     err = p.stderr.decode(errors="replace")
     if p.returncode != 0 or "No such key" in err or "Invalid" in err:
         raise BackendError(f"xdotool: {err.strip()[:300] or 'error'}")
@@ -700,7 +699,7 @@ class X11Backend(Backend):
             owner = ClipOwner({"text/html": html, "text/plain;charset=utf-8": text, "UTF8_STRING": text,
                                SECRET_HINT: "secret"}, sys_py())
         except ClipOwnerError as e:
-            raise BackendError(f"nothing pasted: HTML needs GTK 3 for the system python ({CLIP_OWNER_INSTALL}): {e}")
+            raise BackendError(f"nothing pasted: HTML needs GTK 3 for the system python ({deps.advice(['GTK'])}): {e}")
         try:
             if confirm:
                 confirm()
@@ -759,7 +758,7 @@ class X11Backend(Backend):
                                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                               stderr=subprocess.DEVNULL)
             except FileNotFoundError:
-                raise BackendError("xprop is not installed: sudo apt install x11-utils")
+                raise BackendError(f"xprop is not installed: {deps.advice(['xprop'])}")
         out = {}
         deadline = time.time() + 3
         for wid, p in procs.items():
@@ -866,7 +865,7 @@ class X11Backend(Backend):
         try:
             p = subprocess.run(["wmctrl", "-lpGx"], capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
         except FileNotFoundError:
-            raise BackendError("wmctrl is not installed: sudo apt install wmctrl")
+            raise BackendError(f"wmctrl is not installed: {deps.advice(['wmctrl'])}")
         except subprocess.TimeoutExpired:
             raise BackendError("the window manager is not responding (wmctrl): no reply within 5 s")
         err = p.stderr.decode(errors="replace").strip()
@@ -1177,7 +1176,7 @@ class X11Backend(Backend):
                                 "--method", "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled"],
                                capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
         except FileNotFoundError:
-            return None, "gdbus is not installed: not checked (sudo apt install libglib2.0-bin)"
+            return None, "gdbus is not installed: not checked"
         except subprocess.TimeoutExpired:
             return False, "the accessibility bus did not respond within 5 s"
         out = (getattr(p, "stdout", b"") or b"").decode(errors="replace")
@@ -1213,10 +1212,9 @@ class X11Backend(Backend):
             probe_mouse = self.may_probe()
         rows = [("X11 session", bool(os.environ.get("DISPLAY")),
                  f'DISPLAY={os.environ.get("DISPLAY")}, XDG_SESSION_TYPE={os.environ.get("XDG_SESSION_TYPE")}')]
-        for tool, pkg in (("xdotool", "xdotool"), ("xclip", "xclip"), ("wmctrl", "wmctrl"), ("xprop", "x11-utils"),
-                          ("xwininfo", "x11-utils"), ("gtk-launch", "libgtk-3-bin"), ("xdg-open", "xdg-utils")):
+        for tool in ("xdotool", "xclip", "wmctrl", "xprop", "xwininfo", "gtk-launch", "xdg-open"):
             path = shutil.which(tool)
-            rows.append((tool, path is not None, path or f"sudo apt install {pkg}"))
+            rows.append((tool, path is not None, path or "not installed, see system packages"))
         try:
             root = self.monitors()[0]
             img = self.grab(root["left"], root["top"], 32, 32)
@@ -1225,6 +1223,8 @@ class X11Backend(Backend):
             rows.append(("screenshot", False, f"mss cannot capture the screen: {e}"))
         rows.append(("input path", True, self.input_path() + ("" if self._x() else
                      ": libX11/libXtst missing, display not opened or DESKTOP_X11_XDOTOOL=1")))
+            if not self._x():
+                rows[0] = ("X11 session", False, f"{rows[0][2]}: this display does not answer")
         if probe_mouse:
             rows.append(("mouse", *self._probe_mouse()))
         else:
@@ -1233,7 +1233,7 @@ class X11Backend(Backend):
                      "works" if self._idle else "no libXss: the pause on human takeover will not work"))
         try:
             p = subprocess.run([self._sys_py, "-I", "-c", "import pyatspi"], capture_output=True, timeout=10)
-            rows.append(("AT-SPI (pyatspi)", p.returncode == 0, self._sys_py if p.returncode == 0 else "sudo apt install python3-pyatspi"))
+            rows.append(("AT-SPI (pyatspi)", p.returncode == 0, self._sys_py if p.returncode == 0 else "not installed, see system packages"))
         except Exception as e:
             rows.append(("AT-SPI (pyatspi)", False, str(e)))
         rows.append(("AT-SPI enabled (org.a11y.Status IsEnabled)", *self._a11y_enabled()))

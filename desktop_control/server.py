@@ -33,7 +33,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 from PIL import ImageChops, ImageDraw, ImageFont
 
-from . import __version__
+from . import __version__, deps
 from . import clipboard as C
 from . import html_text as H
 from . import keys as K
@@ -2497,6 +2497,8 @@ def doctor() -> str:
     takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("pause on takeover", False, "the backend sees neither idle time nor the real cursor"))
+    if be.name in ("x11", "wayland") if be is not None else not SCREEN.on:  # a screen that did not start has named them
+        rows += deps.doctor()
     rows += ocr_rows() + CURSOR.doctor() + (RULES.doctor() if be is not None else []) + DENY.doctor() + JOURNAL.doctor()
     return "\n".join([about()] + [f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows])
 

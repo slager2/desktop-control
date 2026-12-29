@@ -24,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import view
+from . import deps, view
 from .apps import is_chromium_like
 from .backends.base import BackendError
 from .desktop_entry import desktop_program, parse_exec
@@ -32,7 +32,7 @@ from .desktop_entry import desktop_program, parse_exec
 VAR, SIZE_VAR = "DESKTOP_SCREEN", "DESKTOP_SCREEN_SIZE"
 TITLE = "Claude's screen"
 DIR_PREFIX = "desktop-control-screen-"
-SERVERS = {"window": ("Xephyr", "sudo apt install xserver-xephyr"), "hidden": ("Xvfb", "sudo apt install xvfb")}
+SERVERS = {"window": "Xephyr", "hidden": "Xvfb"}
 MANAGERS = (("metacity", "--composite"), ("marco", "--composite"), ("xfwm4",), ("openbox",), ("muffin",), ("icewm",))
 A11Y_LAUNCHERS = ("/usr/libexec/at-spi-bus-launcher", "/usr/lib/at-spi2-core/at-spi-bus-launcher",
                   "/usr/lib/at-spi-bus-launcher")
@@ -234,9 +234,7 @@ class Screen:
         if not sys.platform.startswith("linux"):
             raise BackendError(f"{VAR} works on Linux only")
         dims = size(self.env)
-        program, hint = SERVERS[kind]
-        if not shutil.which(program):
-            raise BackendError(f"{VAR}={kind} needs {program}: {hint}")
+        program = SERVERS[kind]
         manager = next((m for m in MANAGERS if shutil.which(m[0])), None)
         if manager is None:
             raise BackendError(f"{VAR} needs a window manager: sudo apt install metacity (or openbox)")
