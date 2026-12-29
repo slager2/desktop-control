@@ -1,4 +1,4 @@
-"""The command line. Without arguments the program is the MCP server; `stop` and `unlock` are for the human.
+"""The command line. Without arguments the program is the MCP server; `stop`, `unlock` and `view` are for the human.
 The server is imported only when it is needed: a stop has to be quick."""
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from . import stop
 USAGE = """usage: desktop-control [--read-only]   run the MCP server (stdio); --read-only: it can only look
        desktop-control stop            stop the agent at once, until unlock
        desktop-control unlock          let the agent work again
+       desktop-control view            how to watch the agent's own screen (DESKTOP_VIEW); --password prints the password
        desktop-control report LOG      sum up a journal of actions"""
 
 
@@ -23,6 +24,9 @@ def command(args: list[str]) -> None:
         raise SystemExit(stop.stop_command())
     if args == ["unlock"]:
         raise SystemExit(stop.unlock_command())
+    if args[:1] == ["view"]:
+        from .view import view_command
+        raise SystemExit(view_command(args[1:]))
     if args[:1] == ["report"]:
         from .journal import report
         raise SystemExit(report(args[1:]))

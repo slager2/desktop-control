@@ -219,6 +219,9 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_DENY_BUTTONS` | empty | Buttons the agent must not press, see [below](#buttons-the-agent-must-not-press) |
 | `DESKTOP_SCREEN` | off | `window` or `hidden`: the agent works on a screen of its own, see [below](#a-screen-of-the-agents-own) (Linux) |
 | `DESKTOP_SCREEN_SIZE` | `1366x768` | Size of that screen |
+| `DESKTOP_VIEW` | off | `watch` or `control`: see that screen over VNC, see [below](#watching-it-from-another-computer) |
+| `DESKTOP_VIEW_PASSWORD_FILE` | random | File with the VNC password, yours and `chmod 600`. Unset: a new random password each time |
+| `DESKTOP_VIEW_LISTEN` | `127.0.0.1` | IPv4 address the VNC server listens on. Anything else opens it to the network |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
 | `DESKTOP_DENY_APPS` | empty | Apps closed to the agent, e.g. `keepassxc,bitwarden,1password,kwalletmanager` |
 | `DESKTOP_ALLOW_APPS` | empty | If set, only these apps are open to the agent, e.g. `zen,kate` |
@@ -242,7 +245,7 @@ claude mcp add desktop-own -s user -e DESKTOP_SCREEN=window -- /path/to/desktop-
 | Value | What you see | Needs |
 |---|---|---|
 | `window` | An ordinary window, "Claude's screen": watch it, minimize it, or do something in it yourself | `sudo apt install xserver-xephyr` |
-| `hidden` | Nothing. Works on a server without a screen too | `sudo apt install xvfb` |
+| `hidden` | Nothing, unless you [watch it over VNC](#watching-it-from-another-computer). Works on a server without a screen too | `sudo apt install xvfb` |
 
 Both also need a window manager: metacity, marco, xfwm4, openbox, muffin or icewm, whichever is installed.
 
@@ -258,6 +261,30 @@ Both also need a window manager: metacity, marco, xfwm4, openbox, muffin or icew
 - It is a separate screen, not a sandbox: programs run as you and can reach your files.
 - It is an X11 screen. Under Wayland `window` needs XWayland and was not tried.
 - Checked live on X11 with GTK, Chrome and Firefox. Snap and Flatpak browsers: unit tests only.
+
+#### Watching it from another computer
+
+`DESKTOP_VIEW` starts a VNC server (`sudo apt install x11vnc`) on the agent's own screen, never on yours. With `watch` you
+only look; with `control` you can also use the mouse and keyboard there, and that pauses the agent as on a shared desktop.
+Looking alone does not pause it.
+
+The screen starts with the agent's first action. Then run on that machine, for example over SSH:
+
+```bash
+desktop-control view              # address, SSH tunnel command, how to get the password
+desktop-control view --password   # the password itself
+```
+
+(With the full path, `/path/to/desktop-control/.venv/bin/desktop-control`, if it is not on your `PATH`.)
+
+- **Use the SSH tunnel.** VNC uses only the first 8 characters of a password and encrypts nothing but the password check: whoever
+  can listen in on the network sees the screen and every key you press. So the server listens on `127.0.0.1` only.
+  `DESKTOP_VIEW_LISTEN` changes that; do it only in a network you trust, never on the internet.
+- There is always a password. It is kept in a file only your user can read. Programs run by the agent are your user too.
+- The clipboards of the two computers stay apart.
+- `desktop-control stop` works over SSH too, see [below](#stopping-the-agent).
+- The VNC server ends with the screen. If it cannot start, or is not locked as it should be, the screen does not start either
+  and the tools say why. `doctor` shows the port in use.
 
 ### Stopping the agent
 

@@ -24,6 +24,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import view
 from .apps import is_chromium_like
 from .backends.base import BackendError
 from .desktop_entry import desktop_program, parse_exec
@@ -209,6 +210,7 @@ class Screen:
         self.procs: list[subprocess.Popen] = []  # the X server first
         self.dir: str | None = None
         self.kind = ""
+        self.view: view.View | None = None  # DESKTOP_VIEW
         self._lock = threading.Lock()
 
     @property
@@ -221,8 +223,11 @@ class Screen:
 
     def start(self) -> None:
         """Bring the screen up and point self.env at it. Does nothing when not asked for."""
-        kind = mode(self.env)
+        kind, watched = mode(self.env), view.mode(self.env)
         if not kind:
+            if watched:
+                raise BackendError(f"{view.VAR} shows only a screen of the agent's own, never the human's: "
+                                   f"set {VAR}=hidden or window too, or remove it")
             return
         if self.procs:
             return self.check()
@@ -238,6 +243,7 @@ class Screen:
         for p, pkg in (("dbus-daemon", "dbus"), ("xprop", "x11-utils")):
             if not shutil.which(p):
                 raise BackendError(f"{VAR} needs {p}: sudo apt install {pkg}")
+        self.view = view.View(self.env) if watched else None
         self.kind = kind
         try:
             self._start(program, dims, manager)
@@ -271,6 +277,8 @@ class Screen:
             self._spawn([launcher, "--launch-immediately", "--a11y=1"], inner)
         wm = self._spawn(list(manager), inner)
         self._wait_manager(wm, inner)
+        if self.view:
+            self.view.start(self, inner)
         for k in set(self.env) - set(inner):
             del self.env[k]
         self.env.update(inner)
@@ -361,6 +369,11 @@ class Screen:
     def alive(self) -> bool:
         return bool(self.procs) and self.procs[0].poll() is None
 
+    def let_go(self) -> None:
+        """For the start of a tool: see View.let_go."""
+        if self.view and self.alive:
+            self.view.let_go()
+
     def close(self) -> None:
         """End the screen with all that runs on it."""
         if self.alive and self.dir:
@@ -386,7 +399,8 @@ class Screen:
         if not self.alive:
             return [("own screen", False, "not running")]
         seen = f'the window "{TITLE}"' if self.kind == "window" else "hidden"
-        return [("own screen", True, f'{seen}, DISPLAY={self.env.get("DISPLAY")}: the human\'s screen is not touched')]
+        return [("own screen", True, f'{seen}, DISPLAY={self.env.get("DISPLAY")}: the human\'s screen is not touched'),
+                *([self.view.doctor()] if self.view else [])]
 
 
 try:
