@@ -71,3 +71,9 @@ def test_detect_rejects_unknown_backend(monkeypatch):
     monkeypatch.setenv("DESKTOP_BACKEND", "beos")
     with pytest.raises(BackendError, match="beos"):
         backends.detect()
+
+
+def test_a_machine_without_a_screen_is_told_about_the_hidden_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(backends.deps, "X_SOCKETS", str(tmp_path))
+    with pytest.raises(BackendError, match="no screen.*DESKTOP_SCREEN=hidden"):
+        backends.detect()

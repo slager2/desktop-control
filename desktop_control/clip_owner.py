@@ -20,7 +20,6 @@ import subprocess
 import sys
 import time
 
-INSTALL = "sudo apt install python3-gi gir1.2-gtk-3.0"
 START_TIMEOUT = 8.0  # s: starting python and GTK takes ~0.3 s, more on a busy machine
 
 

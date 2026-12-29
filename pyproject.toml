@@ -60,6 +60,7 @@ include = [
     "skill/",
     "tests/",
     "install.sh",
+    "scripts/venv.sh",
     "install.ps1",
     "README.md",
     "CHANGELOG.md",

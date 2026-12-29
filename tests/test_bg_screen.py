@@ -144,7 +144,7 @@ def test_leftovers_of_killed_servers_are_removed(tmp_path, monkeypatch):
 @pytest.fixture
 def own(monkeypatch, tmp_path):
     ran = []
-    monkeypatch.setattr(x11, "spawn", lambda *c: ran.append(c))
+    monkeypatch.setattr(x11, "spawn", lambda *c: ran.append(c) or subprocess.Popen(["true"]))
     monkeypatch.setattr(B, "profiles_dir", lambda: tmp_path)
     monkeypatch.setattr(x11, "_procs", lambda: [("chrome", "/opt/google/chrome/chrome")])
     be = x11.X11Backend.__new__(x11.X11Backend)
@@ -222,3 +222,46 @@ def test_server_starts_the_screen_before_the_backend_and_only_when_needed(monkey
     s.lost = "the agent's own screen was closed"
     with pytest.raises(BackendError, match="was closed"):  # never fall back to the human's screen
         SRV.backend()
+
+
+# ---- containers and servers ----
+
+def test_all_that_is_missing_is_named_at_once(monkeypatch):
+    monkeypatch.setattr(B.shutil, "which", lambda p: None)
+    with pytest.raises(BackendError) as e:
+        B.Screen({"DESKTOP_SCREEN": "hidden"}).start()
+    line = B.deps.command(B.deps.missing("hidden"))
+    assert "metacity" in line and line in str(e.value) and str(e.value).count(" install ") == 1
+
+
+def test_chrome_as_root_is_refused_and_its_sandbox_is_never_dropped_silently(tmp_path, monkeypatch):
+    monkeypatch.delenv("DESKTOP_BROWSER_SANDBOX", raising=False)
+    monkeypatch.setattr(B.os, "geteuid", lambda: 0)
+    with pytest.raises(BackendError, match="root.*DESKTOP_BROWSER_SANDBOX=off"):
+        B.isolate(["google-chrome"], tmp_path, tmp_path)
+    assert "--no-sandbox" not in B.isolate(["firefox"], tmp_path, tmp_path)
+    monkeypatch.setenv("DESKTOP_BROWSER_SANDBOX", "off")
+    assert "--no-sandbox" in B.isolate(["google-chrome"], tmp_path, tmp_path)
+    monkeypatch.setattr(B.os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("DESKTOP_BROWSER_SANDBOX", "maybe")  # not understood: the sandbox stays
+    assert "--no-sandbox" not in B.isolate(["google-chrome"], tmp_path, tmp_path)
+
+
+@pytest.mark.parametrize("megabytes,flag", [(64, True), (8000, False)])
+def test_a_small_dev_shm_does_not_crash_chrome(tmp_path, monkeypatch, megabytes, flag):
+    monkeypatch.setattr(B, "_shm_size", lambda: megabytes << 20)
+    assert ("--disable-dev-shm-usage" in B.isolate(["chromium"], tmp_path, tmp_path)) is flag
+
+
+def test_a_browser_that_ends_at_once_was_not_launched(own, monkeypatch):
+    be, _ = own
+    monkeypatch.setattr(x11.desktop_entry, "find_ids", lambda q: [])
+    monkeypatch.setattr(x11.shutil, "which", lambda p: "/usr/bin/" + p)
+    monkeypatch.setattr(x11, "spawn", lambda *c: subprocess.Popen(["sh", "-c", "exit 133"]))
+    with pytest.raises(BackendError, match="ended at once.*133.*sandbox"):
+        be.launch("chromium")
+    with pytest.raises(BackendError, match="ended at once.*133") as e:
+        be.launch("firefox")
+    assert "sandbox" not in str(e.value)
+    monkeypatch.setattr(x11, "spawn", lambda *c: subprocess.Popen(["true"]))  # a launcher that hands over and leaves
+    assert "launched" in be.launch("chromium")

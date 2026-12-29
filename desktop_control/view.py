@@ -23,6 +23,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import deps
 from .backends.base import BackendError
 
 VAR, LISTEN_VAR, FILE_VAR = "DESKTOP_VIEW", "DESKTOP_VIEW_LISTEN", "DESKTOP_VIEW_PASSWORD_FILE"
@@ -120,7 +121,7 @@ class View:
         """Reads the settings; raises on a wrong one, before anything is started."""
         self.mode, self.listen, self.password = mode(env), _listen(env), _password(env)
         if not shutil.which("x11vnc"):
-            raise BackendError(f"{VAR} needs x11vnc: sudo apt install x11vnc")
+            raise BackendError(f"{VAR} needs x11vnc: {deps.advice(['x11vnc'])}")
         self.proc, self.port, self._x = None, 0, None
 
     @property

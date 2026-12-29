@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import sys
 
+from .. import deps
 from .base import Backend, BackendError
 
 __all__ = ["Backend", "BackendError", "detect", "platform_name"]
@@ -51,6 +52,8 @@ def detect() -> Backend:
             return GnomeBackend()
         return be
     if name == "x11":
+        if not os.environ.get("DESKTOP_BACKEND") and not deps.screen(os.environ):
+            raise BackendError(deps.NO_SCREEN)
         from .x11 import X11Backend
         return X11Backend()
     raise BackendError(f"unknown DESKTOP_BACKEND={name}")
