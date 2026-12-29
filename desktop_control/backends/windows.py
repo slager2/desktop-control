@@ -768,7 +768,7 @@ class WindowsBackend(Backend):
                 item["value"] = value[:80]
         item["_offscreen"] = c(el, P_OFFSCREEN, bool, False)
         item["_password"] = password
-        item["_text"] = "" if password else (c(el, P_VALUE, str, "") or "")[:2000]
+        item["_text"] = "" if password else (c(el, P_VALUE, str, "") or "")[:200_000]
         return item
 
     def _walk(self, window: dict, budget: int, visit) -> str:

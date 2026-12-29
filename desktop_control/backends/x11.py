@@ -1159,7 +1159,8 @@ class X11Backend(Backend):
                 for kc in {*self._down, *xl.modifier_keycodes()}:
                     xl.key(kc, False)
                 xl.sync()
-                return
+                if not held:
+                    return
             except Exception:
                 pass
         for cmd in [("mouseup", b) for b in "123"] + [("keyup", k) for k in ("ctrl", "alt", "shift", "super")]:

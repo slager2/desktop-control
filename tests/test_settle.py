@@ -155,11 +155,11 @@ def test_frames_of_another_size_count_as_changed():
 
 def test_profiles_table():
     assert S.PROFILES["click"] == S.Profile(180, 70, 600)
-    assert S.PROFILES["key"] == S.Profile(100, 50, 300)
+    assert S.PROFILES["key"] == S.Profile(400, 50, 800)
     assert S.PROFILES["type_text"] == S.Profile(100, 50, 250)
     assert S.PROFILES["scroll"] == S.Profile(120, 75, 550)
     assert S.PROFILES["focus_window"] == S.Profile(250, 80, 800)
-    assert S.PROFILES["drag"] == S.Profile(150, 75, 600)
+    assert S.PROFILES["drag"] == S.Profile(400, 75, 1000)
     b = S.in_batch(S.PROFILES["click"], "click")
     assert b.quiet_ms == 50 and b.max_ms == 250 and b.skip_first
     k = S.in_batch(S.PROFILES["key"], "key")

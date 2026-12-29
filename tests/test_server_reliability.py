@@ -3,6 +3,7 @@ Fake backend only, no display."""
 from __future__ import annotations
 
 import os
+import threading
 
 import pytest
 from test_server_fake import calls, text_of  # noqa: F401

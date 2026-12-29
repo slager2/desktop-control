@@ -31,14 +31,14 @@ def scripted(fake, script):
 
 def test_static_screen_says_did_not_change(fake):
     out = server.click(10, 10)
-    assert "screen did not change: check whether it worked" in out
+    assert "no visible change within" in out
     assert "still changing" not in out and "changed area" not in out
 
 
 def test_change_reports_area_in_screenshot_coordinates(fake):
     scripted(fake, [(0, []), (30, [(1000, 600, 1199, 799)])])
     out = server.click(10, 10)
-    assert "did not change" not in out and "still changing" not in out
+    assert "no visible change" not in out and "still changing" not in out
     area = out.split("changed area ")[1]
     (x0, y0), (x1, y1) = [tuple(int(v) for v in p.strip("()").split(",")) for p in area.split("-")]
     # real 1000..1199 x 600..799 at k=0.5 -> 500..600 x 300..400, give or take one grid cell
@@ -47,7 +47,7 @@ def test_change_reports_area_in_screenshot_coordinates(fake):
 
 
 def test_animation_is_reported(fake):
-    scripted(fake, [(t, [(t * 4, 100, t * 4 + 400, 500)]) for t in range(0, 3000, 20)])
+    scripted(fake, [(t, [(t * 2, 100, t * 2 + 400, 500)]) for t in range(0, 3000, 20)])
     out = server.key("Tab")
     assert "(screen still changing: animation or loading)" in out
 
@@ -104,7 +104,7 @@ def test_batch_click_takes_no_before_frame(fake):
     server.screenshot()
     fake.calls.clear()
     out = server.batch([{"tool": "click", "x": 1, "y": 1}], look=False)
-    assert isinstance(out, str) and "did not change" not in out
+    assert isinstance(out, str) and "no visible change" not in out
     # static screen, skip_first: a few polls for 50 ms of quiet, nothing like the 600 ms cap
     assert 1 <= len([c for c in fake.calls if c[0] == "grab"]) <= 6
 
@@ -138,7 +138,7 @@ def test_grab_failure_falls_back_to_a_sleep(fake, monkeypatch):
         raise RuntimeError("no screen")
     fake.grab = broken
     out = server.click(1, 1)
-    assert out.startswith("clicked") and "did not change" not in out
+    assert out.startswith("clicked") and "no visible change" not in out
 
 
 def test_render_never_draws_on_the_settle_frame(fake):
@@ -159,7 +159,7 @@ def test_slow_frames_are_never_polled(fake, monkeypatch):
     assert sum(slept) == pytest.approx(server.SLOW_FRAMES_SETTLE)  # in slices, so that a stop can end it
     server.key("Tab")
     assert not [c for c in fake.calls if c[0] == "grab"]
-    assert "screen change not checked" in out and "did not change" not in out
+    assert "screen change not checked" in out and "no visible change" not in out
 
 
 def test_slow_frames_look_takes_exactly_one_screenshot(fake):

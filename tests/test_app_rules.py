@@ -445,7 +445,7 @@ def test_changes_under_the_black_do_not_count(desk):
     server.RULES.attached = None
     server.RULES.attach(b)
     out = server.click(600, 100)
-    assert "did not change" in out and "changed area" not in out
+    assert "no visible change" in out and "changed area" not in out
 
 
 def test_the_shared_frame_of_a_backend_is_not_painted_on(desk):

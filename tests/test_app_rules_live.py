@@ -176,7 +176,7 @@ def test_changes_inside_the_black_do_not_count(desk):
     server.screenshot()
     for _ in range(5):
         assert isinstance(server.screenshot(skip_if_unchanged=True), str)
-    assert "did not change" in server.move_mouse(*at(810, 400))
+    assert "no visible change" in server.move_mouse(*at(810, 400))
 
 
 def test_allow_list(desk):

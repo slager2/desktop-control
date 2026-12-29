@@ -55,14 +55,16 @@ class Profile:
     skip_first: bool = False
 
 
+# key and drag start work in the program: Nemo shows a new folder 210-236 ms after the key on an idle machine, and an
+# answer "nothing happened" that comes too early makes the model do it twice.
 PROFILES = {
     "click": Profile(180, 70, 600),
     "ui_click": Profile(180, 70, 600),
-    "key": Profile(100, 50, 300),
+    "key": Profile(400, 50, 800),
     "type_text": Profile(100, 50, 250),
     "scroll": Profile(120, 75, 550),
     "focus_window": Profile(250, 80, 800),
-    "drag": Profile(150, 75, 600),
+    "drag": Profile(400, 75, 1000),
 }
 BATCH_QUIET_MS, BATCH_MAX_MS = 50, 250
 SKIP_FIRST_IN_BATCH = {"click", "ui_click"}

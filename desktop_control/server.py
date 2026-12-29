@@ -851,7 +851,7 @@ def change_note(r: S.Result | None) -> str:
     if r is None:
         return " (screen change not checked: look to verify)"
     if not r.changed:
-        return " (screen did not change: check whether it worked)"
+        return f" (no visible change within {round(r.elapsed_ms)} ms: the app may still be working, look again before repeating)"
     note = "" if r.settled else " (screen still changing: animation or loading)"
     if area := changed_area(r):
         note += ", changed area ({},{})-({},{})".format(*area)

@@ -48,9 +48,9 @@ def test_focus_on_another_monitor_does_not_judge_the_old_one(fake):
         server.screenshot(monitor=1)
         out = server.focus_window("Терминал", **kw)
         text = out if isinstance(out, str) else out[0]
-        assert "monitor 2" in text and "screen did not change" not in text, kw
+        assert "monitor 2" in text and "no visible change" not in text, kw
         server.screenshot(monitor=1)
-    assert "screen did not change" in server.focus_window("firefox")  # the same monitor: judged as before
+    assert "no visible change" in server.focus_window("firefox")  # the same monitor: judged as before
 
 
 def test_doctor_starts_with_version_commit_and_tool_count(fake):

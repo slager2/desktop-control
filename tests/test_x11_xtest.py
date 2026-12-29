@@ -1,5 +1,7 @@
 """X11 input through in-process XTest (xlib.py), with the X connection faked: what is pressed,
 in which order, that everything is released, and when the xdotool path takes over."""
+import threading
+
 import pytest
 
 from desktop_control.backends import x11
