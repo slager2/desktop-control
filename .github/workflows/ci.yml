@@ -102,6 +102,15 @@ jobs:
             pytest -v -m "(live or ocr) and not wayland" -rs --timeout=120
           '
 
+  clean-install:
+    # A stranger's server: a bare image, both ways to install, only the packages our own message names,
+    # then an MCP client works on the hidden screen. The same as scripts/clean_install.sh by hand.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/clean_install.sh ubuntu:24.04
+
   live-sway:
     # Wayland smoke tests (tests/test_wayland_live.py) under sway: grim screenshot, a click on a
     # GTK3 button, Cyrillic typing into a GTK entry, scroll in 4 directions, drag, the clipboard.
