@@ -38,6 +38,7 @@ WORDS = {  # the values that may be written as they are; any other string gives 
     "button": {"left", "right", "middle"},
     "direction": {"up", "down", "left", "right"},
     "action": {"close", "minimize", "maximize", "restore", "move", "resize", "read", "write"},
+    "look": {"changed"},
 }
 # Error text -> code. The text itself is never written. First match wins.
 CODES = [(code, re.compile(rx, re.I)) for code, rx in (

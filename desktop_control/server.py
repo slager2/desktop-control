@@ -78,6 +78,8 @@ NO_GUARD_NOTE = " (note: on this system the pause on human takeover does not wor
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 
+Look = bool | typing.Literal["changed"]  # the look parameter of the actions
+
 READ_ONLY = read_only(sys.argv[1:], os.environ)  # the ACT tools do not exist, nothing presses or moves anything
 
 mcp = FastMCP(
@@ -91,7 +93,8 @@ mcp = FastMCP(
         "(marks=True numbers clickable elements, from the accessibility tree or OCR, so you can "
         "`ui_click` them). Every x/y is in pixels of the latest screenshot. Prefer accessibility "
         "actions (`ui_find`, `ui_click`, `ui_set_text`); for apps without a tree use `find_text` (OCR) "
-        "or pixel clicks; `zoom` reads small text; look=True returns a screenshot after an action; "
+        "or pixel clicks; `zoom` reads small text; look=True returns a screenshot after an action, "
+        "look=\"changed\" only the part that differs from your last picture (cheaper, same coordinates); "
         "`batch` chains sure steps. If a tool says the human took over, stop and ask before `resume`. "
         "Never type passwords, card numbers or one-time codes, never solve CAPTCHAs, and confirm "
         "before sending, posting, buying or deleting anything."
@@ -114,7 +117,7 @@ _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
 _FRESH = {"t_act": None, "t_call": None, "paused": False, "tree": None, "view": None, "last_pos": None,
-          "kind": None, "before": None, "noise": None, "frame": None, "shot": None,
+          "kind": None, "before": None, "noise": None, "frame": None, "shot": None, "seen": None,
           "wins": None, "titles": {}, "late": "", "wins_slow": 0,
           "batch": False, "batch_tree": None, "guard_noted": False, "next_monitor": None,
           "released": False}
@@ -198,7 +201,9 @@ def mcp_wrapper(call):
         fut = _worker.submit(job)
         try:
             return await asyncio.wrap_future(fut)
-        except BaseException:
+        except BaseException as e:
+            if not isinstance(e, Exception):  # cancelled: a picture on its way does not reach the model
+                _worker.submit(_state.update, seen=None)
             if not fut.done():
                 flag.set()
                 _worker.submit(release_input)
@@ -469,6 +474,77 @@ def crop_box(x0: int, y0: int, x1: int, y1: int, size: tuple[int, int]) -> tuple
     return ax, ay, bx, by
 
 
+# ---------------- only the changed part ----------------
+
+CROP_PAD = 24  # screenshot pixels around the changed part
+CROP_MIN = (240, 120)  # ... and its smallest size: less than this says little
+CROP_MAX_SHARE = 0.5  # a changed part above this share of the screenshot: the full picture
+
+
+def windows_now() -> tuple | None:
+    """(active window, all windows) as of the last window_news(), to compare; None: not known."""
+    w = _state["wins"]
+    return w and (w["active"], frozenset(w["ids"]) if w["ids"] is not None else None)
+
+
+def saw(img: PILImage.Image, crop: tuple[int, int, int, int] | None = None) -> None:
+    """The model gets a picture of frame img (crop: only this part of it, in screenshot coordinates).
+    _state["seen"] is the screen as its pictures show it, all together."""
+    v, old = view(), _state["seen"]
+    if crop is None:
+        _state["seen"] = {"view": v, "img": img, "wins": windows_now()}
+    elif old and old["view"] == v and old["img"].size == img.size:
+        box = [round(c / v["k"]) for c in crop]
+        known = old["img"].copy()
+        known.paste(img.crop(box), box[:2])
+        old["img"] = known
+
+
+def changed_part(img: PILImage.Image) -> tuple[tuple[int, int, int, int] | None, str]:
+    """What of frame img differs, by even one pixel, from what the model has seen: (the part in
+    screenshot coordinates, ""), (None, "") when nothing does, (None, why the full picture is needed)."""
+    v, old = view(), _state["seen"]
+    if not cheap_frames():
+        return None, "changes cannot be told on this system"
+    if not old:
+        return None, "no earlier one to compare with"
+    if old["view"] != v or old["img"].size != img.size:
+        return None, "the view is another one"
+    a, b = old["wins"], windows_now()
+    if a and b and (a[0] != b[0] or None not in (a[1], b[1]) and a[1] != b[1]):
+        return None, "the windows changed"
+    box = ImageChops.difference(old["img"], img).getbbox()
+    if box is None:
+        return None, ""
+    full, crop = shot_size(v), []
+    for lo, hi, least, end in zip(box[:2], box[2:], CROP_MIN, full):
+        lo, hi = math.floor(lo * v["k"]) - CROP_PAD, math.ceil(hi * v["k"]) + CROP_PAD
+        more = max(0, least - (hi - lo)) // 2
+        crop.append((max(0, lo - more), min(end, hi + more)))
+    (x0, x1), (y0, y1) = crop
+    if (x1 - x0) * (y1 - y0) > CROP_MAX_SHARE * full[0] * full[1]:
+        return None, "much of the screen changed"
+    return (x0, y0, x1, y1), ""
+
+
+def with_picture(msg: str, look: Look, img: PILImage.Image | None = None, marks: list[dict] | None = None,
+                 grid: bool = False):
+    """The reply msg with the current view (img: its frame, if there is one already). look="changed": only the
+    part the model has not seen, or no picture if there is none."""
+    img, crop = img or grab_view(), None
+    if look == "changed":
+        crop, why = changed_part(img)
+        if crop:
+            msg += ("; the picture is only the changed part ({},{})-({},{}) of the full screenshot, in its coordinates: "
+                    "the rest is as you last saw it").format(*crop)
+        elif why:
+            msg += f"; full picture: {why}"
+        else:
+            return msg + "; no picture: the screen is as you last saw it"
+    saw(img)
+    return [msg, render(grid, marks, img=img, crop=crop)]
+
+
 # ---------------- human takeover guard ----------------
 
 def note_call() -> None:
@@ -689,6 +765,8 @@ def before(kind: str = "click", window: str = "", point: tuple[int, int] | None 
     guard()
     if not _state["batch"] or _state["wins"] is None:  # a batch looks once at its start, then after each step
         late_window_news()
+    if _state["seen"] and _state["seen"]["wins"] is None:
+        _state["seen"]["wins"] = windows_now()
     input_target(window)
     if JOURNAL.on:
         JOURNAL.begin(backend(), _state["wins"], point and real(*point))
@@ -777,10 +855,10 @@ def changed_area(r: S.Result) -> tuple[int, int, int, int] | None:
     return *to_shot(v, v["left"] + x0, v["top"] + y0), *to_shot(v, v["left"] + x1, v["top"] + y1)
 
 
-def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
+def after(look: Look, msg: str, marks: bool = False, judge: bool = True):
     """Finish an action: forget stale element numbers, wait for the screen to settle (see
     settle.py, profile by the action kind given to before()), note no-op actions, optionally
-    show the screen from the last settle frame (no extra screenshot). marks=True with look:
+    show the screen from the last settle frame (no extra screenshot), all of it or only what changed. marks=True with look:
     the picture carries fresh numbered marks and the reply their list, valid for ui_click.
     judge=False: say nothing about changes on the screen (the action happened on another monitor)."""
     _state["tree"] = None
@@ -819,8 +897,8 @@ def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
         return msg
     if marks:
         t, note, _ = load_marks(view())
-        return [msg + note, render(marks=t["items"] if t else None, img=img)]
-    return [msg, render(img=img)]
+        return with_picture(msg + note, True, img, t["items"] if t else None)
+    return with_picture(msg, look, img)
 
 
 # ---------------- windows ----------------
@@ -1091,7 +1169,7 @@ def window_on_screen(window: str) -> tuple[dict, str]:
 @tool(READ)
 def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = None,
                x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
-               window: str = "", skip_if_unchanged: bool = False):
+               window: str = "", skip_if_unchanged: bool = False, changed: bool = False):
     """Capture the screen. The red circle is the mouse cursor; every other tool takes pixels of
     this image. grid=True overlays a labeled 100px grid. marks=True numbers the clickable elements
     of the active window (accessibility tree; falls back to OCR text boxes, drawn green, when the
@@ -1102,8 +1180,11 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
     screenshot (use zoom to read small text). window ("active", an id or part of the title) returns
     only that window in the same way, as it is on the screen: it is not brought forward.
     skip_if_unchanged=True answers with a line of text instead of the picture when it would be
-    exactly the previous screenshot; use it only while you still have that one."""
+    exactly the previous screenshot; use it only while you still have that one.
+    changed=True returns only the part that differs from your last picture, in the same coordinates."""
     win = None
+    if changed and (window or any(c is not None for c in (x0, y0, x1, y1))):
+        raise BackendError("changed=True finds the part itself: give it without window and x0,y0,x1,y1")
     if window:
         if any(c is not None for c in (x0, y0, x1, y1)):
             raise BackendError("give window or x0,y0,x1,y1, not both")
@@ -1142,7 +1223,7 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         at = f"; the cursor is now at {cursor_position()}" if getattr(backend(), "cursor_is_real", True) else ""
         return ("the screen has not changed since the previous screenshot: no picture sent, its coordinates"
                 + (" and numbers" if items else "") + " are still valid" + at)
-    if _state["wins"] is not None:
+    if changed or _state["wins"] is not None:
         late_window_news()
     info += take_late_news().replace("; ", "\n", 1)
     try:
@@ -1150,7 +1231,10 @@ def screenshot(grid: bool = False, marks: bool = False, monitor: int | None = No
         info += f"\nactive window: \"{active['title']}\""
     except BackendError:
         pass
-    return [info, render(grid, items, img, crop)]
+    if crop:
+        saw(img, crop)
+        return [info, render(grid, items, img, crop)]
+    return with_picture(info, "changed" if changed and not marks else True, img, items, grid)
 
 
 def window_monitor(w: dict) -> int | None:
@@ -1233,7 +1317,7 @@ def type_here(text: str, enter: bool = False) -> None:
 # ================= tools: mouse =================
 
 @tool(ACT)
-def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: bool = False,
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str = "", look: Look = False,
           marks: bool = False):
     """Click at (x, y) in screenshot coordinates. button: left|right|middle; clicks: 1-3 (2 = double);
     modifiers like "ctrl" or "shift+ctrl". look=True returns a screenshot after the click; with
@@ -1253,7 +1337,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
 
 
 @tool(ACT)
-def move_mouse(x: int, y: int, look: bool = False):
+def move_mouse(x: int, y: int, look: Look = False):
     """Move the pointer to (x, y) without clicking, e.g. to open hover menus or tooltips."""
     check_xy((x, y))
     fly_to(*real(x, y))
@@ -1297,7 +1381,7 @@ def follow(be, way: list[tuple[int, int]]) -> None:
 
 
 @tool(ACT)
-def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False, path: list[list[int]] | None = None):
+def drag(x0: int, y0: int, x1: int, y1: int, look: Look = False, path: list[list[int]] | None = None):
     """Drag with the left button held from (x0, y0) to (x1, y1).
     path: points [x, y] to pass on the way (up to 500), to draw a curve or go around something."""
     if path and (len(path) > 500 or any(len(p) != 2 for p in path)):
@@ -1329,7 +1413,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False, path: list[list
 
 
 @tool(ACT)
-def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool = False, marks: bool = False):
+def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: Look = False, marks: bool = False):
     """Turn the mouse wheel over (x, y). direction: up|down|left|right; amount: 1-30 notches.
     look=True returns a screenshot after; marks=True numbers it for ui_click."""
     check_xy((x, y))
@@ -1345,7 +1429,7 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
 # ================= tools: keyboard =================
 
 @tool(ACT)
-def type_text(text: str, enter: bool = False, look: bool = False, window: str = "", marks: bool = False,
+def type_text(text: str, enter: bool = False, look: Look = False, window: str = "", marks: bool = False,
               html: str = ""):
     """Type text into the focused field, any language (Cyrillic, emoji). Where the OS needs the
     clipboard for that, the previous clipboard is restored afterwards; terminals are handled.
@@ -1637,7 +1721,7 @@ def check_hold(hold_ms: int, repeat: int, combo: str) -> None:
 
 
 @tool(ACT)
-def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks: bool = False, hold_ms: int = 0):
+def key(combo: str, repeat: int = 1, look: Look = False, window: str = "", marks: bool = False, hold_ms: int = 0):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
     pgdn, cmd, win work. repeat (1-50) repeats the whole sequence. Unknown names raise an error.
@@ -1740,7 +1824,7 @@ def monitor_at(ms: list[dict], x: float, y: float) -> int | None:
 
 
 @tool(ACT)
-def focus_window(window: str, look: bool = False, marks: bool = False):
+def focus_window(window: str, look: Look = False, marks: bool = False):
     """Bring a window to the front (also un-minimizes). window: id or part of title/app name.
     look=True returns a screenshot after; marks=True numbers it for ui_click."""
     before("focus_window")
@@ -1761,15 +1845,15 @@ def focus_window(window: str, look: bool = False, marks: bool = False):
             r = after(False, msg, judge=False)
             _state["view"], _state["next_monitor"] = pick_view(mon), None
             t, note, _ = load_marks(view())
-            return [r + f", the window is on monitor {mon}: this picture and all coordinates are now of monitor {mon}"
-                    + note, render(marks=t["items"] if t else None)]
+            return with_picture(r + f", the window is on monitor {mon}: this picture and all coordinates are now of monitor {mon}"
+                                + note, True, marks=t["items"] if t else None)
         msg += f", the window is on monitor {mon}: the next screenshot will be of monitor {mon} (until then coordinates are unchanged)"
     return after(look, msg, marks, judge=mon is None)
 
 
 @tool(ACT)
 def window_action(window: str, action: str, x: int | None = None, y: int | None = None, width: int | None = None,
-                  height: int | None = None, look: bool = False):
+                  height: int | None = None, look: Look = False):
     """Do something to a window itself. action: close, minimize, maximize, restore (back from minimized, else from
     maximized), move (x, y: the new top-left corner), resize (width, height), all in screenshot pixels, as list_windows
     gives them. window: id or part of title/app name ("active" = the active one); it must fit one window only.
@@ -1858,7 +1942,7 @@ def ui_find(query: str = "", role: str = "", window: str = "") -> str:
 
 
 @tool(ACT)
-def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, look: bool = False, marks: bool = False,
+def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, look: Look = False, marks: bool = False,
              query: str = "", role: str = "", window: str = "", ocr: bool = False):
     """Activate element number `index` from the last ui_find / find_text / screenshot(marks=True):
     the element's own accessible action, or a mouse click at its center (always for OCR text).
@@ -1935,7 +2019,7 @@ def mouse_box(w: dict, it: dict, fresh: dict | None = None) -> dict:
 
 
 @tool(ACT)
-def ui_set_text(index: int | None = None, text: str | None = None, enter: bool = False, look: bool = False, html: str = "",
+def ui_set_text(index: int | None = None, text: str | None = None, enter: bool = False, look: Look = False, html: str = "",
                 query: str = "", role: str = "", window: str = ""):
     """Replace the text of field number `index` (from ui_find) through the accessibility API and
     read it back. Works with any language. Refuses password fields. A browser field that cannot be
@@ -2149,7 +2233,7 @@ def check_batch(actions) -> None:
 
 
 @tool(ACT)
-def batch(actions: list[dict], look: bool = True):
+def batch(actions: list[dict], look: Look = True):
     """Run several actions in one call, stopping at the first error or human takeover.
     actions: [{"tool": "click", "x": 10, "y": 20}, {"tool": "wait", "seconds": 0.5},
     {"tool": "type_text", "text": "привет", "enter": true}]. Allowed tools: click, move_mouse, drag,
@@ -2217,7 +2301,7 @@ def batch(actions: list[dict], look: bool = True):
     if look:  # one picture once the screen is quiet (the last step waited at most 250 ms)
         _state["before"] = _state["noise"] = None
         r = settle(BATCH_LOOK)
-        return [finish(), render(img=r.frame if r is not None else None)]
+        return with_picture(finish(), look, r.frame if r is not None else None)
     return finish()
 
 
