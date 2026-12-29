@@ -5,14 +5,18 @@ import threading
 import time
 
 import pytest
+import test_atspi_helper as helper
 
-from desktop_control import atspi, server
+from desktop_control import server
 from desktop_control import settle as S
 from desktop_control.backends import windows as win
 from desktop_control.backends import x11
 from desktop_control.backends.base import Backend, BackendError
 from desktop_control.backends.wayland import WaylandBackend
 from desktop_control.backends.x11 import X11Backend
+
+atspi = helper.atspi  # the fake-pyatspi fixture: CI and Windows have no pyatspi
+
 
 # ---------------- the screen answers late ----------------
 
@@ -70,7 +74,7 @@ class Node:
         self.text = text
 
     def getState(self):
-        return type("St", (), {"contains": lambda s, x: x == atspi.pyatspi.STATE_SHOWING})()
+        return type("St", (), {"contains": lambda s, x: x == "STATE_SHOWING"})()
 
     def queryText(self):
         t = self.text
@@ -80,7 +84,7 @@ class Node:
         return "text"
 
 
-def test_the_helper_reads_as_much_as_asked(monkeypatch):
+def test_the_helper_reads_as_much_as_asked(atspi, monkeypatch):
     monkeypatch.setattr(atspi, "role_of", lambda n: "text")
     monkeypatch.setattr(atspi, "secret_role", lambda n, r, s: r)
     monkeypatch.setattr(atspi, "_hide_text", lambda r, s: False)
@@ -261,12 +265,12 @@ def test_backends_have_a_harmless_default():
 
 @pytest.mark.parametrize("label", ["Private key", "Приватный ключ", "Seed phrase", "Сид-фраза", "Мнемоническая фраза", "SMS code",
                                    "Код из СМС", "СМС-код", "Verification code", "Security code", "Backup code", "Резервный код"])
-def test_more_names_of_secrets(label):
+def test_more_names_of_secrets(atspi, label):
     assert atspi.SECRET.search(label)
 
 
 @pytest.mark.parametrize("label", ["Сидоров", "Код товара", "Postal code", "Номер карты пациента", "Ключевые слова", "Фраза дня"])
-def test_ordinary_fields_stay_ordinary(label):
+def test_ordinary_fields_stay_ordinary(atspi, label):
     assert not atspi.SECRET.search(label)
 
 
