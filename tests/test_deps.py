@@ -130,3 +130,13 @@ def test_readme_shows_the_very_command(machine):
     machine(["sudo"], lists=False)
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     assert deps.command(["python", "venv", *deps.missing("hidden")], fresh=True) in readme
+
+
+def test_gnome_needs_gstreamer_and_none_of_the_wlroots_tools(machine, monkeypatch):
+    machine(["sudo"])
+    monkeypatch.setattr(deps, "_system_python", lambda code: False)
+    gnome = {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "ubuntu:GNOME"}
+    words = deps.command(deps.missing("wayland", gnome)).split()
+    assert {"python3-gi", "gir1.2-gstreamer-1.0", "gstreamer1.0-pipewire", "gstreamer1.0-plugins-base", "python3-pyatspi"} <= set(words)
+    assert not {"ydotool", "wl-clipboard", "grim", "wtype"} & set(words)
+    assert "gstreamer1.0-pipewire" not in deps.command(deps.missing("wayland", {**gnome, "XDG_CURRENT_DESKTOP": "sway"}))

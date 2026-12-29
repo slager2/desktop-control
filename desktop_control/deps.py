@@ -40,6 +40,9 @@ PACKAGES = {  # what: (apt, dnf, pacman)
     "pyatspi": ("python3-pyatspi at-spi2-core", "python3-pyatspi at-spi2-core gobject-introspection",  # its DBus typelib
                 "python-atspi at-spi2-core"),
     "GTK": ("python3-gi gir1.2-gtk-3.0", "python3-gobject gtk3", "python-gobject gtk3"),
+    "gstreamer": ("python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base",  # pictures on GNOME
+                  "python3-gobject gstreamer1 pipewire-gstreamer gstreamer1-plugins-base",
+                  "python-gobject gstreamer gst-plugin-pipewire gst-plugins-base"),
     "libGL": ("libgl1", "libglvnd-glx", "libglvnd"),  # OCR (opencv) does not load without it
 }
 X11 = ("xdotool", "xclip", "wmctrl", "xprop", "xwininfo", "gdbus", "gtk-launch", "xdg-open", "pyatspi", "libXss", "libGL")
@@ -75,8 +78,11 @@ def missing(where: str, env=None) -> list[str]:
     env = os.environ if env is None else env
     names = list(NEEDS[where])
     if where == "wayland":
-        cosmic = "cosmic" in env.get("XDG_CURRENT_DESKTOP", "").lower()  # goes through /dev/uinput; apt's ydotool is no use there
-        names += [] if cosmic or shutil.which("wtype") else ["ydotool"]
+        desktop = env.get("XDG_CURRENT_DESKTOP", "").lower()
+        if "gnome" in desktop:  # Mutter itself gives input and the clipboard
+            names = ["gstreamer", *(n for n in names if n not in ("wl-copy", "wl-paste"))]
+        elif "cosmic" not in desktop and not shutil.which("wtype"):  # COSMIC goes through /dev/uinput, apt's ydotool is no use there
+            names.append("ydotool")
     if where in ("hidden", "window") and env.get("DESKTOP_VIEW", "").strip().lower() in ("watch", "control"):
         names.append("x11vnc")
     return [n for n in names if not _have(n)]
@@ -87,7 +93,7 @@ def _have(name: str) -> bool:
         return any(shutil.which(m) for m in MANAGERS)
     if name in LIBRARIES:
         return _library(LIBRARIES[name])
-    checks = {"fonts": _font, "at-spi": _a11y_launcher, "pyatspi": _pyatspi}
+    checks = {"fonts": _font, "at-spi": _a11y_launcher, "pyatspi": _pyatspi, "gstreamer": _gstreamer}
     return checks[name]() if name in checks else shutil.which(name) is not None
 
 
@@ -112,8 +118,17 @@ def _a11y_launcher() -> bool:
 
 
 def _pyatspi() -> bool:
+    return _system_python("import pyatspi")
+
+
+def _gstreamer() -> bool:
+    return _system_python("import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); "
+                          "assert Gst.ElementFactory.find('pipewiresrc') and Gst.ElementFactory.find('appsink')")
+
+
+def _system_python(code: str) -> bool:
     try:
-        return subprocess.run([os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3"), "-I", "-c", "import pyatspi"],
+        return subprocess.run([os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3"), "-I", "-c", code],
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=10).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
