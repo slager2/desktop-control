@@ -1,0 +1,7 @@
+{
+  "uuid": "desktop-control@slager2.github.io",
+  "name": "desktop-control",
+  "description": "Lets the desktop-control MCP server list, focus, move and close windows and read the pointer position. Any program of your session can use it.",
+  "url": "https://github.com/slager2/desktop-control",
+  "shell-version": ["45", "46", "47", "48", "49", "50"]
+}

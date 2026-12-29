@@ -9,7 +9,8 @@ from . import stop
 USAGE = """usage: desktop-control [--read-only]   run the MCP server (stdio); --read-only: it can only look
        desktop-control stop            stop the agent at once, until unlock
        desktop-control unlock          let the agent work again
-       desktop-control report LOG      sum up a journal of actions"""
+       desktop-control report LOG      sum up a journal of actions
+       desktop-control gnome-extension  GNOME only: install the shell extension for windows and the pointer position"""
 
 
 def read_only(args: list[str], env) -> bool:
@@ -26,6 +27,9 @@ def command(args: list[str]) -> None:
     if args[:1] == ["report"]:
         from .journal import report
         raise SystemExit(report(args[1:]))
+    if args == ["gnome-extension"]:
+        from .gnome import install_extension
+        raise SystemExit(install_extension())
     if args in (["-h"], ["--help"]):
         print(USAGE)
         raise SystemExit(0)

@@ -110,6 +110,9 @@ class AppRules:
     def scene(self) -> tuple[list[tuple[tuple[int, int, int, int], str]], bool]:
         """([(box, app)] of the windows on the screen, bottom to top; whether that order is known)."""
         rows = self.be.windows()
+        if not getattr(self.be, "lists_all_windows", True):
+            raise BackendError(f"{ALLOW if self.allow else DENY} is set, but this system does not tell which windows are open: "
+                               "nothing was done. Run doctor")
         try:
             boxes, known = self.be.on_screen(rows)
         except Exception:
