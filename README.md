@@ -503,6 +503,16 @@ The one failure: the server took Chrome putting off the screen saver for the hum
 `benchmarks/results-2026-12-26.jsonl`. The tasks are short and the screens are clean, so expect less on a busy desktop.
 **Not run on KDE, Wayland, Windows or macOS.**
 
+Before and after the token savings of 0.3.0, 2026-12-29: 15 of these tasks, one run each, the same model, both versions side by side.
+
+| Version | Done | Tool calls | Picture tokens | Cost | Time |
+|---|---|---|---|---|---|
+| before (`51cb97d`) | 15 of 15 | 78 | 76,000 | $1.05 | 235 s |
+| after | 15 of 15 | 65 | 61,000 | $0.96 | 215 s |
+
+One run per task is little: take it as a direction, not as a measurement to the percent. The model still asked for the full
+picture in about two looks of three (`benchmarks/results-2026-12-29-*.jsonl`).
+
 ```bash
 python benchmarks/run.py --out results.jsonl            # hidden displays; uses your Claude login, 100 runs
 python benchmarks/run.py --report results.jsonl
