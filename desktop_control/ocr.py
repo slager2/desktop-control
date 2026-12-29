@@ -12,6 +12,8 @@ import logging
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 from PIL import Image
 
@@ -44,6 +46,42 @@ def available() -> bool:
         return False
 
 
+READERS = 3  # lines read at a time, by 2 threads each: about twice as fast as one after another by all
+SHORT_SIDE = 736  # px: the detector enlarges a picture until its short side has this
+
+
+class Engine:
+    """Finds the lines in a picture, then reads them side by side: reading is most of the time."""
+
+    def __init__(self, find, read):
+        self.find, self.read, self.pool = find, read, ThreadPoolExecutor(READERS, "ocr")
+
+    def __call__(self, arr) -> SimpleNamespace:
+        import numpy as np
+        h, w = arr.shape[:2]
+        room = arr
+        if min(h, w) < SHORT_SIDE <= max(h, w):  # a strip: with empty room beside it, it is not enlarged
+            room = np.empty((max(h, SHORT_SIDE), max(w, SHORT_SIDE), 3), np.uint8)
+            room[:] = arr[-1, -1]
+            room[:h, :w] = arr
+        boxes = self.find(room).boxes
+        if boxes is None:
+            return SimpleNamespace(txts=None, scores=None, boxes=None)
+
+        def line(box):
+            x0, y0 = np.maximum(np.floor(box.min(0)).astype(int), 0)
+            x1, y1 = np.ceil(box.max(0)).astype(int)
+            img = arr[y0:y1, x0:x1]
+            if not img.size:
+                return None
+            r = self.read(np.ascontiguousarray(np.rot90(img) if img.shape[0] >= 1.5 * img.shape[1] else img))
+            return (r.txts[0], float(r.scores[0]), box) if r.txts and r.txts[0].strip() else None
+        jobs = {i: self.pool.submit(line, boxes[i]) for i in sorted(range(len(boxes)), key=lambda i: np.ptp(boxes[i][:, 0]), reverse=True)}
+        out = [r for r in (jobs[i].result() for i in range(len(boxes))) if r]
+        txts, scores, kept = map(list, zip(*out)) if out else (None, None, None)
+        return SimpleNamespace(txts=txts, scores=scores, boxes=kept)
+
+
 def _get():
     global _engine
     with _lock:
@@ -58,14 +96,18 @@ def _get():
                       "Global.use_cls": False}
             if lang in ("ESLAV", "CYRILLIC", "LATIN", "ARABIC", "DEVANAGARI", "KOREAN", "TA", "TE", "TH", "EL", "KA"):
                 params["Rec.ocr_version"] = OCRVersion.PPOCRV5
-            _engine = RapidOCR(params=params)
+            _engine = Engine(RapidOCR(params={**params, "Global.use_rec": False}),
+                             RapidOCR(params={**params, "Global.use_det": False, "EngineConfig.onnxruntime.intra_op_num_threads":
+                                              max(1, min(2, (os.cpu_count() or 1) // READERS))}))
         return _engine
 
 
 def warm() -> None:
     """Load the models and run them once: the first real picture is then as fast as any other."""
     import numpy as np
-    _get()(np.full((80, 320, 3), 255, np.uint8))
+    engine, blank = _get(), np.full((80, 320, 3), 255, np.uint8)
+    engine.find(blank)
+    engine.read(blank)
 
 
 _cache: dict[bytes, list[dict]] = {}
