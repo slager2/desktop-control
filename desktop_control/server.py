@@ -909,8 +909,8 @@ def find_window(query: str) -> dict:
     return w
 
 
-def match_window(query: str) -> dict:
-    ws = backend().windows()
+def match_window(query: str, ws: list[dict] | None = None) -> dict:
+    ws = backend().windows() if ws is None else ws
     if not query:
         for w in ws:
             if w["active"]:
@@ -2227,7 +2227,7 @@ def check_batch(actions) -> None:
             elif name == "window_action":
                 W.check(*(args.get(k) for k in ("window", "action", "x", "y", "width", "height")))
             elif name == "wait_for":
-                check_wait_for(args.get("text", ""), args.get("role", ""), args.get("timeout", 5.0))
+                check_wait_for(**args)
         except BackendError as e:
             raise BackendError(f"{where} ({name}): {e}: nothing was done")
 
@@ -2322,36 +2322,58 @@ def in_region(it: dict, region: tuple[int, int, int, int] | None) -> bool:
 @tool(READ)
 def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
              x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
-             gone: bool = False) -> str:
+             gone: bool = False, until: str = "") -> str:
     """Wait until an element appears, instead of guessing with wait + screenshot. Looks in the
     accessibility tree like ui_find (text: part of the name, role: e.g. "push button"); when text
     is given and the tree has no match, also reads the screen (or the region x0,y0,x1,y1) with OCR (role is ignored there).
     window: id or title/app part, empty = active window. timeout: 0-30 s. Returns the numbered
     matches, ready for ui_click, or "not found". gone=True waits until it disappears instead (a
     spinner, a "Saving..." label); "was not present" means it was never seen. Stops if the human
-    takes over."""
-    ok, reply = wait_look(text, role, window, timeout, x0, y0, x1, y1, gone)
+    takes over. until, instead of text and role: "changed" (the screen, or only that window or region, changes; caret,
+    clock and spinner do not count), "quiet" (nothing moves for 1 s), "window" (a window titled `window` opens; gone=True: closes)."""
+    ok, reply = wait_look(text, role, window, timeout, x0, y0, x1, y1, gone, until)
     if not ok:
         JOURNAL.fail(BackendError(reply))
     return reply
 
 
-def check_wait_for(text: str, role: str, timeout: float) -> None:
+def check_wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 5.0, x0: int | None = None,
+                   y0: int | None = None, x1: int | None = None, y1: int | None = None, gone: bool = False,
+                   until: str = "") -> None:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_WAIT:
         raise BackendError(f"wait_for: timeout must be 0 to {MAX_WAIT:g} s, not {timeout!r}")
-    if not text and not role:
-        raise BackendError("wait_for: give text or role (or both)")
+    if not until:
+        if not text and not role:
+            raise BackendError("wait_for: give text or role (or both), or until")
+        return
+    corners = [c is not None for c in (x0, y0, x1, y1)]
+    if until not in ("changed", "quiet", "window"):
+        raise BackendError(f'wait_for: until is changed, quiet or window, not "{until}"')
+    if text or role:
+        raise BackendError("wait_for: give until or text or role, not both")
+    if until == "window":
+        if not window or any(corners):
+            raise BackendError('wait_for: until="window" needs window (a part of its title) and no x0,y0,x1,y1')
+        return
+    if gone:
+        raise BackendError(f'wait_for: gone does not go with until="{until}"')
+    if any(corners) and (window or not all(corners)):
+        raise BackendError("wait_for: give window or all of x0,y0,x1,y1, not both")
 
 
 def wait_look(text: str = "", role: str = "", window: str = "", timeout: float = 5.0,
               x0: int | None = None, y0: int | None = None, x1: int | None = None, y1: int | None = None,
-              gone: bool = False) -> tuple[bool, str]:
+              gone: bool = False, until: str = "") -> tuple[bool, str]:
     """wait_for as (whether it got what it waited for, the reply)."""
-    check_wait_for(text, role, timeout)
+    check_wait_for(text, role, window, timeout, x0, y0, x1, y1, gone, until)
+    if until == "window":
+        return wait_window(window, gone, timeout)
     region = None
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
         region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    if until:
+        return wait_screen(until, window, region, timeout)
     if RULES.on:
         try:
             target = find_window(window)
@@ -2464,6 +2486,106 @@ def wait_gone(text: str, role: str, window: str, timeout: float, region: tuple[i
     shown = {"id": "", "title": "screen (OCR)", "app": "", "pid": 0} if ocr else win
     _state["tree"] = {"win": shown, "items": items, "total": len(items), "window": shown["title"]}
     return False, f"{what} is still there after {timeout:g} s\n" + format_tree(_state["tree"])
+
+
+def polls(timeout: float, step: float):
+    """The looks of a wait: the seconds since its start, the last one at the timeout. Between two of them it
+    sleeps and minds the client's cancel and the human."""
+    t0, napped = _wait_clock(), 0.0
+    while True:
+        check_cancel()
+        elapsed = max(_wait_clock() - t0, napped)
+        yield elapsed
+        elapsed = max(_wait_clock() - t0, napped)
+        if elapsed >= timeout:
+            return
+        n = min(step, timeout - elapsed)
+        nap(n)
+        napped += n
+
+
+SCREEN_POLL = 0.1  # how often wait_for(until="changed" | "quiet") takes a frame
+
+
+@unseen
+def wait_screen(until: str, window: str, region: tuple[int, int, int, int] | None, timeout: float) -> tuple[bool, str]:
+    """wait_for(until="changed" | "quiet") in a region, a window (where it is now) or the current view."""
+    guard(waiting=True)
+    if not cheap_frames():
+        raise BackendError(f'wait_for: until="{until}" is not possible on this system, a picture takes too long here: '
+                           "use text, or wait and screenshot")
+    note, v = "", view()
+    if window:
+        w, note = window_on_screen(window)
+        region = w["x"], w["y"], w["w"], w["h"]
+    box = clamp(*(region or (v["left"], v["top"], v["w"], v["h"])))
+    first = backend().grab(*box)
+    watch = (S.ChangeWatch if until == "changed" else S.QuietWatch)(first)
+
+    def at(b: tuple[int, int, int, int]) -> str:
+        return "({},{})-({},{})".format(*shot(box[0] + b[0], box[1] + b[1]), *shot(box[0] + b[2], box[1] + b[3]))
+    _state["tree"] = None
+    late = changed_before(first, box) if until == "changed" else ""
+    for elapsed in polls(timeout, SCREEN_POLL):
+        if watch.feed(backend().grab(*box), elapsed):
+            if until == "quiet":
+                return True, f"quiet after {elapsed:.1f} s: nothing moved for {S.QUIET_S:g} s{note}"
+            return True, f"changed after {elapsed:.1f} s, area {at(watch.box)}{note}"
+    if until == "quiet":
+        moving = watch.moving(elapsed)
+        return False, (f"not quiet within {timeout:g} s" + (f": still moving at {at(moving)}. If that is a clock or a video, "
+                       "watch another part (x0,y0,x1,y1 or window)" if moving else "") + note)
+    small = ", ".join(at(b) for b in watch.ignored()[:3])
+    return False, (f"no change within {timeout:g} s" + (f", but something small keeps moving or has just changed at {small}"
+                                                       if small else "") + late + note)
+
+
+def changed_before(img: PILImage.Image, box: tuple[int, int, int, int]) -> str:
+    """The note that frame img of real-pixel box was another one already when the wait began."""
+    old, v = _state["seen"], view()
+    if not old or old["view"] != v:
+        return ""
+    x, y = box[0] - v["left"], box[1] - v["top"]
+    if same_frame(old["img"].crop((x, y, x + box[2], y + box[3])), img):
+        return ""
+    return "; it had changed before this wait, since your last picture: look"
+
+
+def wait_window(window: str, gone: bool, timeout: float) -> tuple[bool, str]:
+    """wait_for(until="window"). For gone the window is fixed at the start, by id."""
+    guard(waiting=True)
+    _state["tree"] = None
+    win, error, missing = None, "", 0
+    if gone:
+        rows = backend().windows()  # a list that cannot be read is an error, not a closed window
+        try:
+            win = match_window(window, rows)
+        except BackendError:
+            return False, f'window "{window}" was not there when the wait began: call list_windows'
+        RULES.check_window(win)
+    for elapsed in polls(timeout, WAIT_FOR_POLL):
+        try:
+            rows, error = backend().windows(), ""
+        except BackendError as e:
+            missing, error = 0, str(e)
+            continue
+        if gone:
+            missing = 0 if any(w["id"] == win["id"] for w in rows) else missing + 1
+            if missing >= GONE_LOOKS:
+                return True, f'window "{win["title"]}" closed after {elapsed:.1f} s'
+            continue
+        try:
+            w = match_window(window, rows)
+        except BackendError:
+            continue
+        RULES.check_window(w)
+        how = "is already open" if elapsed < WAIT_FOR_POLL else f"is open after {elapsed:.1f} s"
+        return True, f'window "{w["title"]}" {how} (id {w["id"]}{", active" if w["active"] else ""})'
+    if error or missing:
+        return False, f'window "{window}": NOT confirmed within {timeout:g} s' + (f", the last look failed ({error})" if error else "")
+    if gone:
+        return False, f'window "{win["title"]}" is still open after {timeout:g} s'
+    return False, f'no window "{window}" within {timeout:g} s: call list_windows'
 
 
 @tool(READ)
