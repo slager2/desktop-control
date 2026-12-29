@@ -1007,14 +1007,14 @@ class MacBackend(Backend):
             return {"ok": False, "error": f"the element did not take focus through AX (code {err})"}
         return {"ok": False, "error": "focus not confirmed: AXFocused stayed false"}
 
-    def a11y_text(self, window: dict) -> str:
+    def a11y_text(self, window: dict, limit: int = TEXT_LIMIT) -> str:
         _, win = self._ax_window(window)
         clip = self._rect({"AXPosition": self._get(win, "AXPosition"), "AXSize": self._get(win, "AXSize")})
         out, seen, budget, deadline = [], set(), [SEARCH_BUDGET], time.monotonic() + WALK_SECONDS
         total = [0]
 
         def visit(el):
-            if budget[0] <= 0 or total[0] > TEXT_LIMIT or time.monotonic() > deadline:
+            if budget[0] <= 0 or total[0] >= limit or time.monotonic() > deadline:
                 return
             budget[0] -= 1
             a = self._attrs(el)
@@ -1024,7 +1024,7 @@ class MacBackend(Backend):
                 return
             secure = "AXSecureTextField" in (_s(a.get("AXRole")), _s(a.get("AXSubrole")))
             for key in ("AXValue", "AXTitle", "AXDescription"):
-                t = "" if secure and key == "AXValue" else " ".join(_s(a.get(key))[:2000].split())
+                t = "" if secure and key == "AXValue" else " ".join(_s(a.get(key))[:limit].split())
                 if t and t not in seen:
                     seen.add(t)
                     out.append(t)
@@ -1034,7 +1034,7 @@ class MacBackend(Backend):
                 visit(ch)
 
         visit(win)
-        return "\n".join(out)[:TEXT_LIMIT]
+        return "\n".join(out)[:limit]
 
     # ================= misc =================
     def release_all(self) -> None:

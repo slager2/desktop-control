@@ -944,7 +944,7 @@ class WindowsBackend(Backend):
             return {"ok": False, "error": "focus not confirmed: the element does not report HasKeyboardFocus after SetFocus"}
         return self._run_uia(work, timeout=20)
 
-    def a11y_text(self, window: dict) -> str:
+    def a11y_text(self, window: dict, limit: int = TEXT_LIMIT) -> str:
         def work():
             out, seen, size = [], set(), [0]
 
@@ -955,9 +955,9 @@ class WindowsBackend(Backend):
                         seen.add(part)
                         out.append(part)
                         size[0] += len(part) + 1
-                return size[0] > TEXT_LIMIT
+                return size[0] >= limit
             self._walk(window, SEARCH_BUDGET, visit)
-            return "\n".join(out)[:TEXT_LIMIT]
+            return "\n".join(out)[:limit]
         return self._run_uia(work, timeout=60)
 
     # ================= misc =================

@@ -46,3 +46,45 @@ def test_marks_are_read_again_after_an_action_or_a_window_switch(fake):
     fake.calls.clear()
     server.screenshot(marks=True, skip_if_unchanged=True)
     assert any(c[0] == "a11y_tree" for c in fake.calls)
+
+
+# ---------------- read_text: pages beyond the first ----------------
+
+def test_the_second_page_is_really_read(fake, monkeypatch):
+    whole = "".join(f"{n:05d} " for n in range(3000))  # 18000 characters
+
+    def a11y_text(w, limit=6000):
+        return whole[:limit]
+    monkeypatch.setattr(fake, "a11y_text", a11y_text)
+    one = server.read_text()
+    assert "read_text(offset=6000)" in one
+    assert whole[6000:12000] in server.read_text(offset=6000)
+    last = server.read_text(offset=12000)
+    assert whole[12000:] in last and "continue" not in last
+
+
+class Node:
+    name, childCount = "", 0
+
+    def __init__(self, text):
+        self.text = text
+
+    def getState(self):
+        return type("St", (), {"contains": lambda s, x: x == atspi.pyatspi.STATE_SHOWING})()
+
+    def queryText(self):
+        t = self.text
+        return type("T", (), {"characterCount": len(t), "getText": lambda s, a, b: t[a:b]})()
+
+    def getRoleName(self):
+        return "text"
+
+
+def test_the_helper_reads_as_much_as_asked(monkeypatch):
+    monkeypatch.setattr(atspi, "role_of", lambda n: "text")
+    monkeypatch.setattr(atspi, "secret_role", lambda n, r, s: r)
+    monkeypatch.setattr(atspi, "_hide_text", lambda r, s: False)
+    for limit in (6000, 20000):
+        out = []
+        atspi.text(Node("ж" * 50000), out, set(), [100, 0], limit)
+        assert limit <= len("\n".join(out)) <= limit + 1

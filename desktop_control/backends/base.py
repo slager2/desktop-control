@@ -240,8 +240,8 @@ class Backend(ABC):
             i.get("w", 0) > 0 and i["x"] <= point[0] < i["x"] + i["w"] and i["y"] <= point[1] < i["y"] + i["h"] for i in seen)
         return {"items": list(found.values()), "focus": focus, "silent": silent, "truncated": cut}
 
-    def a11y_text(self, window: dict) -> str:
-        """Visible text of the window in reading order (<= ~6000 chars)."""
+    def a11y_text(self, window: dict, limit: int = 6000) -> str:
+        """Visible text of the window in reading order, its first `limit` characters."""
         raise BackendError(f"{self.name}: accessibility tree is not supported")
 
     # ---- misc ----

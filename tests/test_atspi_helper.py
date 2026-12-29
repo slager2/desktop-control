@@ -145,7 +145,7 @@ def test_text_stops_at_char_limit_with_running_total(atspi, monkeypatch):
     out, budget = [], [100, 0]
     atspi.text(root, out, set(), budget)
     assert budget[1] == sum(map(len, out))
-    assert 25 < budget[1] <= 25 + len("строка номер 9") and len(out) < 10
+    assert 25 <= budget[1] < 25 + len("строка номер 9") and len(out) < 10
 
 
 # ---------------- act ----------------

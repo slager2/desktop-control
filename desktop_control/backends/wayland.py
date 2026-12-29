@@ -2279,8 +2279,11 @@ class WaylandBackend(Backend):
             r["silent"] = point is not None  # whose elements are at the point cannot be told: OCR decides
         return r
 
-    def a11y_text(self, window: dict) -> str:
-        r = self._atspi(window, "text")
+    def a11y_focused(self, window: dict, item: dict) -> dict:
+        return self._atspi(window, "field", item["path"], item["role"], item["name"], item.get("ref", ""), "brief")
+
+    def a11y_text(self, window: dict, limit: int = 6000) -> str:
+        r = self._atspi(window, "text", stdin={"limit": limit})
         if r.get("error"):
             raise BackendError(r["error"])
         return r.get("text", "")

@@ -42,7 +42,7 @@ TEXT_ROLES = {"entry", "password text", "text"}
 LIMIT = 80      # items sent back
 BUDGET = 4000   # nodes visited; big web pages are slow over D-Bus
 SEARCH_BUDGET = 20000  # a search must see the whole tree (Telegram Desktop has thousands of nodes)
-TEXT_LIMIT = 6000      # characters read_text returns
+TEXT_LIMIT = 6000      # characters read_text returns, unless the request says {"limit": n}
 # Per-window context, set in handle(): GTK 4 hides nothing about hidden-text entries (see secret_role).
 CTX = {"gtk4": False, "label_origin": False, "rel": False, "origin": (0, 0)}
 # The ATSPI_* settings of the request being handled: os.environ in one-shot mode, the request's
@@ -485,10 +485,11 @@ def walk(node, path, out, count, match=None, inside=False):
             walk(child, path + [i], out, count, match, inside or takes_text)
 
 
-def text(node, out, seen, budget):
+def text(node, out, seen, budget, limit=None):
     """Visible text of a subtree in reading order: names and Text contents.
     budget = [nodes left, characters collected so far] (a running total, not a re-sum per node)."""
-    if budget[0] <= 0 or budget[1] > TEXT_LIMIT:
+    limit = limit or TEXT_LIMIT
+    if budget[0] <= 0 or budget[1] >= limit:
         return
     budget[0] -= 1
     try:
@@ -502,11 +503,11 @@ def text(node, out, seen, budget):
             if not _hide_text(role, st):
                 try:
                     t = node.queryText()
-                    parts.append(t.getText(0, min(t.characterCount, 2000)))
+                    parts.append(t.getText(0, min(t.characterCount, limit)))
                 except Exception:
                     pass
         for p in parts:
-            p = " ".join(sanitize(p, 2000).split())
+            p = " ".join(sanitize(p, limit).split())
             if p and p not in seen:
                 seen.add(p)
                 out.append(p)
@@ -520,7 +521,7 @@ def text(node, out, seen, budget):
         except Exception:
             continue
         if child is not None:
-            text(child, out, seen, budget)
+            text(child, out, seen, budget, limit)
 
 
 def resolve(w, path):
@@ -677,8 +678,9 @@ def _handle(argv, stdin, env, find):
             return {"error": "stale"}
         if req.get("role") == "password text":
             return {"error": "password"}
-        text(node, out, set(), [SEARCH_BUDGET, 0])
-        return {"window": sanitize(w.name), "text": "\n".join(out)[:TEXT_LIMIT]}
+        limit = int(req.get("limit") or TEXT_LIMIT)
+        text(node, out, set(), [SEARCH_BUDGET, 0], limit)
+        return {"window": sanitize(w.name), "text": "\n".join(out)[:limit]}
     role = req.get("role", "")
     node = target(w, req)
     if node is None:

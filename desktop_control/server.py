@@ -59,7 +59,8 @@ MAX_EDGE = int(os.environ.get("DESKTOP_SHOT_MAX_EDGE", "1568"))
 # Opus 4.7+ accepts more: DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000.
 MAX_PIXELS = int(os.environ.get("DESKTOP_SHOT_MAX_PIXELS", "1150000"))
 MAX_MARKS = 120  # tree + OCR marks drawn on one screenshot
-TEXT_CAP = 6000  # backends cap a11y_text at about this many characters
+TEXT_CAP = 6000  # characters a backend's a11y_text returns unless asked for more
+TEXT_MAX = 200_000  # ... and the most it is asked for
 WATCH_SECONDS = 20  # a tool call this soon after the previous one continues the task (takeover guard on)
 RESUME_IDLE_MS = 3000  # resume refuses while the human's last input is more recent than this
 TEXT_ROLES = {"entry", "text", "password text"}
@@ -2391,7 +2392,9 @@ def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
     Long text comes in pages: offset/limit in characters; the reply says how to get the rest.
     For apps without a tree use find_text() with no query."""
     w = find_window(window)
-    text = backend().a11y_text(w) or ""
+    want = min(max(0, offset) + max(1, limit), TEXT_MAX)
+    text = (backend().a11y_text(w) if want <= TEXT_CAP else backend().a11y_text(w, want + 1)) or ""
+    more = len(text) >= max(want + (want > TEXT_CAP), TEXT_CAP)  # it stopped because it had enough
     if not text:
         return f'"{w["title"]}":\n(no text visible: try find_text or screenshot)'
     total = len(text)
@@ -2401,13 +2404,13 @@ def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
     notes = []
     end = offset + len(part)
     if offset > 0 or end < total:
-        notes.append(f"shown {len(part)} of {total} characters" + (f", starting at {offset}" if offset else ""))
-    if end < total:
+        notes.append(f"shown {len(part)} of {total}{'+' if more else ''} characters" + (f", starting at {offset}" if offset else ""))
+    if end < total or (more and end < TEXT_MAX):
         win = f'window="{window}", ' if window else ""
-        notes[-1] += f", continue with read_text({win}offset={end})"
-    if total >= TEXT_CAP:
-        notes.append(f"the app gives at most ~{TEXT_CAP} characters, the text may be cut off: "
-                     "scroll the window or use find_text for the rest")
+        go = f"continue with read_text({win}offset={end})"
+        notes[-1:] = [f"{notes[-1]}, {go}" if notes else f"the text may be cut off here: {go}"]
+    elif more:
+        notes.append(f"no more than {TEXT_MAX} characters are read, the text may be cut off")
     tail = "".join(f"\n({n})" for n in notes)
     return f'"{w["title"]}":\n{part}{tail}'
 

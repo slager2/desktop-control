@@ -1142,8 +1142,11 @@ class X11Backend(Backend):
                 "app": "", "pid": int((xl.prop_ints(w, "_NET_WM_PID") or [0])[0]), "x": g[0], "y": g[1], "w": g[2], "h": g[3],
                 "active": False, "hidden": False, "desk": 0}
 
-    def a11y_text(self, window):
-        r = self._atspi(window, "text")
+    def a11y_focused(self, window, item):
+        return self._atspi(window, "field", *self._item_args(item), "brief")
+
+    def a11y_text(self, window, limit=6000):
+        r = self._atspi(window, "text", req={"limit": limit})
         if r.get("error"):
             raise BackendError(r["error"])
         return r.get("text", "")

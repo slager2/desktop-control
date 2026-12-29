@@ -21,7 +21,7 @@ from .backends.base import ANYWHERE, Backend, BackendError
 
 HIDDEN = "[hidden]"
 ALLOW, DENY = "DESKTOP_ALLOW_APPS", "DESKTOP_DENY_APPS"
-READS = ("a11y_tree", "a11y_text", "a11y_field")
+READS = ("a11y_tree", "a11y_text", "a11y_field", "a11y_focused", "window_maximized")
 ELEMENTS = (*READS, "a11y_act", "a11y_set_text", "a11y_focus", "focus", "window_do")
 WRAPPED = ("windows", "window_ids", "window_title", "covering", "grab", "move", "click", "scroll", "button", "keys",
            "hold", "type_text", "paste_html", "launch", *ELEMENTS)
