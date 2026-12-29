@@ -13,5 +13,11 @@ What is in it, for those who took an early copy:
 - `window_action`, `clipboard`, `wait_for(gone=True)`, `key(hold_ms=)`, `drag(path=)`, and elements by name inside `batch`.
 - **Servers without a screen**: `install.sh --screen hidden`, one command for all missing system packages, and Chrome that cannot start is
   an error instead of "launched" (`DESKTOP_BROWSER_SANDBOX`). Running the installer again keeps the settings of the server.
+- **Watch the hidden screen** over VNC and step in: `DESKTOP_VIEW=watch` or `control`, then `desktop-control view`.
+- **GNOME on Wayland** without permission dialogs, GNOME 46 and 50. Checked in containers only, not yet on a real desktop. Windows
+  need our shell extension: `desktop-control gnome-extension`.
+- **Fewer tokens and turns**: `look="changed"`, `wait_for(until=...)`, `scroll(until="text")`, shorter tool descriptions.
+- Reading the screen (OCR) is about twice as fast.
+- The plugin now updates with releases, not with every commit.
 - Limits you can switch on: apps and buttons closed to the agent, read-only mode, a journal, `desktop-control stop`.
 - Clicks on X11 take about 0.16 s instead of 0.52 s.

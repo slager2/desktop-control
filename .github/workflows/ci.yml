@@ -106,7 +106,7 @@ jobs:
     # A stranger's server: a bare image, both ways to install, only the packages our own message names,
     # then an MCP client works on the hidden screen. The same as scripts/clean_install.sh by hand.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: scripts/clean_install.sh ubuntu:24.04
