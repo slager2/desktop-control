@@ -83,7 +83,7 @@ jobs in a Chrome page, 1920x1080 Xvfb, `scripts/bench.py --tokens`:
 | Press a button and see the result | `click(look=True)` | 1, 1399 | `click(look="changed")` | 1, 30 |
 | Open a menu in the page | `click(look=True)` | 1, 1399 | `click(look="changed")` | 1, 46 |
 | Load something that takes 4 s | `click`, then `wait(2)` and `screenshot` until it is there | 5-7, 4196-5595 | `batch`: `click`, `wait_for(until="changed")`, `look="changed"` | 1, 73 |
-| Find a text three screens down | `scroll(look=True)` until it is there | 4, 5595 | `scroll(until="...")` | 1, 0 |
+| Find a text three screens down | `scroll(look=True)` until it is there | 3-4, 4196-5595 | `scroll(until="...")` | 1, 0 |
 
 These are the best cases: little changes on the screen. If much does, `look="changed"` returns the full picture.
 
@@ -98,8 +98,8 @@ These are the best cases: little changes on the screen. If much does, `look="cha
   **`until="window"`** waits for a window by title, with `gone=True` until it closes.
 - **`scroll(until="...")`** looks after every turn, in the accessibility tree and with OCR. Two looks in a row must share a part
   of the page, which it checks in the pictures; if they don't, it goes back and turns less, and if that does not help the
-  answer says that the text may have been passed. It saves turns, not seconds: OCR of a full page takes a few seconds per look
-  on a busy machine (14-24 s for the job above, against 2 s of plain scrolling plus the model's three extra turns). After 30 s
+  answer says that the text may have been passed. It saves turns, not seconds: OCR of a 1200x900 window takes about 3 s per
+  look (12-13 s for the job above, up to 24 s on a busy machine, against 2 s of plain scrolling plus the model's extra turns). After 30 s
   it stops and says so. Text that is already in the window, for example in a side menu, stops it at once.
 - `wait_for(until="changed" | "quiet")` and `scroll(until=...)` are refused where a capture is slow. All of this was run on X11 only.
 
@@ -383,9 +383,9 @@ site (`ctrl+Enter` in a multi-line editor, access keys) or autosave gets around 
   browser's address bar. A line break in `type_text` that goes out as a key counts as Return.
 - In browsers and Electron apps `F12` and `ctrl+shift+I/J/C/K` are refused: code in the console can press any button.
 - The list is read at the start; no tool can change it. `doctor` shows it.
-- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, about 1.1 s for a click that needs OCR
-  (measured on a busy machine). The first of those took 1.9 s; now the server loads the OCR model in the background when it starts
-  with this list, if the model is already downloaded. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
+- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, 0.7-0.9 s more for a click that needs OCR
+  (about 1.1 s on a busy machine). The first of those took 1.5-2.0 s; now the server loads the OCR model in the background when it
+  starts with this list, if the model is already downloaded. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
 - Checked in Chrome and GTK 3 on X11. On Wayland, Windows and macOS it is tested with mocks only.
 
 ### Journal of actions

@@ -37,7 +37,7 @@ with a human, so be precise and brief, and stop when they take over.
    | Wait for something to load or appear | `wait_for("Готово", timeout=10)` → `ui_click(n)` (instead of `wait` + `screenshot`) |
    | Wait for a spinner or "Saving..." to disappear | `wait_for("Saving", gone=True, timeout=20)` |
    | Wait when you don't know the text | `wait_for(until="changed")`, `until="quiet"` (loading is over), `until="window", window="Save"` (it opens; `gone=True`: it closes). "no change within" and "not quiet within" are a plain no; if a clock or a video is in the way, limit it with `window` or `x0..y1` |
-   | Find something further down a page or list | `scroll(x, y, until="Chapter 9")` → `ui_click(n)`, one call instead of scroll + look again and again. Text that is on the screen already (a menu at the side) stops it at once. "stopped after 30 s": call it again |
+   | Find something further down a page or list | `scroll(x, y, until="Chapter 9")` → `ui_click(n)`, one call instead of scroll + look again and again (about 3 s per screenful with OCR). Text that is on the screen already (a menu at the side) stops it at once. "stopped after 30 s": call it again |
    | Read a window without a screenshot | `read_text(window)`, and `read_text(window, offset=N)` for the rest |
 3. **Verify.** `look="changed"` returns only the part that changed, the cheapest way to check a click or typed text; "no
    picture: the screen is as you last saw it" means that nothing changed. `look=True` returns the whole screenshot; add `marks=True` to get it numbered
